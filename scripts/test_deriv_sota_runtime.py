@@ -18,7 +18,7 @@ import math
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -10470,6 +10470,9 @@ def test_audnzd_5book_adversarial_hardening() -> None:
 
             class _InjM3(orig_cls3):
                 def __init__(self, url: str = _ex_a.PUBLIC_WS_URL, **kw: Any) -> None:
+                    assert kw.get("app_ping_interval_s") == _ex_a.APP_PING_INTERVAL_S, (
+                        f"expected app_ping_interval_s={_ex_a.APP_PING_INTERVAL_S}, got {kw.get('app_ping_interval_s')!r}"
+                    )
                     is_pub = (url == _ex_a.PUBLIC_WS_URL)
                     if is_pub:
                         def _open_pub(_u: str) -> _M3PubWS:
@@ -10642,6 +10645,1699 @@ def test_audnzd_5book_adversarial_hardening() -> None:
         assert tuple(rec_row) == ("won", 182, 182, 82), f"post-activation open 5-book contract not reconciled: {rec_row}"
 
 
+def test_app_ping_keepalive_and_bounded_outbound_log() -> None:
+    """Verify 30s JSON {"ping": 1} keepalive, opportunistic send gating, auth bootstrap gating, watchdog fidelity, and bounded outbound_log."""
+    import asyncio
+    import gc as _gc_k
+    import json as _json_k
+    import time as _tm_k
+    import websockets.exceptions as _wse_k
+    import deriv_sota_executor as _ex_k
+
+    # 1. Invalid app_ping_interval_s rejected fail-closed
+    for bad_iv in (0, 0.0, -5.0, float("nan"), float("inf"), True, False):
+        try:
+            _ex_k.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/public",
+                allow_buy=False,
+                app_ping_interval_s=bad_iv,  # type: ignore[arg-type]
+            )
+            raise AssertionError(f"expected ValueError for app_ping_interval_s={bad_iv!r}")
+        except ValueError:
+            pass
+
+    async def _wait_until(pred: Callable[[], bool], *, timeout_s: float = 2.0, step_s: float = 0.01) -> None:
+        deadline = _tm_k.monotonic() + timeout_s
+        while not pred():
+            if _tm_k.monotonic() >= deadline:
+                raise AssertionError("condition not met before timeout")
+            await asyncio.sleep(step_s)
+
+    class _FakeTransport:
+        def __init__(self, buf_size: int = 0) -> None:
+            self.buf_size = buf_size
+
+        def get_write_buffer_size(self) -> int:
+            return self.buf_size
+
+    class _KeepaliveFakeWS:
+        def __init__(
+            self,
+            *,
+            idle_drop_s: float | None = None,
+            reply_ping: bool = True,
+            minimal_pong: bool = False,
+            bare_ping_error: bool = False,
+            fail_first_n_pings: int = 0,
+            bad_pong_once: bool = False,
+            account_id: str = "DMO12345678",
+            hold_time_ev: asyncio.Event | None = None,
+            hold_auth_ev: asyncio.Event | None = None,
+            auth_loginid_override: str | None = None,
+            stall_ping_send_ev: asyncio.Event | None = None,
+            ping_send_entered_ev: asyncio.Event | None = None,
+            ping_cancel_cleanup_delay_s: float = 0.0,
+            hold_balance_ev: asyncio.Event | None = None,
+            hold_close_ev: asyncio.Event | None = None,
+            eof_after_time: bool = False,
+            write_buf_size: int = 0,
+        ) -> None:
+            self.idle_drop_s = idle_drop_s
+            self.reply_ping = reply_ping
+            self.minimal_pong = minimal_pong
+            self.bare_ping_error = bare_ping_error
+            self.fail_first_n_pings = fail_first_n_pings
+            self.bad_pong_once = bad_pong_once
+            self.account_id = account_id
+            self.hold_time_ev = hold_time_ev
+            self.hold_auth_ev = hold_auth_ev
+            self.auth_loginid_override = auth_loginid_override
+            self.stall_ping_send_ev = stall_ping_send_ev
+            self.ping_send_entered_ev = ping_send_entered_ev
+            self.ping_cancel_cleanup_delay_s = ping_cancel_cleanup_delay_s
+            self.hold_balance_ev = hold_balance_ev
+            self.hold_close_ev = hold_close_ev
+            self.eof_after_time = eof_after_time
+            self.close_calls = 0
+            self.close_kwargs_log: list[dict[str, Any]] = []
+            self.transport = _FakeTransport(write_buf_size)
+            self.q: asyncio.Queue[str] = asyncio.Queue()
+            self.closed = False
+            self.last_rx = _tm_k.monotonic()
+            self.pings_rx = 0
+            self.sent_msgs: list[dict[str, Any]] = []
+            self._sub_n = 0
+
+        async def send(self, raw: str) -> None:
+            if self.closed:
+                raise _wse_k.ConnectionClosedError(None, None)
+            msg = _json_k.loads(raw)
+            if "ping" in msg and self.stall_ping_send_ev is not None:
+                if self.ping_send_entered_ev is not None:
+                    self.ping_send_entered_ev.set()
+                try:
+                    await self.stall_ping_send_ev.wait()
+                except asyncio.CancelledError:
+                    if self.ping_cancel_cleanup_delay_s > 0.0:
+                        end_c = _tm_k.monotonic() + self.ping_cancel_cleanup_delay_s
+                        while _tm_k.monotonic() < end_c:
+                            try:
+                                await asyncio.sleep(max(0.005, end_c - _tm_k.monotonic()))
+                            except asyncio.CancelledError:
+                                continue
+                    raise
+                if self.closed:
+                    raise _wse_k.ConnectionClosedError(None, None)
+            self.last_rx = _tm_k.monotonic()
+            self.sent_msgs.append(msg)
+            rid = msg.get("req_id")
+            if "ping" in msg:
+                self.pings_rx += 1
+                if not self.reply_ping:
+                    return
+                if self.bare_ping_error:
+                    await self.q.put(_json_k.dumps({"req_id": rid, "error": {"code": "RateLimit", "message": "bare"}}))
+                    return
+                if self.pings_rx <= self.fail_first_n_pings:
+                    await self.q.put(
+                        _json_k.dumps(
+                            {
+                                "msg_type": "ping",
+                                "echo_req": msg,
+                                "req_id": rid,
+                                "error": {"code": "RequestTimeout", "message": "transient ping error"},
+                            }
+                        )
+                    )
+                    return
+                if self.bad_pong_once and self.pings_rx == self.fail_first_n_pings + 1:
+                    await self.q.put(_json_k.dumps({"msg_type": "ping", "ping": "unexpected", "req_id": rid}))
+                    return
+                if self.minimal_pong:
+                    await self.q.put(_json_k.dumps({"ping": "pong", "req_id": rid}))
+                else:
+                    await self.q.put(
+                        _json_k.dumps({"msg_type": "ping", "ping": "pong", "echo_req": msg, "req_id": rid})
+                    )
+            elif "ticks" in msg:
+                self._sub_n += 1
+                await self.q.put(
+                    _json_k.dumps(
+                        {
+                            "msg_type": "tick",
+                            "req_id": rid,
+                            "subscription": {"id": f"sub-{self._sub_n}"},
+                            "tick": {"symbol": msg["ticks"], "epoch": int(_tm_k.time()), "quote": 159.5},
+                        }
+                    )
+                )
+            elif "authorize" in msg:
+                lid = self.auth_loginid_override or self.account_id
+                if self.hold_auth_ev is not None:
+                    async def _delayed_auth(r_id: Any = rid, l_id: str = lid) -> None:
+                        await self.hold_auth_ev.wait()
+                        if not self.closed:
+                            await self.q.put(
+                                _json_k.dumps(
+                                    {
+                                        "msg_type": "authorize",
+                                        "req_id": r_id,
+                                        "authorize": {"loginid": l_id, "currency": "USD", "is_virtual": 1},
+                                    }
+                                )
+                            )
+                    asyncio.create_task(_delayed_auth())
+                else:
+                    await self.q.put(
+                        _json_k.dumps(
+                            {
+                                "msg_type": "authorize",
+                                "req_id": rid,
+                                "authorize": {"loginid": lid, "currency": "USD", "is_virtual": 1},
+                            }
+                        )
+                    )
+            elif "balance" in msg:
+                if self.hold_balance_ev is not None:
+                    async def _delayed_bal(r_id: Any = rid) -> None:
+                        await self.hold_balance_ev.wait()
+                        if not self.closed:
+                            await self.q.put(
+                                _json_k.dumps(
+                                    {
+                                        "msg_type": "balance",
+                                        "req_id": r_id,
+                                        "balance": {
+                                            "loginid": self.account_id,
+                                            "currency": "USD",
+                                            "is_virtual": 1,
+                                            "balance": 1000.0,
+                                        },
+                                    }
+                                )
+                            )
+                    asyncio.create_task(_delayed_bal())
+                else:
+                    await self.q.put(
+                        _json_k.dumps(
+                            {
+                                "msg_type": "balance",
+                                "req_id": rid,
+                                "balance": {"loginid": self.account_id, "currency": "USD", "is_virtual": 1, "balance": 1000.0},
+                            }
+                        )
+                    )
+            elif "time" in msg:
+                if self.hold_time_ev is not None:
+                    ev_ref = self.hold_time_ev
+                    async def _delayed_time(r_id: Any = rid, ev_t: asyncio.Event = ev_ref) -> None:
+                        await ev_t.wait()
+                        if not self.closed:
+                            await self.q.put(_json_k.dumps({"msg_type": "time", "req_id": r_id, "time": int(_tm_k.time())}))
+                            if self.eof_after_time:
+                                self.closed = True
+                    asyncio.create_task(_delayed_time())
+                else:
+                    await self.q.put(_json_k.dumps({"msg_type": "time", "req_id": rid, "time": int(_tm_k.time())}))
+                    if self.eof_after_time:
+                        self.closed = True
+            elif "ticks_history" in msg:
+                await self.q.put(_json_k.dumps({"msg_type": "history", "req_id": rid, "history": {"times": [], "prices": []}}))
+            elif "proposal" in msg:
+                await self.q.put(
+                    _json_k.dumps(
+                        {
+                            "msg_type": "proposal",
+                            "req_id": rid,
+                            "proposal": {"id": "prop-1", "ask_price": 1.0, "payout": 1.82},
+                        }
+                    )
+                )
+            elif "buy" in msg:
+                await self.q.put(
+                    _json_k.dumps(
+                        {
+                            "msg_type": "buy",
+                            "req_id": rid,
+                            "buy": {"contract_id": 999001, "buy_price": 1.0, "payout": 1.82},
+                        }
+                    )
+                )
+
+        async def recv(self) -> str:
+            while not self.closed:
+                if self.idle_drop_s is not None:
+                    rem = self.idle_drop_s - (_tm_k.monotonic() - self.last_rx)
+                    if rem <= 0.0:
+                        self.closed = True
+                        raise _wse_k.ConnectionClosedError(None, None)
+                    wait_t = min(0.03, rem)
+                else:
+                    wait_t = 0.03
+                try:
+                    return await asyncio.wait_for(self.q.get(), timeout=wait_t)
+                except asyncio.TimeoutError:
+                    continue
+            raise _wse_k.ConnectionClosedError(None, None)
+
+        async def close(self, *a: Any, **kw: Any) -> None:
+            self.close_calls += 1
+            self.close_kwargs_log.append(dict(kw))
+            if self.hold_close_ev is not None:
+                await self.hold_close_ev.wait()
+            self.closed = True
+            if self.stall_ping_send_ev is not None:
+                self.stall_ping_send_ev.set()
+            if self.hold_time_ev is not None:
+                self.hold_time_ev.set()
+            if self.hold_auth_ev is not None:
+                self.hold_auth_ev.set()
+            if self.hold_balance_ev is not None:
+                self.hold_balance_ev.set()
+
+    async def _run_all() -> None:
+        # 2. Control (no app ping) drops on 0.22s idle timeout; Treatment (0.06s app ping) survives cleanly!
+        ctrl_opens = 0
+
+        def _open_ctrl(_u: str) -> _KeepaliveFakeWS:
+            nonlocal ctrl_opens
+            ctrl_opens += 1
+            return _KeepaliveFakeWS(idle_drop_s=0.22)
+
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_open_ctrl,
+            reconnect_base_s=0.02,
+            app_ping_interval_s=None,
+        ) as c_ctrl:
+            await c_ctrl.subscribe({"ticks": "frxUSDJPY"})
+            await _wait_until(lambda: c_ctrl.stats["reconnects"] >= 1 and c_ctrl.generation > 1 and ctrl_opens >= 2, timeout_s=1.5)
+
+        trt_opens = 0
+
+        def _open_trt(_u: str) -> _KeepaliveFakeWS:
+            nonlocal trt_opens
+            trt_opens += 1
+            return _KeepaliveFakeWS(idle_drop_s=0.22)
+
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_open_trt,
+            reconnect_base_s=0.02,
+            app_ping_interval_s=0.06,
+        ) as c_trt:
+            await c_trt.subscribe({"ticks": "frxUSDJPY"})
+            t_start = _tm_k.monotonic()
+            await _wait_until(lambda: c_trt.stats["app_pings_sent"] >= 2 and (_tm_k.monotonic() - t_start) >= 0.30, timeout_s=2.0)
+            assert c_trt.stats["reconnects"] == 0 and c_trt.generation == 1 and trt_opens == 1, (
+                f"treatment must survive idle timeout: stats={c_trt.stats} gen={c_trt.generation} opens={trt_opens}"
+            )
+            assert not c_trt._background_failed.is_set()
+        assert c_trt._app_ping_task is None and not c_trt._background_failed.is_set()
+
+        # 3. Stalled ping write is preempted immediately by foreground trade dispatch (passes identical 150ms budget!),
+        #    AND standalone 250ms write cap fires strictly before outer 1.0s timeout!
+        stall_ev = asyncio.Event()
+        entered_ev = asyncio.Event()
+        ws_stall = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            account_id="DMO12345678",
+            stall_ping_send_ev=stall_ev,
+            ping_send_entered_ev=entered_ev,
+        )
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=True,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_stall,
+            app_ping_interval_s=None,
+        ) as c_stall:
+            await c_stall.establish_identity(
+                account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+            )
+            # Control: 150ms dispatch budget with no stalled ping
+            p_ctrl = await c_stall.request_proposal({"proposal": 1, "amount": 1.0}, timeout=0.15, send_timeout_fn=lambda: 0.15)
+            b_ctrl = await c_stall.request_trade_mutation({"buy": "prop-1", "price": 1.0}, timeout=0.15, send_timeout_fn=lambda: 0.15)
+            assert p_ctrl["proposal"]["id"] == "prop-1" and b_ctrl["buy"]["contract_id"] == 999001
+
+            # Treatment: start an opportunistic ping with 1.0s outer timeout / 0.25s write cap that stalls in ws.send();
+            # foreground proposal + buy under the EXACT SAME 150ms budget preempts it in <100ms!
+            opt_ping_task = asyncio.create_task(
+                c_stall.request_public_read(
+                    {"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25
+                )
+            )
+            await asyncio.wait_for(entered_ev.wait(), timeout=1.0)
+            t_fg = _tm_k.monotonic()
+            prop_r = await c_stall.request_proposal({"proposal": 1, "amount": 1.0}, timeout=0.15, send_timeout_fn=lambda: 0.15)
+            buy_r = await c_stall.request_trade_mutation({"buy": "prop-1", "price": 1.0}, timeout=0.15, send_timeout_fn=lambda: 0.15)
+            fg_elapsed = _tm_k.monotonic() - t_fg
+            assert prop_r["proposal"]["id"] == "prop-1" and buy_r["buy"]["contract_id"] == 999001
+            assert fg_elapsed < 0.12, f"stalled ping delayed foreground dispatch past 120ms: {fg_elapsed:.3f}s"
+            try:
+                await opt_ping_task
+                raise AssertionError("expected preempted opportunistic ping error")
+            except _ex_k.DerivAPIError as exc_p:
+                assert str(exc_p) == "opportunistic_send_preempted_by_foreground", f"unexpected error: {exc_p}"
+
+            # Standalone 0.25s write timeout cap fires before 1.0s outer timeout when no foreground caller preempts
+            entered_ev.clear()
+            t_cap = _tm_k.monotonic()
+            try:
+                await c_stall.request_public_read(
+                    {"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25
+                )
+                raise AssertionError("expected 0.25s write timeout cap")
+            except _ex_k.DerivAPIError as exc_t:
+                cap_elapsed = _tm_k.monotonic() - t_cap
+                assert "ws_send_timeout_uncertain:0.250s" in str(exc_t), f"unexpected timeout err: {exc_t}"
+                assert 0.18 <= cap_elapsed < 0.55, f"write cap did not govern timeout: {cap_elapsed:.3f}s"
+
+            # Backpressured transport write buffer skips opportunistic ping cleanly without blocking
+            ws_stall.stall_ping_send_ev = None
+            ws_stall.transport.buf_size = 128
+            try:
+                await c_stall.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True)
+                raise AssertionError("expected busy skip on non-empty write buffer")
+            except _ex_k.DerivAPIError as exc_b:
+                assert str(exc_b) == "opportunistic_send_skipped_busy"
+
+        # 3a2. Production _app_ping_loop write cap (0.25s < ping_timeout 0.35s) AND bounded 50ms cancel-cleanup + caller CancelledError propagation!
+        loop_cap_evs: list[tuple[str, dict[str, Any]]] = []
+        loop_stall_ev = asyncio.Event()
+        loop_entered_ev = asyncio.Event()
+        ws_loop_cap = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            stall_ping_send_ev=loop_stall_ev,
+            ping_send_entered_ev=loop_entered_ev,
+            ping_cancel_cleanup_delay_s=0.35,
+        )
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_loop_cap,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=0.70,
+            on_event=lambda ev, fields: loop_cap_evs.append((ev, fields)),
+        ) as c_lcap:
+            # Force immediate first keepalive attempt through real _app_ping_loop!
+            c_lcap._last_outbound_json_at = _tm_k.monotonic() - 1.0
+            await asyncio.wait_for(loop_entered_ev.wait(), timeout=1.0)
+            t_lcap = _tm_k.monotonic()
+            await _wait_until(
+                lambda: any(ev == "app_ping_failed" and "0.250s" in str(f.get("error", "")) for ev, f in loop_cap_evs),
+                timeout_s=1.0,
+            )
+            lcap_dt = _tm_k.monotonic() - t_lcap
+            assert lcap_dt < 0.42, f"_app_ping_loop held lock through uncooperative cancel cleanup: {lcap_dt:.3f}s"
+            assert not c_lcap._send_lock.locked(), "_send_lock still held after bounded cleanup!"
+            await _wait_until(lambda: ws_loop_cap.closed, timeout_s=0.5)
+
+        # Caller CancelledError during delayed ping cancel cleanup must propagate CancelledError (not DerivAPIError)!
+        cc_stall = asyncio.Event()
+        cc_entered = asyncio.Event()
+        ws_cc = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            stall_ping_send_ev=cc_stall,
+            ping_send_entered_ev=cc_entered,
+            ping_cancel_cleanup_delay_s=0.35,
+        )
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_cc,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        ) as c_cc:
+            t_cc = asyncio.create_task(
+                c_cc.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.05)
+            )
+            await asyncio.wait_for(cc_entered.wait(), timeout=1.0)
+            await asyncio.sleep(0.06)  # now inside _cleanup_opt_send waiting on 0.35s delayed cleanup
+            t_cc.cancel()
+            try:
+                await t_cc
+                raise AssertionError("expected CancelledError propagated to cancelled caller")
+            except asyncio.CancelledError:
+                pass
+            assert not c_cc._send_lock.locked()
+            assert c_cc._retired_ws is ws_cc, "detached ping writer on caller cancel left socket eligible for writes!"
+            await _wait_until(lambda: ws_cc.closed, timeout_s=0.5)
+
+        # Slow-to-cancel ping (350ms uninterruptible cancel delay) + queued public_read while close() is held open:
+        # Tests BOTH (a) _retired_ws write guard directly (public_read doesn't check identity!), and
+        # (b) cancelling ping caller 35ms into cleanup NEVER restarts the 50ms timer or schedules duplicate close()!
+        d_stall = asyncio.Event()
+        d_entered = asyncio.Event()
+        d_hold_close = asyncio.Event()
+        ws_dpre = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            stall_ping_send_ev=d_stall,
+            ping_send_entered_ev=d_entered,
+            ping_cancel_cleanup_delay_s=0.35,
+            hold_close_ev=d_hold_close,
+        )
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_dpre,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        ) as c_dpre:
+            try:
+                t_dping = asyncio.create_task(
+                    c_dpre.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25)
+                )
+                await asyncio.wait_for(d_entered.wait(), timeout=1.0)
+                t_fg_d = _tm_k.monotonic()
+                t_pub_fg = asyncio.create_task(
+                    c_dpre.request_public_read({"ticks_history": "frxUSDJPY", "style": "ticks", "end": "latest", "count": 1}, timeout=0.075)
+                )
+                # Cancel ping caller 25ms into bounded 50ms cleanup -> must NOT restart 50ms timer or double-close!
+                await asyncio.sleep(0.025)
+                t_dping.cancel()
+                try:
+                    await t_pub_fg
+                    raise AssertionError("expected retired wedged socket to refuse queued public_read")
+                except _ex_k.DerivAPIError as exc_d:
+                    fg_d_dt = _tm_k.monotonic() - t_fg_d
+                    assert "websocket closed before send" in str(exc_d), f"unexpected retired-socket error: {exc_d}"
+                    assert fg_d_dt < 0.07, f"cancelled cleanup restarted wait: {fg_d_dt:.3f}s"
+                assert not any("ticks_history" in m for m in ws_dpre.sent_msgs), "queued public_read wrote to retired socket!"
+                try:
+                    await t_dping
+                except (asyncio.CancelledError, _ex_k.DerivAPIError):
+                    pass
+                await asyncio.sleep(0.02)
+                assert ws_dpre.close_calls == 1, f"expected single close() schedule on retired socket, got {ws_dpre.close_calls}"
+            finally:
+                d_hold_close.set()
+            await _wait_until(lambda: ws_dpre.closed, timeout_s=0.5)
+        assert ws_dpre.close_calls == 1, f"shutdown double-closed retired socket: close_calls={ws_dpre.close_calls}"
+
+        # 3b. Repeat v3_authorize invalidates stale identity immediately; pending/mismatched re-auth blocks ping & mutation!
+        ws_v3 = _KeepaliveFakeWS(idle_drop_s=None, account_id="VRTC123456")
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://ws.derivws.com/websockets/v3?app_id=1089",
+            allow_buy=True,
+            expected_account_id="VRTC123456",
+            ws_opener=lambda _u: ws_v3,
+            app_ping_interval_s=None,
+        ) as c_v3:
+            await c_v3.establish_identity(
+                account_id="VRTC123456", account_mode="demo", transport_kind="v3_authorize", pat="tok1", timeout=2.0
+            )
+            assert c_v3.is_identity_verified()
+            # Start second v3_authorize with held reply and mismatched account -> stale identity MUST be cleared immediately!
+            hold_reauth = asyncio.Event()
+            ws_v3.hold_auth_ev = hold_reauth
+            ws_v3.auth_loginid_override = "VRTC999999"
+            reauth_t = asyncio.create_task(
+                c_v3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="v3_authorize", pat="tok2", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in ws_v3.sent_msgs if "authorize" in m) == 2, timeout_s=1.0)
+            assert not c_v3.is_identity_verified(), "repeat v3_authorize kept stale verified identity while pending!"
+            for bad_call in (
+                c_v3.request_public_read({"ping": 1}, timeout=1.0),
+                c_v3.request_trade_mutation({"buy": "prop-1", "price": 1.0}, timeout=1.0),
+            ):
+                try:
+                    await bad_call
+                    raise AssertionError("expected stale identity refused during pending re-auth")
+                except _ex_k.ExecutorError:
+                    pass
+            hold_reauth.set()
+            try:
+                await reauth_t
+                raise AssertionError("expected mismatched account failure on repeat v3_authorize")
+            except _ex_k.ExecutorError:
+                pass
+            assert not c_v3.is_identity_verified(), "mismatched repeat v3_authorize left stale identity verified!"
+
+            # Concurrent overlapping v3_authorize: older attempt MUST be superseded and NEVER reopen gate while newer is pending/mismatched!
+            hold_c1 = asyncio.Event()
+            ws_v3.hold_auth_ev = hold_c1
+            ws_v3.auth_loginid_override = "VRTC123456"
+            t_old = asyncio.create_task(
+                c_v3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="v3_authorize", pat="tok3", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in ws_v3.sent_msgs if "authorize" in m) == 3, timeout_s=1.0)
+            ws_v3.auth_loginid_override = "VRTC999999"
+            t_new = asyncio.create_task(
+                c_v3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="v3_authorize", pat="tok4", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.03)
+            # Second authorize MUST stay off the wire until first establish_identity finishes under _identity_lock!
+            assert sum(1 for m in ws_v3.sent_msgs if "authorize" in m) == 3, (
+                f"second authorize leaked onto wire before first completed: {ws_v3.sent_msgs}"
+            )
+            hold_c1.set()
+            for t_conc in (t_old, t_new):
+                try:
+                    await t_conc
+                    raise AssertionError("expected concurrent superseded/mismatched establish_identity failure")
+                except _ex_k.ExecutorError:
+                    pass
+            assert not c_v3.is_identity_verified(), "concurrent v3_authorize race left buy gate open!"
+
+        # 3c. Concurrent identical same-generation options_otp bootstrap shares the single-use balance request cleanly!
+        hold_bal = asyncio.Event()
+        ws_otp_share = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678", hold_balance_ev=hold_bal)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_otp_share,
+            app_ping_interval_s=None,
+        ) as c_otp_s:
+            t_o1 = asyncio.create_task(
+                c_otp_s.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in ws_otp_share.sent_msgs if "balance" in m) == 1, timeout_s=1.0)
+            t_o2 = asyncio.create_task(
+                c_otp_s.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.02)
+            hold_bal.set()
+            ep1, ep2 = await asyncio.gather(t_o1, t_o2)
+            assert ep1 > 0 and ep2 > 0 and c_otp_s.is_identity_verified()
+            assert sum(1 for m in ws_otp_share.sent_msgs if "balance" in m) == 1, (
+                f"expected single shared balance call on same generation: {ws_otp_share.sent_msgs}"
+            )
+
+        # 3d. Shared OTP waiter B does NOT bump epoch or supersede newer v3 C, and rejects if invalidated during its clock wait!
+        hold_b3 = asyncio.Event()
+        ws_o3 = _KeepaliveFakeWS(idle_drop_s=None, account_id="VRTC123456", hold_balance_ev=hold_b3)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://ws.derivws.com/websockets/v3?app_id=1089",
+            allow_buy=False,
+            expected_account_id="VRTC123456",
+            ws_opener=lambda _u: ws_o3,
+            app_ping_interval_s=None,
+        ) as c_o3:
+            t_a = asyncio.create_task(
+                c_o3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in ws_o3.sent_msgs if "balance" in m) == 1, timeout_s=1.0)
+            t_b = asyncio.create_task(
+                c_o3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.01)
+            t_c = asyncio.create_task(
+                c_o3.establish_identity(
+                    account_id="VRTC123456", account_mode="demo", transport_kind="v3_authorize", pat="tok", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.02)
+            hold_b3.set()
+            res_a, res_b, res_c = await asyncio.gather(t_a, t_b, t_c, return_exceptions=True)
+            assert isinstance(res_a, _ex_k.ExecutorError), f"expected A superseded, got {res_a!r}"
+            assert isinstance(res_b, _ex_k.ExecutorError), f"expected shared waiter B superseded, got {res_b!r}"
+            assert isinstance(res_c, int) and res_c > 0 and c_o3.is_identity_verified(), (
+                f"shared waiter B must not supersede newer v3 C: res_c={res_c!r}"
+            )
+
+        # Shared OTP waiter B invalidated mid-venue-clock must raise ExecutorError instead of returning a clock value
+        hold_b4 = asyncio.Event()
+        hold_t4_a = asyncio.Event()
+        hold_t4_b = asyncio.Event()
+        ws_o4 = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678", hold_balance_ev=hold_b4, hold_time_ev=hold_t4_a)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_o4,
+            app_ping_interval_s=None,
+        ) as c_o4:
+            t_a4 = asyncio.create_task(
+                c_o4.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in ws_o4.sent_msgs if "balance" in m) == 1, timeout_s=1.0)
+            t_b4 = asyncio.create_task(
+                c_o4.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.01)
+            hold_b4.set()
+            await _wait_until(lambda: sum(1 for m in ws_o4.sent_msgs if "time" in m) == 1, timeout_s=1.0)
+            # Arm hold_t4_b BEFORE releasing A's time reply so B's time request is deterministically held!
+            ws_o4.hold_time_ev = hold_t4_b
+            hold_t4_a.set()
+            ep_a4 = await t_a4
+            assert ep_a4 > 0
+            await _wait_until(lambda: sum(1 for m in ws_o4.sent_msgs if "time" in m) == 2, timeout_s=1.0)
+            assert not t_b4.done()
+            t_bad4 = asyncio.create_task(
+                c_o4.establish_identity(
+                    account_id="DMO99999999", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.02)
+            hold_t4_b.set()
+            r_b4, r_bad4 = await asyncio.gather(t_b4, t_bad4, return_exceptions=True)
+            assert isinstance(r_b4, _ex_k.ExecutorError), f"superseded waiter B returned {r_b4!r} while unverified!"
+            assert isinstance(r_bad4, _ex_k.ExecutorError)
+            assert not c_o4.is_identity_verified()
+
+        # 3e. Stale gen-1 OTP bootstrap MUST NOT consume gen-2's single-use balance allowance!
+        gen_sockets: list[_KeepaliveFakeWS] = []
+        hold_g1_close = asyncio.Event()
+
+        def _open_gen_rot(_u: str) -> _KeepaliveFakeWS:
+            if not gen_sockets:
+                ws_g = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678", hold_close_ev=hold_g1_close)
+            else:
+                ws_g = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678")
+            gen_sockets.append(ws_g)
+            return ws_g
+
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=_open_gen_rot,
+            reconnect_base_s=0.01,
+            app_ping_interval_s=None,
+        ) as c_rot:
+            # Mark gen-1 disconnected before starting stale gen-1 establish_identity, then reconnect onto gen-2!
+            c_rot._connected.clear()
+            t_stale_otp = asyncio.create_task(
+                c_rot.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.02)
+            # Trigger EOF on gen-1 -> reader reconnects onto gen-2!
+            hold_g1_close.set()
+            await gen_sockets[0].close()
+            await _wait_until(lambda: c_rot.generation == 2 and c_rot.is_connected(), timeout_s=1.0)
+            try:
+                await t_stale_otp
+                raise AssertionError("stale gen-1 OTP attempt must fail on generation mismatch")
+            except _ex_k.ExecutorError as exc_rot:
+                assert "stale transport generation" in str(exc_rot) or "rotated" in str(exc_rot), str(exc_rot)
+            # Gen-2 balance allowance must STILL be untouched so fresh gen-2 bootstrap succeeds cleanly!
+            ep_g2 = await c_rot.establish_identity(
+                account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+            )
+            assert ep_g2 > 0 and c_rot.is_identity_verified() and c_rot.generation == 2
+
+        # 3e2. Queued OTP waiter rotating generations while waiting on _identity_lock MUST NOT consume gen-2's balance!
+        q_socks: list[_KeepaliveFakeWS] = []
+        q_hold_bal = asyncio.Event()
+
+        def _open_q_rot(_u: str) -> _KeepaliveFakeWS:
+            if not q_socks:
+                ws_q = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678", hold_balance_ev=q_hold_bal)
+            else:
+                ws_q = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678")
+            q_socks.append(ws_q)
+            return ws_q
+
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=_open_q_rot,
+            reconnect_base_s=0.01,
+            app_ping_interval_s=None,
+        ) as c_qrot:
+            t_q1 = asyncio.create_task(
+                c_qrot.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: sum(1 for m in q_socks[0].sent_msgs if "balance" in m) == 1, timeout_s=1.0)
+            # Queue a different-account OTP attempt on gen-1 behind _identity_lock, then EOF gen-1 -> reconnect onto gen-2!
+            t_q2 = asyncio.create_task(
+                c_qrot.establish_identity(
+                    account_id="DMO99999999", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await asyncio.sleep(0.02)
+            q_hold_bal.set()
+            await q_socks[0].close()
+            await _wait_until(lambda: c_qrot.generation == 2 and c_qrot.is_connected(), timeout_s=1.0)
+            r_q1, r_q2 = await asyncio.gather(t_q1, t_q2, return_exceptions=True)
+            assert isinstance(r_q1, _ex_k.ExecutorError) and isinstance(r_q2, _ex_k.ExecutorError)
+            assert sum(1 for m in q_socks[1].sent_msgs if "balance" in m) == 0, (
+                f"queued gen-1 OTP waiter leaked balance onto gen-2: {q_socks[1].sent_msgs}"
+            )
+            ep_q2 = await c_qrot.establish_identity(
+                account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+            )
+            assert ep_q2 > 0 and c_qrot.is_identity_verified() and c_qrot.generation == 2
+
+        # 3f. Same-generation EOF immediately after time reply (reconnect_max_attempts=0) must fail establish_identity!
+        ws_eof_t = _KeepaliveFakeWS(idle_drop_s=None, account_id="DMO12345678", eof_after_time=True)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_eof_t,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        ) as c_eof_t:
+            try:
+                await c_eof_t.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+                raise AssertionError("establish_identity must fail when EOF hits right after time reply")
+            except _ex_k.ExecutorError:
+                pass
+            assert not c_eof_t.is_identity_verified()
+
+        # 4. Authenticated ping gated strictly behind COMPLETED establish_identity (including venue clock + cancellation)!
+        hold_time = asyncio.Event()
+        ws_auth = _KeepaliveFakeWS(idle_drop_s=0.35, account_id="DMO12345678", hold_time_ev=hold_time)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_auth,
+            reconnect_base_s=0.02,
+            app_ping_interval_s=0.04,
+        ) as c_auth:
+            # Direct ping before bootstrap MUST fail closed at send gate
+            try:
+                await c_auth.request_public_read({"ping": 1}, timeout=1.0)
+                raise AssertionError("expected authenticated ping refused before establish_identity")
+            except _ex_k.ExecutorError:
+                pass
+            # Start establish_identity; balance completes but venue time is held pending -> ZERO pings allowed!
+            est_task = asyncio.create_task(
+                c_auth.establish_identity(
+                    account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+                )
+            )
+            await _wait_until(lambda: any("time" in m for m in ws_auth.sent_msgs), timeout_s=1.0)
+            await asyncio.sleep(0.12)
+            assert ws_auth.pings_rx == 0 and not c_auth.is_identity_verified(), (
+                f"ping slipped out before venue time completed: msgs={ws_auth.sent_msgs}"
+            )
+            # Cancel establish_identity mid-venue-clock -> MUST clear verification completely!
+            est_task.cancel()
+            try:
+                await est_task
+                raise AssertionError("expected CancelledError")
+            except asyncio.CancelledError:
+                pass
+            assert not c_auth.is_identity_verified(), "cancelled establish_identity left client verified!"
+            try:
+                await c_auth.request_public_read({"ping": 1}, timeout=1.0)
+                raise AssertionError("expected ping refused after cancelled establish_identity")
+            except _ex_k.ExecutorError:
+                pass
+
+        # Complete establish_identity on fresh auth client -> pings fire & keep generation==1 past idle_drop_s!
+        ws_auth2 = _KeepaliveFakeWS(idle_drop_s=0.22, account_id="DMO12345678")
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+            allow_buy=False,
+            expected_account_id="DMO12345678",
+            ws_opener=lambda _u: ws_auth2,
+            reconnect_base_s=0.02,
+            app_ping_interval_s=0.06,
+        ) as c_auth2:
+            await c_auth2.establish_identity(
+                account_id="DMO12345678", account_mode="demo", transport_kind="options_otp", timeout=2.0
+            )
+            assert c_auth2.is_identity_verified()
+            t_a2 = _tm_k.monotonic()
+            await _wait_until(lambda: c_auth2.stats["app_pings_sent"] >= 2 and (_tm_k.monotonic() - t_a2) >= 0.30, timeout_s=2.0)
+            assert c_auth2.generation == 1 and c_auth2.stats["reconnects"] == 0, (
+                f"verified auth client dropped despite keepalive: stats={c_auth2.stats} gen={c_auth2.generation}"
+            )
+
+        # 5. Watchdog MUST trip on silent ticks across marked pong, minimal pong, AND bare req_id errors (no msg_type/echo_req)!
+        for mode_name, kw_ws in (
+            ("marked_pong", {"minimal_pong": False, "bare_ping_error": False}),
+            ("minimal_pong", {"minimal_pong": True, "bare_ping_error": False}),
+            ("bare_req_id_error", {"minimal_pong": False, "bare_ping_error": True}),
+        ):
+            async with _ex_k.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/public",
+                allow_buy=False,
+                ws_opener=lambda _u, k=kw_ws: _KeepaliveFakeWS(idle_drop_s=None, **k),
+                reconnect_base_s=0.02,
+                silence_timeout_s=0.20,
+                app_ping_interval_s=0.05,
+            ) as c_sil:
+                await c_sil.subscribe({"ticks": "frxUSDJPY"})
+                await _wait_until(lambda: c_sil.stats.get("watchdog_trips", 0) >= 1, timeout_s=2.0)
+                if kw_ws["bare_ping_error"]:
+                    assert c_sil.stats["app_ping_errors"] >= 1, f"expected bare ping error in {mode_name}: {c_sil.stats}"
+                else:
+                    assert c_sil.stats["app_pings_sent"] >= 1, f"expected pongs in {mode_name}: {c_sil.stats}"
+
+        # 6. Late marked & eviction-proof high-range bare ping errors carrying subscription.id MUST NOT latch stream error,
+        #    pollute _pre_sub, or refresh _last_frame_at even after >70 subsequent pings!
+        ws_late = _KeepaliveFakeWS(idle_drop_s=None, reply_ping=False)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_late,
+            app_ping_interval_s=None,
+        ) as c_late:
+            sub_l = await c_late.subscribe({"ticks": "frxUSDJPY"})
+            assert sub_l.sub_id is not None
+            try:
+                await c_late.request_public_read({"ping": 1}, timeout=0.05)
+                raise AssertionError("expected ping timeout")
+            except _ex_k.DerivAPIError:
+                pass
+            first_ping_rid = ws_late.sent_msgs[-1]["req_id"]
+            assert first_ping_rid >= _ex_k._PING_REQ_ID_BASE
+            # Issue 70 more normal pings (would have evicted first_ping_rid from a 64-entry deque!)
+            ws_late.reply_ping = True
+            for _ in range(70):
+                p_ok = await c_late.request_public_read({"ping": 1}, timeout=1.0)
+                assert p_ok.get("ping") == "pong"
+            frozen_ts = c_late._last_frame_at - 10.0
+            c_late._last_frame_at = frozen_ts
+            # Inject late marked ping error + oldest bare ping error carrying registered/unknown subscription.id
+            c_late._dispatch({"msg_type": "ping", "subscription": {"id": sub_l.sub_id}, "error": {"code": "LateErr"}})
+            c_late._dispatch({"msg_type": "ping", "subscription": {"id": "sub-unknown-99"}, "error": {"code": "LateErr"}})
+            c_late._dispatch({"req_id": first_ping_rid, "subscription": {"id": sub_l.sub_id}, "error": {"code": "BareOldLate"}})
+            assert not c_late._background_failed.is_set(), f"late ping error latched background failure: {c_late._background_error}"
+            assert sub_l.error is None, f"late ping error poisoned sub.error: {sub_l.error}"
+            assert "sub-unknown-99" not in c_late._pre_sub, f"late ping error polluted _pre_sub: {c_late._pre_sub}"
+            assert c_late._last_frame_at == frozen_ts, "late ping error advanced _last_frame_at!"
+
+        # 7. Disconnect during suspended ping write produces ZERO 'Future exception was never retrieved' warnings!
+        loop_errs: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        orig_exc_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: loop_errs.append(dict(ctx)))
+        try:
+            disc_stall = asyncio.Event()
+            disc_entered = asyncio.Event()
+            ws_disc = _KeepaliveFakeWS(
+                idle_drop_s=None, stall_ping_send_ev=disc_stall, ping_send_entered_ev=disc_entered
+            )
+            async with _ex_k.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/public",
+                allow_buy=False,
+                ws_opener=lambda _u: ws_disc,
+                reconnect_base_s=0.02,
+                app_ping_interval_s=None,
+            ) as c_disc:
+                ping_t = asyncio.create_task(c_disc.request_public_read({"ping": 1}, timeout=1.0))
+                await asyncio.wait_for(disc_entered.wait(), timeout=1.0)
+                # Force socket close & fail_pending while ws.send() is suspended
+                c_disc._fail_pending(_ex_k.DerivAPIError("forced disconnect during send"))
+                await ws_disc.close()
+                try:
+                    await ping_t
+                    raise AssertionError("expected send disconnect error")
+                except _ex_k.DerivAPIError:
+                    pass
+            _gc_k.collect()
+            await asyncio.sleep(0.02)
+            assert not any("never retrieved" in str(e.get("message", "")) for e in loop_errs), (
+                f"unretrieved future exception detected: {loop_errs}"
+            )
+        finally:
+            loop.set_exception_handler(orig_exc_handler)
+
+        # 8. Overlapping initial connect() calls serialize cleanly with zero leaked sockets/readers!
+        open_started = asyncio.Event()
+        open_release = asyncio.Event()
+        opened_sockets: list[_KeepaliveFakeWS] = []
+
+        async def _slow_opener(_u: str) -> _KeepaliveFakeWS:
+            open_started.set()
+            await open_release.wait()
+            ws_o = _KeepaliveFakeWS(idle_drop_s=None)
+            opened_sockets.append(ws_o)
+            return ws_o
+
+        c_ov = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_slow_opener,
+            app_ping_interval_s=0.08,
+        )
+        t_c1 = asyncio.create_task(c_ov.connect())
+        await asyncio.wait_for(open_started.wait(), timeout=1.0)
+        t_c2 = asyncio.create_task(c_ov.connect())
+        await asyncio.sleep(0.02)
+        open_release.set()
+        await asyncio.gather(t_c1, t_c2)
+        assert len(opened_sockets) == 1, f"overlapping connect opened duplicate sockets: {len(opened_sockets)}"
+        reader_ref = c_ov._reader_task
+        await c_ov.close()
+        assert opened_sockets[0].closed and reader_ref is not None and reader_ref.done()
+
+        # 8b. close() winning during blocked initial connect() tears down socket and raises DerivAPIError("client closed")!
+        open_started2 = asyncio.Event()
+        open_release2 = asyncio.Event()
+        opened_sockets2: list[_KeepaliveFakeWS] = []
+
+        async def _slow_opener2(_u: str) -> _KeepaliveFakeWS:
+            open_started2.set()
+            await open_release2.wait()
+            ws_o2 = _KeepaliveFakeWS(idle_drop_s=None)
+            opened_sockets2.append(ws_o2)
+            return ws_o2
+
+        c_ov2 = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_slow_opener2,
+            app_ping_interval_s=0.08,
+        )
+        t_open2 = asyncio.create_task(c_ov2.connect())
+        await asyncio.wait_for(open_started2.wait(), timeout=1.0)
+        await c_ov2.close()
+        open_release2.set()
+        try:
+            await t_open2
+            raise AssertionError("connect() must raise DerivAPIError when close() won during open")
+        except _ex_k.DerivAPIError as exc_cl:
+            assert "client closed" in str(exc_cl)
+        assert len(opened_sockets2) == 1 and opened_sockets2[0].closed and c_ov2._ws is None and c_ov2._app_ping_task is None
+
+        # 8c. Failed opener after close() wins also raises DerivAPIError("client closed") (never raw OSError)!
+        open_started3 = asyncio.Event()
+        open_release3 = asyncio.Event()
+
+        async def _failing_opener3(_u: str) -> _KeepaliveFakeWS:
+            open_started3.set()
+            await open_release3.wait()
+            raise OSError("handshake failed after shutdown")
+
+        c_ov3 = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_failing_opener3,
+            app_ping_interval_s=0.08,
+        )
+        t_open3 = asyncio.create_task(c_ov3.connect())
+        await asyncio.wait_for(open_started3.wait(), timeout=1.0)
+        await c_ov3.close()
+        open_release3.set()
+        try:
+            await t_open3
+            raise AssertionError("connect() must raise DerivAPIError('client closed') when opener fails post-close")
+        except _ex_k.DerivAPIError as exc_cl3:
+            assert "client closed" in str(exc_cl3)
+
+        # 9. Transient ping errors recover cleanly + bounded outbound_log + mixed capability rejection
+        err_events: list[tuple[str, dict[str, Any]]] = []
+        ws_err = _KeepaliveFakeWS(idle_drop_s=None, fail_first_n_pings=1, bad_pong_once=True)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_err,
+            app_ping_interval_s=0.05,
+            on_event=lambda ev, fields: err_events.append((ev, fields)),
+        ) as c_err:
+            await _wait_until(
+                lambda: c_err.stats["app_ping_errors"] >= 2 and c_err.stats["app_pings_sent"] >= 1,
+                timeout_s=2.0,
+            )
+            assert c_err._dead is None and not c_err._background_failed.is_set()
+            assert any(ev == "app_ping_failed" for ev, _ in err_events)
+
+        ws_cap = _KeepaliveFakeWS(idle_drop_s=None)
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_cap,
+            app_ping_interval_s=None,
+        ) as c_cap:
+            try:
+                await c_cap.request_public_read({"ping": 1, "buy": "evil"})
+                raise AssertionError("expected mixed ping+buy payload rejection")
+            except _ex_k.ExecutorError:
+                pass
+            for _ in range(_ex_k.OUTBOUND_LOG_MAXLEN + 44):
+                r = await c_cap.request_public_read({"ping": 1})
+                assert r.get("ping") == "pong"
+            assert len(c_cap.outbound_log) == _ex_k.OUTBOUND_LOG_MAXLEN, (
+                f"outbound_log must stay bounded at {_ex_k.OUTBOUND_LOG_MAXLEN}, got {len(c_cap.outbound_log)}"
+            )
+
+        # 10a. Cancelling an async-with owner with keepalive enabled MUST still complete full socket & reader teardown!
+        ws_ctx_c = _KeepaliveFakeWS(idle_drop_s=None)
+        c_ctx_c = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_ctx_c,
+            app_ping_interval_s=30.0,
+        )
+        ctx_entered = asyncio.Event()
+
+        async def _use_ctx_c() -> None:
+            async with c_ctx_c:
+                ctx_entered.set()
+                await asyncio.Event().wait()
+
+        t_owner_c = asyncio.create_task(_use_ctx_c())
+        await asyncio.wait_for(ctx_entered.wait(), timeout=1.0)
+        rd_ctx_c = c_ctx_c._reader_task
+        assert rd_ctx_c is not None
+        t_owner_c.cancel()
+        await asyncio.gather(t_owner_c, return_exceptions=True)
+        assert t_owner_c.cancelled(), "expected owner task cancelled"
+        assert ws_ctx_c.close_calls == 1, f"expected 1 close call on cancelled async-with exit, got {ws_ctx_c.close_calls}"
+        assert rd_ctx_c.done(), "reader task leaked after cancelled async-with exit"
+        assert not c_ctx_c._connected.is_set(), "connected flag stayed set after cancelled async-with exit"
+
+        # 10a2. Cancellation delivered DURING __aexit__ while ws.close() is held open MUST finish teardown before propagating!
+        for cancel_in_body in (False, True):
+            aexit_hold_close = asyncio.Event()
+            aexit_entered = asyncio.Event()
+            ws_aexit = _KeepaliveFakeWS(idle_drop_s=None, hold_close_ev=aexit_hold_close)
+            c_aexit = _ex_k.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/public",
+                allow_buy=False,
+                ws_opener=lambda _u: ws_aexit,
+                app_ping_interval_s=30.0,
+            )
+
+            async def _use_aexit(cancel_body: bool = cancel_in_body) -> None:
+                async with c_aexit:
+                    aexit_entered.set()
+                    if cancel_body:
+                        await asyncio.Event().wait()
+
+            t_aexit = asyncio.create_task(_use_aexit())
+            try:
+                await asyncio.wait_for(aexit_entered.wait(), timeout=1.0)
+                if cancel_in_body:
+                    t_aexit.cancel()
+                await _wait_until(lambda: ws_aexit.close_calls == 1, timeout_s=1.0)
+                assert not t_aexit.done() and not ws_aexit.closed
+                # Deliver cancellation DURING __aexit__ while ws.close() is blocked!
+                t_aexit.cancel()
+                await asyncio.sleep(0.02)
+                assert not t_aexit.done(), "__aexit__ abandoned in-flight socket teardown on cancellation!"
+            finally:
+                aexit_hold_close.set()
+            await asyncio.gather(t_aexit, return_exceptions=True)
+            assert t_aexit.cancelled(), f"expected owner cancelled (cancel_in_body={cancel_in_body})"
+            assert ws_aexit.closed and ws_aexit.close_calls == 1, (
+                f"expected single completed socket close, closed={ws_aexit.closed} calls={ws_aexit.close_calls}"
+            )
+
+        # 10b. Cancelling direct close() while joining a slow reader propagates CancelledError while shielded teardown completes!
+        class _SlowCancelReaderWS(_KeepaliveFakeWS):
+            async def recv(self) -> str:
+                try:
+                    return await super().recv()
+                except asyncio.CancelledError:
+                    await asyncio.shield(asyncio.sleep(0.05))
+                    raise
+
+        ws_slow_rd = _SlowCancelReaderWS(idle_drop_s=None)
+        c_slow_rd = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_slow_rd,
+            app_ping_interval_s=30.0,
+        )
+        await c_slow_rd.connect()
+        rd_slow = c_slow_rd._reader_task
+        assert rd_slow is not None
+        t_cl_slow = asyncio.create_task(c_slow_rd.close())
+        await asyncio.sleep(0.01)
+        t_cl_slow.cancel()
+        try:
+            await t_cl_slow
+            raise AssertionError("direct close() swallowed caller CancelledError while joining slow reader!")
+        except asyncio.CancelledError:
+            pass
+        await _wait_until(lambda: rd_slow.done() and ws_slow_rd.close_calls == 1 and ws_slow_rd.closed, timeout_s=1.0)
+        await c_slow_rd.close()
+        assert ws_slow_rd.close_calls == 1
+
+        # 10c. Direct opportunistic ping racing with close() holding ws.close() open MUST NEVER double-close the socket!
+        rc_stall = asyncio.Event()
+        rc_entered = asyncio.Event()
+        rc_hold_close = asyncio.Event()
+        ws_rc = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            stall_ping_send_ev=rc_stall,
+            ping_send_entered_ev=rc_entered,
+            ping_cancel_cleanup_delay_s=0.25,
+            hold_close_ev=rc_hold_close,
+        )
+        c_rc = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_rc,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        )
+        await c_rc.connect()
+        try:
+            t_rc_ping = asyncio.create_task(
+                c_rc.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25)
+            )
+            await asyncio.wait_for(rc_entered.wait(), timeout=1.0)
+            t_rc_close = asyncio.create_task(c_rc.close())
+            # Wait >60ms while ws.close() is held open so ping's 50ms cleanup calls _retire_wedged_ws concurrently!
+            await asyncio.sleep(0.08)
+            assert ws_rc.close_calls == 1, f"shutdown + retirement race double-closed socket: close_calls={ws_rc.close_calls}"
+        finally:
+            rc_hold_close.set()
+        await asyncio.wait_for(t_rc_close, timeout=1.0)
+        try:
+            await t_rc_ping
+            raise AssertionError("expected uncancelled direct ping to raise DerivAPIError('client closed')")
+        except _ex_k.DerivAPIError as exc_rc_p:
+            assert "client closed" in str(exc_rc_p), f"unexpected direct ping close error: {exc_rc_p}"
+        assert ws_rc.close_calls == 1, f"expected single ws.close() across shutdown+retirement race, got {ws_rc.close_calls}"
+
+        # 10c2. Fast ws.close() during 50ms ping cancel grace period MUST NOT spin _close_once() while failed pending awaits pop!
+        sp_stall = asyncio.Event()
+        sp_entered = asyncio.Event()
+        ws_sp = _KeepaliveFakeWS(
+            idle_drop_s=None,
+            stall_ping_send_ev=sp_stall,
+            ping_send_entered_ev=sp_entered,
+            ping_cancel_cleanup_delay_s=0.12,
+        )
+        c_sp = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_sp,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        )
+        close_once_calls = 0
+        orig_close_once = c_sp._close_once
+
+        async def _counted_close_once() -> None:
+            nonlocal close_once_calls
+            close_once_calls += 1
+            await orig_close_once()
+
+        c_sp._close_once = _counted_close_once  # type: ignore[method-assign]
+        await c_sp.connect()
+        t_sp_ping = asyncio.create_task(
+            c_sp.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25)
+        )
+        await asyncio.wait_for(sp_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(c_sp.close(), timeout=1.0)
+        try:
+            await t_sp_ping
+            raise AssertionError("expected DerivAPIError('client closed') on direct ping after fast close")
+        except _ex_k.DerivAPIError as exc_sp:
+            assert "client closed" in str(exc_sp), f"unexpected fast-close ping error: {exc_sp}"
+        await c_sp.close()
+        assert close_once_calls <= 2, f"close() spun _close_once() {close_once_calls} times during pending cleanup!"
+        assert ws_sp.close_calls == 1
+
+        # 10c3. Fast ws.close() MUST join an active opportunistic writer task before close() reports teardown complete!
+        wr_stall = asyncio.Event()
+        wr_entered = asyncio.Event()
+        wr_release = asyncio.Event()
+        wr_finished = asyncio.Event()
+
+        class _HeldCancelPingWS(_KeepaliveFakeWS):
+            async def send(self, raw: str) -> None:
+                msg_w = _json_k.loads(raw)
+                if "ping" in msg_w:
+                    wr_entered.set()
+                    try:
+                        await wr_stall.wait()
+                    except asyncio.CancelledError:
+                        while not wr_release.is_set():
+                            try:
+                                await wr_release.wait()
+                            except asyncio.CancelledError:
+                                continue
+                        wr_finished.set()
+                        raise
+                await super().send(raw)
+
+        ws_wr = _HeldCancelPingWS(idle_drop_s=None)
+        c_wr = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_wr,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        )
+        await c_wr.connect()
+        t_wr_ping = asyncio.create_task(
+            c_wr.request_public_read({"ping": 1}, timeout=1.0, opportunistic=True, send_timeout_fn=lambda: 0.25)
+        )
+        await asyncio.wait_for(wr_entered.wait(), timeout=1.0)
+        t_wr_close = asyncio.create_task(c_wr.close())
+        try:
+            await asyncio.sleep(0.08)
+            assert ws_wr.closed and ws_wr.close_calls == 1
+            assert not t_wr_close.done(), "close() returned before active opportunistic writer finished!"
+        finally:
+            wr_release.set()
+        await asyncio.wait_for(t_wr_close, timeout=1.0)
+        assert wr_finished.is_set()
+        try:
+            await t_wr_ping
+            raise AssertionError("expected DerivAPIError('client closed') on direct ping")
+        except _ex_k.DerivAPIError as exc_wr:
+            assert "client closed" in str(exc_wr)
+        assert ws_wr.close_calls == 1
+
+        # 10c4. Repeated stalled opportunistic writers across reconnects MUST cap active writers & reapers at _MAX_ACTIVE_OPT_SEND_TASKS!
+        cap_release = asyncio.Event()
+        cap_socks: list[_KeepaliveFakeWS] = []
+
+        class _CapStallWS(_KeepaliveFakeWS):
+            async def send(self, raw: str) -> None:
+                msg_c = _json_k.loads(raw)
+                if "ping" in msg_c:
+                    try:
+                        await cap_release.wait()
+                    except asyncio.CancelledError:
+                        while not cap_release.is_set():
+                            try:
+                                await cap_release.wait()
+                            except asyncio.CancelledError:
+                                continue
+                        raise
+                await super().send(raw)
+
+        def _open_cap_stall(_u: str) -> _CapStallWS:
+            ws_n = _CapStallWS(idle_drop_s=None)
+            cap_socks.append(ws_n)
+            return ws_n
+
+        c_wcap = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_open_cap_stall,
+            reconnect_base_s=0.005,
+            app_ping_interval_s=None,
+        )
+        await c_wcap.connect()
+        try:
+            max_cap = _ex_k._MAX_ACTIVE_OPT_SEND_TASKS
+            for idx_w in range(max_cap):
+                gen_i = c_wcap.generation
+                try:
+                    await c_wcap.request_public_read(
+                        {"ping": 1}, timeout=0.5, opportunistic=True, send_timeout_fn=lambda: 0.02
+                    )
+                    raise AssertionError("expected stalled writer timeout")
+                except _ex_k.DerivAPIError:
+                    pass
+                await _wait_until(lambda g=gen_i: c_wcap.generation > g and c_wcap.is_connected(), timeout_s=1.0)
+            assert len(c_wcap._active_opt_send_tasks) == max_cap
+            assert len(c_wcap._retired_reap_tasks) == max_cap
+            # Next opportunistic ping MUST immediately skip without creating another writer or retiring the socket!
+            gen_after = c_wcap.generation
+            try:
+                await c_wcap.request_public_read({"ping": 1}, timeout=0.5, opportunistic=True, send_timeout_fn=lambda: 0.02)
+                raise AssertionError("expected opportunistic_send_skipped_busy at live writer cap")
+            except _ex_k.DerivAPIError as exc_cap:
+                assert "opportunistic_send_skipped_busy" in str(exc_cap), str(exc_cap)
+            assert c_wcap.generation == gen_after
+            assert len(c_wcap._active_opt_send_tasks) == max_cap
+            assert len(c_wcap._retired_reap_tasks) == max_cap
+        finally:
+            cap_release.set()
+            await asyncio.wait_for(c_wcap.close(), timeout=1.0)
+        assert c_wcap._active_opt_send_tasks == [] and c_wcap._retired_reap_tasks == []
+
+        # 10c5. Pending retired reapers / close tasks MUST also enforce _MAX_ACTIVE_OPT_SEND_TASKS even when live writers == 0!
+        reap_hold_close = asyncio.Event()
+        reap_socks: list[_KeepaliveFakeWS] = []
+
+        class _ReapCapWS(_KeepaliveFakeWS):
+            async def send(self, raw: str) -> None:
+                msg_r = _json_k.loads(raw)
+                if "ping" in msg_r:
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        # Sleep 70ms (> 50ms cleanup budget so _retire_wedged_ws fires), then exit so live writer count returns to 0!
+                        end_r = _tm_k.monotonic() + 0.07
+                        while _tm_k.monotonic() < end_r:
+                            try:
+                                await asyncio.sleep(max(0.005, end_r - _tm_k.monotonic()))
+                            except asyncio.CancelledError:
+                                continue
+                        raise
+                await super().send(raw)
+
+            async def recv(self) -> str:
+                # Drop reader immediately once close() is invoked (while close() itself stays held on reap_hold_close)!
+                while not self.closed and self.close_calls == 0:
+                    try:
+                        return await asyncio.wait_for(self.q.get(), timeout=0.01)
+                    except asyncio.TimeoutError:
+                        continue
+                raise _wse_k.ConnectionClosedError(None, None)
+
+        def _open_reap_cap(_u: str) -> _ReapCapWS:
+            ws_r = _ReapCapWS(idle_drop_s=None, hold_close_ev=reap_hold_close)
+            reap_socks.append(ws_r)
+            return ws_r
+
+        c_rcap = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=_open_reap_cap,
+            reconnect_base_s=0.005,
+            app_ping_interval_s=None,
+        )
+        await c_rcap.connect()
+        try:
+            max_cap_r = _ex_k._MAX_ACTIVE_OPT_SEND_TASKS
+            for _ in range(max_cap_r):
+                gen_r = c_rcap.generation
+                try:
+                    await c_rcap.request_public_read(
+                        {"ping": 1}, timeout=0.5, opportunistic=True, send_timeout_fn=lambda: 0.015
+                    )
+                    raise AssertionError("expected stalled ping timeout")
+                except _ex_k.DerivAPIError:
+                    pass
+                await _wait_until(lambda g=gen_r: c_rcap.generation > g and c_rcap.is_connected(), timeout_s=1.0)
+            # Wait for all writers to exit while their socket close / reap tasks stay held open!
+            await _wait_until(lambda: all(t.done() for t in c_rcap._active_opt_send_tasks), timeout_s=1.0)
+            assert sum(1 for t in c_rcap._retired_reap_tasks if not t.done()) == max_cap_r
+            gen_r_after = c_rcap.generation
+            try:
+                await c_rcap.request_public_read({"ping": 1}, timeout=0.5, opportunistic=True, send_timeout_fn=lambda: 0.02)
+                raise AssertionError("expected opportunistic_send_skipped_busy at live reaper/close cap")
+            except _ex_k.DerivAPIError as exc_rcap:
+                assert "opportunistic_send_skipped_busy" in str(exc_rcap), str(exc_rcap)
+            assert c_rcap.generation == gen_r_after
+            assert sum(1 for t in c_rcap._retired_reap_tasks if not t.done()) == max_cap_r
+        finally:
+            reap_hold_close.set()
+            await asyncio.wait_for(c_rcap.close(), timeout=1.0)
+        assert c_rcap._retired_reap_tasks == []
+
+        # 10d. Opportunistic ping invalidated by concurrent v3 reauth before writer task runs MUST NOT write to wire!
+        inv_hold_bal = asyncio.Event()
+        inv_hold_t1 = asyncio.Event()
+        inv_hold_t2 = asyncio.Event()
+        ping_verified_states: list[bool] = []
+
+        class _ObservePingAuthWS(_KeepaliveFakeWS):
+            def __init__(self, **kw: Any) -> None:
+                super().__init__(**kw)
+                self.client_ref: Any = None
+
+            async def send(self, text: str) -> None:
+                msg_o = _json_k.loads(text)
+                if "ping" in msg_o and self.client_ref is not None:
+                    ping_verified_states.append(bool(self.client_ref.is_identity_verified()))
+                await super().send(text)
+
+        ws_inv = _ObservePingAuthWS(
+            idle_drop_s=None,
+            account_id="VRTC123456",
+            hold_balance_ev=inv_hold_bal,
+            hold_time_ev=inv_hold_t1,
+        )
+        async with _ex_k.SotaDerivAsyncClient(
+            "wss://ws.derivws.com/websockets/v3?app_id=1089",
+            allow_buy=False,
+            expected_account_id="VRTC123456",
+            ws_opener=lambda _u: ws_inv,
+            app_ping_interval_s=None,
+        ) as c_inv:
+            ws_inv.client_ref = c_inv
+            t_inv_h = asyncio.create_task(
+                c_inv.establish_identity(account_id="VRTC123456", account_mode="demo", transport_kind="options_otp", timeout=2.0)
+            )
+            await _wait_until(lambda: sum(1 for m in ws_inv.sent_msgs if "balance" in m) == 1, timeout_s=1.0)
+            t_inv_s = asyncio.create_task(
+                c_inv.establish_identity(account_id="VRTC123456", account_mode="demo", transport_kind="options_otp", timeout=2.0)
+            )
+            await asyncio.sleep(0.01)
+            inv_hold_bal.set()
+            await _wait_until(lambda: sum(1 for m in ws_inv.sent_msgs if "time" in m) == 1, timeout_s=1.0)
+            ws_inv.hold_time_ev = inv_hold_t2
+            inv_hold_t1.set()
+            await t_inv_h
+            await _wait_until(lambda: sum(1 for m in ws_inv.sent_msgs if "time" in m) == 2, timeout_s=1.0)
+            assert c_inv.is_identity_verified() and c_inv._identity_lock.locked()
+            # Schedule v3_authorize reauth AND mutate caller's payload dict AFTER initial check and BEFORE _do_opt_send runs!
+            t_inv_reauth_box: list[asyncio.Task[Any]] = []
+            mutable_ping_payload: dict[str, Any] = {"ping": 1}
+            orig_val_inv = c_inv._validate_send_capability
+            ping_val_calls = 0
+
+            def _spy_val_inv(send_class: str, payload: dict[str, Any], *, expected_generation: int | None = None) -> None:
+                nonlocal ping_val_calls
+                orig_val_inv(send_class, payload, expected_generation=expected_generation)
+                if send_class == "public_read" and "ping" in payload:
+                    ping_val_calls += 1
+                    if ping_val_calls == 1:
+                        # Mutate caller dict to ticks AND start reauth before _do_opt_send executes!
+                        mutable_ping_payload.clear()
+                        mutable_ping_payload["ticks"] = "frxUSDJPY"
+                        t_inv_reauth_box.append(
+                            asyncio.create_task(
+                                c_inv.establish_identity(
+                                    account_id="VRTC123456",
+                                    account_mode="demo",
+                                    transport_kind="v3_authorize",
+                                    pat="tok_inv",
+                                    timeout=2.0,
+                                )
+                            )
+                        )
+
+            c_inv._validate_send_capability = _spy_val_inv  # type: ignore[method-assign]
+            t_inv_ping = asyncio.create_task(
+                c_inv.request_public_read(mutable_ping_payload, timeout=1.0, opportunistic=True)
+            )
+            await _wait_until(lambda: len(t_inv_reauth_box) == 1, timeout_s=1.0)
+            await asyncio.sleep(0.02)
+            inv_hold_t2.set()
+            r_inv_p, r_inv_s, r_inv_r = await asyncio.gather(
+                t_inv_ping, t_inv_s, t_inv_reauth_box[0], return_exceptions=True
+            )
+            assert ping_val_calls == 1, f"expected initial check to pass and writer-task recheck to fail, got {ping_val_calls}"
+            assert ping_verified_states == [], (
+                f"opportunistic ping wrote while unverified! states={ping_verified_states}"
+            )
+            assert isinstance(r_inv_p, _ex_k.ExecutorError), (
+                f"expected opportunistic ping rejected by writer-task recheck, got {r_inv_p!r}"
+            )
+            assert isinstance(r_inv_s, _ex_k.ExecutorError)
+            assert isinstance(r_inv_r, int) and r_inv_r > 0 and c_inv.is_identity_verified()
+
+        # 10e. Silence watchdog closing socket mid-handshake racing with client.close() MUST NOT double-close & preserves code=1011!
+        wd_hold_close = asyncio.Event()
+        ws_wd = _KeepaliveFakeWS(idle_drop_s=None, hold_close_ev=wd_hold_close)
+        c_wd = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_wd,
+            silence_timeout_s=0.06,
+            reconnect_max_attempts=0,
+            app_ping_interval_s=None,
+        )
+        await c_wd.connect()
+        try:
+            await c_wd.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            await _wait_until(lambda: ws_wd.close_calls == 1, timeout_s=1.0)
+            assert ws_wd.close_kwargs_log == [{"code": 1011, "reason": "silence watchdog"}], (
+                f"unexpected watchdog close kwargs: {ws_wd.close_kwargs_log}"
+            )
+            t_wd_close = asyncio.create_task(c_wd.close())
+            await asyncio.sleep(0.03)
+            assert ws_wd.close_calls == 1, f"watchdog + close() race double-closed socket: {ws_wd.close_calls}"
+        finally:
+            wd_hold_close.set()
+        await asyncio.wait_for(t_wd_close, timeout=1.0)
+        assert ws_wd.close_calls == 1 and ws_wd.closed
+
+    asyncio.run(_run_all())
+
+    # 10a3. Runner shutdown cancelling both an orphaned __aexit__ owner AND _close_task MUST NOT spin!
+    async def _run_shutdown_no_spin() -> None:
+        cl_started = asyncio.Event()
+        never_ev = asyncio.Event()
+        ws_shut = _KeepaliveFakeWS(idle_drop_s=None, hold_close_ev=never_ev)
+
+        async def _orphaned_owner() -> None:
+            async with _ex_k.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/public",
+                allow_buy=False,
+                ws_opener=lambda _u: ws_shut,
+                app_ping_interval_s=30.0,
+            ):
+                pass
+
+        asyncio.create_task(_orphaned_owner())
+        await _wait_until(lambda: ws_shut.close_calls == 1, timeout_s=1.0)
+        cl_started.set()
+        assert cl_started.is_set()
+
+    t_shut0 = _tm_k.monotonic()
+    asyncio.run(_run_shutdown_no_spin())
+    assert (_tm_k.monotonic() - t_shut0) < 2.0, "runner shutdown hung in __aexit__ after _close_task cancellation!"
+
+    # 10a4. Runner shutdown cancelling _close_task while joining a reader in cancellation cleanup MUST NOT lose cancel or hang!
+    async def _run_early_reader_shutdown() -> tuple[Any, Any, Any]:
+        rd_started = asyncio.Event()
+        rd_in_cleanup = asyncio.Event()
+
+        class _EarlyShutWS(_KeepaliveFakeWS):
+            async def recv(self) -> str:
+                rd_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    rd_in_cleanup.set()
+                    await asyncio.Event().wait()
+                return ""
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.close_calls += 1
+                await asyncio.Event().wait()
+
+        ws_es = _EarlyShutWS(idle_drop_s=None)
+        c_es = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_es,
+            app_ping_interval_s=30.0,
+        )
+
+        async def _es_owner() -> None:
+            async with c_es:
+                await rd_started.wait()
+
+        t_es = asyncio.create_task(_es_owner())
+        await asyncio.wait_for(rd_in_cleanup.wait(), timeout=1.0)
+        assert not t_es.done() and c_es._close_task is not None and not c_es._close_task.done() and ws_es.close_calls == 0
+        return c_es, t_es, ws_es
+
+    t_es0 = _tm_k.monotonic()
+    c_es_done, t_es_done, ws_es_done = asyncio.run(_run_early_reader_shutdown())
+    assert (_tm_k.monotonic() - t_es0) < 2.0, "runner shutdown hung while joining reader cancellation cleanup!"
+    assert c_es_done._close_task is not None and c_es_done._close_task.cancelled()
+    assert t_es_done.cancelled() and ws_es_done.close_calls == 0
+
+    # 10a5. Real pinned websockets PausedTransport during runner shutdown MUST bound close drain & abort transport!
+    from websockets.asyncio.client import ClientConnection as _WsClientConn
+    from websockets.client import ClientProtocol as _WsClientProto
+    from websockets.protocol import State as _WsState
+    from websockets.uri import parse_uri as _ws_parse_uri
+
+    async def _run_paused_ws_shutdown() -> tuple[list[bool], asyncio.Task[Any], Any]:
+        p_url = "wss://api.derivws.com/trading/v1/options/ws/public"
+        p_aborted: list[bool] = []
+        p_owner_box: list[asyncio.Task[Any]] = []
+
+        class _PausedTransport(asyncio.Transport):
+            def is_closing(self) -> bool:
+                return False
+
+            def pause_reading(self) -> None:
+                pass
+
+            def resume_reading(self) -> None:
+                pass
+
+            def set_write_buffer_limits(self, high: int | None = None, low: int | None = None) -> None:
+                pass
+
+            def write_eof(self) -> None:
+                pass
+
+            def can_write_eof(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def write(self, data: bytes | bytearray | memoryview) -> None:
+                if p_owner_box:
+                    asyncio.get_running_loop().call_later(0.05, p_owner_box[0].cancel)
+
+            def abort(self) -> None:
+                p_aborted.append(True)
+
+        ws_p = _WsClientConn(_WsClientProto(_ws_parse_uri(p_url), state=_WsState.OPEN), ping_interval=None, close_timeout=0.02)
+        ws_p.connection_made(_PausedTransport())
+        ws_p.pause_writing()
+        c_p = _ex_k.SotaDerivAsyncClient(p_url, allow_buy=False, ws_opener=lambda _u: ws_p)
+        p_ready = asyncio.Event()
+
+        async def _p_owner() -> None:
+            async with c_p:
+                p_ready.set()
+                await asyncio.Event().wait()
+
+        t_p_own = asyncio.create_task(_p_owner())
+        p_owner_box.append(t_p_own)
+        await asyncio.wait_for(p_ready.wait(), timeout=1.0)
+        return p_aborted, t_p_own, ws_p
+
+    t_p0 = _tm_k.monotonic()
+    p_aborted_res, t_p_own_res, ws_p_res = asyncio.run(_run_paused_ws_shutdown())
+    assert (_tm_k.monotonic() - t_p0) < 1.0, "paused transport runner shutdown exceeded bound!"
+    assert p_aborted_res == [True] and t_p_own_res.cancelled() and len(ws_p_res.drain_waiters) == 0
+
+    # 10a6. Runner shutdown while close() joins app_ping writer cleanup MUST NOT spawn post-snapshot retire/reap tasks!
+    async def _run_ping_shutdown_no_orphans() -> Any:
+        pg_entered = asyncio.Event()
+        pg_in_cleanup = asyncio.Event()
+
+        class _PingShutWS(_KeepaliveFakeWS):
+            async def send(self, raw: str) -> None:
+                msg_ps = _json_k.loads(raw)
+                if "ping" in msg_ps:
+                    pg_entered.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        pg_in_cleanup.set()
+                        await asyncio.Event().wait()
+                await super().send(raw)
+
+        ws_ps = _PingShutWS(idle_drop_s=None)
+        c_ps = _ex_k.SotaDerivAsyncClient(
+            "wss://api.derivws.com/trading/v1/options/ws/public",
+            allow_buy=False,
+            ws_opener=lambda _u: ws_ps,
+            app_ping_interval_s=0.02,
+        )
+        await c_ps.connect()
+        await asyncio.wait_for(pg_entered.wait(), timeout=1.0)
+        asyncio.create_task(c_ps.close())
+        await asyncio.wait_for(pg_in_cleanup.wait(), timeout=1.0)
+        return c_ps
+
+    c_ps_done = asyncio.run(_run_ping_shutdown_no_orphans())
+    assert c_ps_done._ws_close_tasks == [], f"orphan ws_close_tasks spawned during closing: {c_ps_done._ws_close_tasks}"
+    assert c_ps_done._retired_reap_tasks == [], f"orphan retired_reap_tasks spawned during closing: {c_ps_done._retired_reap_tasks}"
+    assert _ex_k.APP_PING_INTERVAL_S == 30.0, f"unexpected APP_PING_INTERVAL_S={_ex_k.APP_PING_INTERVAL_S}"
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -10669,6 +12365,7 @@ def main() -> int:
         test_weekend_market_closed_standby_and_reopen,
         test_audnzd_5book_cutover_config_preflight_and_mvt,
         test_audnzd_5book_adversarial_hardening,
+        test_app_ping_keepalive_and_bounded_outbound_log,
     ]
     for fn in tests:
         fn()

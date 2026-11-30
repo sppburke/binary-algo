@@ -44,6 +44,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -826,13 +827,16 @@ def resolve_and_validate_sota_runtime_config(
 # ---------------------------------------------------------------------------
 
 _CLASS_ALLOWED_PRIMARY_KEYS: dict[str, frozenset[str]] = {
-    "public_read": frozenset({"ticks", "ticks_history", "forget"}),
+    "public_read": frozenset({"ticks", "ticks_history", "forget", "ping"}),
     "identity": frozenset({"authorize", "balance", "time"}),
     "account_read": frozenset({"portfolio", "statement", "profit_table", "proposal_open_contract", "balance"}),
     "proposal": frozenset({"proposal"}),
     "trade_mutation": frozenset({"buy", "sell"}),
 }
 _ALL_MUTATION_KEYS = frozenset({"buy", "sell"})
+OUTBOUND_LOG_MAXLEN = 256
+_PING_REQ_ID_BASE = 1_000_000_000
+_MAX_ACTIVE_OPT_SEND_TASKS = 4
 
 
 class SotaDerivAsyncClient(DerivAsyncClient):
@@ -847,32 +851,51 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         handoff_lock_path: Path | None = None,
         pre_send_guard_fn: Callable[[str, dict[str, Any]], None] | None = None,
         ws_opener: Callable[[str], Any] | None = None,
+        app_ping_interval_s: float | None = None,
         **kwargs: Any,
     ):
+        if app_ping_interval_s is not None:
+            if isinstance(app_ping_interval_s, bool) or not math.isfinite(float(app_ping_interval_s)) or float(app_ping_interval_s) <= 0.0:
+                raise ValueError(f"app_ping_interval_s must be finite > 0, got {app_ping_interval_s!r}")
         super().__init__(url=url, **kwargs)
         self.allow_buy = bool(allow_buy)
         self.expected_account_id = expected_account_id
         self.handoff_lock_path = handoff_lock_path
         self.pre_send_guard_fn = pre_send_guard_fn
         self._ws_opener = ws_opener
+        self.app_ping_interval_s: float | None = float(app_ping_interval_s) if app_ping_interval_s is not None else None
+        self._app_ping_task: asyncio.Task[Any] | None = None
+        self._last_outbound_json_at: float = time.monotonic()
+        self._connect_lock = asyncio.Lock()
+        self._identity_lock = asyncio.Lock()
+        self._identity_epoch: int = 0
+        self._in_flight_otp: tuple[int, str, str, int] | None = None
+        self._foreground_send_waiters: int = 0
+        self._active_opportunistic_send: tuple[asyncio.Task[Any], asyncio.Event] | None = None
+        self._active_opt_send_tasks: list[asyncio.Task[Any]] = []
+        self._retired_ws: Any = None
+        self._ws_close_tasks: list[tuple[Any, asyncio.Task[None]]] = []
+        self._retired_reap_tasks: list[asyncio.Task[None]] = []
+        self._close_task: asyncio.Task[None] | None = None
+        self._ping_req_id: int = _PING_REQ_ID_BASE
         self._generation: int = 0
         self._verified_generation: int | None = None
         self._verified_account_id: str | None = None
+        self._identity_bootstrap_complete_gen: int | None = None
         self._bootstrap_balance_used_gen: int | None = None
         self._background_error_code: str | None = None
         self._sticky_non_closed_error: str | None = None
         self._send_lock = asyncio.Lock()
-        self.outbound_log: list[tuple[str, dict[str, Any]]] = []
+        self.outbound_log: deque[tuple[str, dict[str, Any]]] = deque(maxlen=OUTBOUND_LOG_MAXLEN)
+        self.stats["app_pings_sent"] = 0
+        self.stats["app_ping_errors"] = 0
+        self.stats["app_ping_skipped_busy"] = 0
 
     @property
     def generation(self) -> int:
         return self._generation
 
-    @property
-    def verified_account_id(self) -> str | None:
-        return self._verified_account_id if self._verified_generation == self._generation else None
-
-    def is_identity_verified(self) -> bool:
+    def _has_verified_account_on_gen(self) -> bool:
         return (
             self._ws is not None
             and self._verified_generation is not None
@@ -880,10 +903,22 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             and bool(self._verified_account_id)
         )
 
-    def _invalidate_identity(self) -> None:
+    @property
+    def verified_account_id(self) -> str | None:
+        return self._verified_account_id if self.is_identity_verified() else None
+
+    def is_identity_verified(self) -> bool:
+        return (
+            self._has_verified_account_on_gen()
+            and self._identity_bootstrap_complete_gen == self._generation
+        )
+
+    def _invalidate_identity(self, *, clear_bootstrap_balance: bool = True) -> None:
         self._verified_generation = None
         self._verified_account_id = None
-        self._bootstrap_balance_used_gen = None
+        self._identity_bootstrap_complete_gen = None
+        if clear_bootstrap_balance:
+            self._bootstrap_balance_used_gen = None
 
     async def _open(self, *, refresh_url: bool = False) -> Any:
         self._invalidate_identity()
@@ -894,6 +929,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             ws = self._ws_opener(self.url)
             if asyncio.iscoroutine(ws):
                 ws = await ws
+            self._retired_ws = None
+            self._last_outbound_json_at = time.monotonic()
             return ws
         conn = websockets.connect(
             self.url,
@@ -905,11 +942,279 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         )
         # Never follow HTTP 3xx redirects after URL validation (prevents /demo -> /live redirect bypass!)
         conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
-        return await conn
+        ws = await conn
+        self._retired_ws = None
+        self._last_outbound_json_at = time.monotonic()
+        return ws
+
+    async def connect(self) -> None:
+        async with self._connect_lock:
+            if self._closing:
+                raise DerivAPIError("client closed")
+            try:
+                await super().connect()
+            except Exception:
+                if self._closing:
+                    raise DerivAPIError("client closed") from None
+                raise
+            if self._closing:
+                await self.close()
+                raise DerivAPIError("client closed")
+            if self.app_ping_interval_s is not None and self._app_ping_task is None:
+                self._last_outbound_json_at = time.monotonic()
+                self._app_ping_task = asyncio.create_task(self._app_ping_loop(), name="sota-app-ping")
+                self._watch_background_task("app_ping", self._app_ping_task)
+
+    async def _app_ping_loop(self) -> None:
+        assert self.app_ping_interval_s is not None
+        interval = float(self.app_ping_interval_s)
+        poll_s = min(1.0, max(0.01, interval / 4.0))
+        ping_timeout = min(10.0, max(0.2, interval / 2.0))
+        ping_write_timeout = min(0.25, ping_timeout)
+        next_retry_at = 0.0
+        while not self._closing:
+            await asyncio.sleep(poll_s)
+            if self._closing or self._dead is not None:
+                continue
+            if not self.is_connected():
+                continue
+            if self.expected_account_id is not None and not self.is_identity_verified():
+                continue
+            now = time.monotonic()
+            if now < next_retry_at or (now - self._last_outbound_json_at) < interval:
+                continue
+            gen_before = self._generation
+            try:
+                resp = await self.request_public_read(
+                    {"ping": 1},
+                    timeout=ping_timeout,
+                    expected_generation=gen_before,
+                    opportunistic=True,
+                    send_timeout_fn=lambda: ping_write_timeout,
+                )
+                if resp.get("ping") != "pong":
+                    raise DerivAPIError(f"unexpected ping response: {resp!r}")
+                self.stats["app_pings_sent"] = int(self.stats.get("app_pings_sent", 0)) + 1
+                next_retry_at = 0.0
+            except asyncio.CancelledError:
+                raise
+            except DerivAPIError as exc:
+                if self._closing:
+                    return
+                if str(exc) in ("opportunistic_send_skipped_busy", "opportunistic_send_preempted_by_foreground"):
+                    self.stats["app_ping_skipped_busy"] = int(self.stats.get("app_ping_skipped_busy", 0)) + 1
+                    next_retry_at = time.monotonic() + min(1.0, interval)
+                    continue
+                self.stats["app_ping_errors"] = int(self.stats.get("app_ping_errors", 0)) + 1
+                self._emit("app_ping_failed", error=str(exc)[:160], generation=gen_before)
+                next_retry_at = time.monotonic() + min(5.0, interval)
+            except Exception as exc:
+                if self._closing:
+                    return
+                self.stats["app_ping_errors"] = int(self.stats.get("app_ping_errors", 0)) + 1
+                self._emit("app_ping_failed", error=str(exc)[:160], generation=gen_before)
+                next_retry_at = time.monotonic() + min(5.0, interval)
+
+    def _opportunistic_budget_exhausted(self) -> bool:
+        self._active_opt_send_tasks = [t for t in self._active_opt_send_tasks if not t.done()]
+        self._retired_reap_tasks = [t for t in self._retired_reap_tasks if not t.done()]
+        active_closes = sum(1 for _, t in self._ws_close_tasks if not t.done())
+        return (
+            len(self._active_opt_send_tasks) >= _MAX_ACTIVE_OPT_SEND_TASKS
+            or len(self._retired_reap_tasks) >= _MAX_ACTIVE_OPT_SEND_TASKS
+            or active_closes >= _MAX_ACTIVE_OPT_SEND_TASKS
+        )
+
+    def _close_ws_once(
+        self,
+        ws_ref: Any,
+        *,
+        code: int | None = None,
+        reason: str | None = None,
+    ) -> asyncio.Task[None]:
+        """Return a single deduplicated close task for ws_ref so ws_ref.close() is invoked at most once."""
+        for existing_ws, existing_task in self._ws_close_tasks:
+            if existing_ws is ws_ref:
+                return existing_task
+
+        w_ct = getattr(ws_ref, "close_timeout", None)
+        if isinstance(w_ct, (int, float)) and not isinstance(w_ct, bool) and math.isfinite(w_ct) and w_ct > 0:
+            close_deadline = min(float(w_ct), 2.0)
+        else:
+            close_deadline = 2.0
+
+        async def _do_close(w: Any) -> None:
+            try:
+                if code is not None or reason is not None:
+                    coro = w.close(code=code, reason=reason)
+                else:
+                    coro = w.close()
+                await asyncio.wait_for(coro, timeout=close_deadline)
+            except asyncio.TimeoutError:
+                tr = getattr(w, "transport", None)
+                abort_fn = getattr(tr, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_do_close(ws_ref), name="sota-ws-close")
+        self._ws_close_tasks.append((ws_ref, task))
+        if len(self._ws_close_tasks) > 16:
+            active = [(w, t) for (w, t) in self._ws_close_tasks if not t.done()]
+            done = [(w, t) for (w, t) in self._ws_close_tasks if t.done()][-8:]
+            self._ws_close_tasks = active + done
+        return task
+
+    async def _silence_watchdog(self) -> None:
+        interval = min(2.0, (self.silence_timeout_s or 2.0) / 2)
+        while not self._closing:
+            await asyncio.sleep(interval)
+            if not self._subs or not self._connected.is_set():
+                self._last_frame_at = time.monotonic()
+                continue
+            silent = time.monotonic() - self._last_frame_at
+            if silent > self.silence_timeout_s:
+                self.stats["watchdog_trips"] = self.stats.get("watchdog_trips", 0) + 1
+                self._emit("silence_watchdog_tripped", silent_s=round(silent, 1))
+                self._last_frame_at = time.monotonic()  # no re-trip while reconnecting
+                ws_w = self._ws
+                if ws_w is not None:
+                    try:
+                        await asyncio.shield(
+                            self._close_ws_once(ws_w, code=1011, reason="silence watchdog")
+                        )
+                    except Exception:
+                        pass
+
+    def _has_open_close_resources(self) -> bool:
+        return (
+            self._ws is not None
+            or self._retired_ws is not None
+            or self._app_ping_task is not None
+            or self._watchdog_task is not None
+            or self._reader_task is not None
+            or any(not f.done() for f in self._pending.values())
+            or any(not t.done() for _, t in self._ws_close_tasks)
+            or any(not t.done() for t in self._active_opt_send_tasks)
+            or any(not t.done() for t in self._retired_reap_tasks)
+        )
+
+    async def _close_once(self) -> None:
+        self._closing = True
+        self._connected.clear()
+        self._invalidate_identity()
+        opt_active = self._active_opportunistic_send
+        if opt_active is not None:
+            opt_task, opt_ev = opt_active
+            opt_ev.set()
+            if not opt_task.done():
+                opt_task.cancel()
+        if self._app_ping_task is not None:
+            ping_t = self._app_ping_task
+            self._app_ping_task = None
+            ping_t.cancel()
+            try:
+                await asyncio.shield(ping_t)
+            except asyncio.CancelledError:
+                cur_t = asyncio.current_task()
+                if cur_t is not None and cur_t.cancelling() > 0:
+                    raise
+            except Exception:
+                pass
+        if self._watchdog_task is not None:
+            wd_t = self._watchdog_task
+            self._watchdog_task = None
+            wd_t.cancel()
+            try:
+                await asyncio.shield(wd_t)
+            except asyncio.CancelledError:
+                cur_t = asyncio.current_task()
+                if cur_t is not None and cur_t.cancelling() > 0:
+                    raise
+            except Exception:
+                pass
+        if self._reader_task is not None:
+            rd_t = self._reader_task
+            self._reader_task = None
+            rd_t.cancel()
+            try:
+                await asyncio.shield(rd_t)
+            except asyncio.CancelledError:
+                cur_t = asyncio.current_task()
+                if cur_t is not None and cur_t.cancelling() > 0:
+                    raise
+            except Exception:
+                pass
+        ws_cur = self._ws
+        self._ws = None
+        ws_ret = self._retired_ws
+        self._retired_ws = None
+        close_tasks: list[asyncio.Task[None]] = []
+        if ws_cur is not None:
+            close_tasks.append(self._close_ws_once(ws_cur))
+        if ws_ret is not None and ws_ret is not ws_cur:
+            close_tasks.append(self._close_ws_once(ws_ret))
+        for _, existing_t in list(self._ws_close_tasks):
+            if existing_t not in close_tasks:
+                close_tasks.append(existing_t)
+        for ct in close_tasks:
+            try:
+                await asyncio.shield(ct)
+            except Exception:
+                pass
+        for ot in list(self._active_opt_send_tasks):
+            if not ot.done():
+                if ot.cancelling() == 0:
+                    ot.cancel()
+                try:
+                    await asyncio.shield(ot)
+                except asyncio.CancelledError:
+                    cur_ot = asyncio.current_task()
+                    if cur_ot is not None and cur_ot.cancelling() > 0:
+                        raise
+                except Exception:
+                    pass
+        self._active_opt_send_tasks = [t for t in self._active_opt_send_tasks if not t.done()]
+        for rt in list(self._retired_reap_tasks):
+            if not rt.done():
+                try:
+                    await asyncio.shield(rt)
+                except Exception:
+                    pass
+        self._retired_reap_tasks = [t for t in self._retired_reap_tasks if not t.done()]
+        await super().close()
 
     async def close(self) -> None:
+        self._closing = True
+        self._connected.clear()
         self._invalidate_identity()
-        await super().close()
+        while True:
+            if self._close_task is None or (
+                self._close_task.done()
+                and not self._close_task.cancelled()
+                and self._has_open_close_resources()
+            ):
+                self._close_task = asyncio.create_task(self._close_once(), name="sota-close")
+            await asyncio.shield(self._close_task)
+            if not self._has_open_close_resources():
+                return
+
+    async def __aexit__(self, *exc: object) -> None:
+        cancelled_during_exit: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await self.close()
+                break
+            except asyncio.CancelledError as err:
+                if self._close_task is not None and self._close_task.cancelled():
+                    raise
+                cancelled_during_exit = err
+        if cancelled_during_exit is not None:
+            raise cancelled_during_exit
 
     async def request(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         raise ExecutorError("generic request() is forbidden on SotaDerivAsyncClient; use typed capability methods")
@@ -938,10 +1243,12 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             raise ExecutorError(f"stale transport generation {expected_generation} != current {self._generation}")
 
         if send_class == "public_read":
+            if primary == "ping" and self.expected_account_id is not None and not self.is_identity_verified():
+                raise ExecutorError("authenticated ping requires completed identity establishment")
             return
 
         if send_class == "identity":
-            if primary == "time" and not self.is_identity_verified():
+            if primary == "time" and not self._has_verified_account_on_gen():
                 raise ExecutorError("venue time request requires verified identity on current generation")
             if primary == "balance" and self._bootstrap_balance_used_gen == self._generation:
                 raise ExecutorError("options_otp bootstrap balance already consumed for current generation")
@@ -975,8 +1282,10 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         send_guard_fn: Callable[[str, dict[str, Any]], None] | None = None,
         extra_send_lock_ctx: Callable[[], Any] | None = None,
         send_timeout_fn: Callable[[], float] | None = None,
+        opportunistic: bool = False,
     ) -> dict[str, Any] | int:
         """Single gated outbound transport funnel enforcing capability class, generation, handoff & rolling transition lock."""
+        payload = dict(payload)
         if self._dead:
             if send_class == "trade_mutation":
                 raise ExecutorError(f"pre_send_client_dead: {self._dead}")
@@ -993,6 +1302,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 if send_class == "trade_mutation":
                     raise ExecutorError("pre_send_not_connected_within_timeout")
                 raise DerivAPIError("not connected within request timeout")
+            if opportunistic and not self._connected.is_set():
+                raise DerivAPIError("opportunistic_send_skipped_busy")
             try:
                 await asyncio.wait_for(self._connected.wait(), rem_conn)
             except asyncio.TimeoutError:
@@ -1000,17 +1311,40 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     raise ExecutorError("pre_send_not_connected_within_timeout") from None
                 raise DerivAPIError("not connected within request timeout") from None
 
-        rem_lock = req_deadline - time.monotonic()
-        if rem_lock <= 0.0:
-            if send_class == "trade_mutation":
-                raise ExecutorError("send_window_expired_before_ws_send")
-            raise DerivAPIError(f"timeout waiting for send lock class={send_class}")
-        try:
-            await asyncio.wait_for(self._send_lock.acquire(), timeout=rem_lock)
-        except asyncio.TimeoutError:
-            if send_class == "trade_mutation":
-                raise ExecutorError("send_window_expired_before_ws_send") from None
-            raise DerivAPIError(f"timeout waiting for send lock class={send_class}") from None
+        if opportunistic:
+            if (
+                self._send_lock.locked()
+                or self._foreground_send_waiters > 0
+                or self._opportunistic_budget_exhausted()
+            ):
+                raise DerivAPIError("opportunistic_send_skipped_busy")
+            ws_pre = self._ws
+            tr_pre = getattr(ws_pre, "transport", None) if ws_pre is not None else None
+            if tr_pre is not None and callable(getattr(tr_pre, "get_write_buffer_size", None)):
+                if int(tr_pre.get_write_buffer_size()) > 0:
+                    raise DerivAPIError("opportunistic_send_skipped_busy")
+            await self._send_lock.acquire()
+        else:
+            rem_lock = req_deadline - time.monotonic()
+            if rem_lock <= 0.0:
+                if send_class == "trade_mutation":
+                    raise ExecutorError("send_window_expired_before_ws_send")
+                raise DerivAPIError(f"timeout waiting for send lock class={send_class}")
+            self._foreground_send_waiters += 1
+            try:
+                opt_active = self._active_opportunistic_send
+                if opt_active is not None:
+                    opt_t, opt_ev = opt_active
+                    opt_ev.set()
+                    if not opt_t.done():
+                        opt_t.cancel()
+                await asyncio.wait_for(self._send_lock.acquire(), timeout=rem_lock)
+            except asyncio.TimeoutError:
+                if send_class == "trade_mutation":
+                    raise ExecutorError("send_window_expired_before_ws_send") from None
+                raise DerivAPIError(f"timeout waiting for send lock class={send_class}") from None
+            finally:
+                self._foreground_send_waiters -= 1
         try:
             if self._dead:
                 if send_class == "trade_mutation":
@@ -1020,17 +1354,31 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 if send_class == "trade_mutation":
                     raise ExecutorError("pre_send_client_closed")
                 raise DerivAPIError("client closed")
+            if opportunistic:
+                if self._foreground_send_waiters > 0 or self._opportunistic_budget_exhausted():
+                    raise DerivAPIError("opportunistic_send_skipped_busy")
             self._validate_send_capability(send_class, payload, expected_generation=expected_generation)
             if send_class == "identity" and "balance" in payload:
                 self._bootstrap_balance_used_gen = self._generation
 
             ws = self._ws
-            if ws is None:
+            if ws is None or ws is self._retired_ws:
                 if send_class == "trade_mutation":
                     raise ExecutorError("pre_send_websocket_closed")
                 raise DerivAPIError("websocket closed before send")
-            self._req_id += 1
-            rid = self._req_id
+            if opportunistic:
+                tr_cur = getattr(ws, "transport", None)
+                if tr_cur is not None and callable(getattr(tr_cur, "get_write_buffer_size", None)):
+                    if int(tr_cur.get_write_buffer_size()) > 0:
+                        raise DerivAPIError("opportunistic_send_skipped_busy")
+            if send_class == "public_read" and "ping" in payload:
+                self._ping_req_id += 1
+                rid = self._ping_req_id
+            else:
+                self._req_id += 1
+                if self._req_id >= _PING_REQ_ID_BASE:
+                    self._req_id = 1
+                rid = self._req_id
             msg = dict(payload)
             msg["req_id"] = rid
             # Reject non-finite values at outbound serialization too
@@ -1059,16 +1407,140 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                         raise ExecutorError("send_window_expired_before_ws_send")
                     raise DerivAPIError(f"timeout before send for req_id={rid} class={send_class}")
                 ws_t = rem_send if ws_t is None else min(ws_t, rem_send)
-                self.outbound_log.append((send_class, dict(msg)))
-                ws_send_entered = True
-                if ws_t is not None:
+                if opportunistic:
+                    preempt_ev = asyncio.Event()
+
+                    async def _do_opt_send() -> None:
+                        nonlocal ws_send_entered
+                        if self._closing:
+                            raise DerivAPIError("client closed")
+                        if self._dead is not None:
+                            raise DerivAPIError(f"client dead: {self._dead}")
+                        if self._ws is not ws or ws is self._retired_ws:
+                            raise DerivAPIError("websocket closed before send")
+                        if self._foreground_send_waiters > 0:
+                            raise DerivAPIError("opportunistic_send_skipped_busy")
+                        self._validate_send_capability(
+                            send_class, msg, expected_generation=expected_generation
+                        )
+                        tr_now = getattr(ws, "transport", None)
+                        if tr_now is not None and callable(getattr(tr_now, "get_write_buffer_size", None)):
+                            if int(tr_now.get_write_buffer_size()) > 0:
+                                raise DerivAPIError("opportunistic_send_skipped_busy")
+                        self.outbound_log.append((send_class, dict(msg)))
+                        ws_send_entered = True
+                        await ws.send(raw_text)
+
+                    if self._opportunistic_budget_exhausted():
+                        raise DerivAPIError("opportunistic_send_skipped_busy")
+                    send_task = asyncio.create_task(_do_opt_send())
+                    self._active_opt_send_tasks.append(send_task)
+                    preempt_waiter = asyncio.create_task(preempt_ev.wait())
+                    self._active_opportunistic_send = (send_task, preempt_ev)
+                    retired_once = False
+                    cleanup_started = False
+
+                    def _retire_wedged_ws(st: asyncio.Task[Any], ws_ref: Any) -> None:
+                        nonlocal retired_once
+                        if retired_once:
+                            return
+                        retired_once = True
+                        if self._ws is ws_ref:
+                            self._retired_ws = ws_ref
+                            self._connected.clear()
+                            self._invalidate_identity()
+                        if self._closing:
+                            return
+                        close_t = self._close_ws_once(ws_ref)
+
+                        async def _reap_send(t_s: asyncio.Task[Any], c_t: asyncio.Task[None]) -> None:
+                            try:
+                                await asyncio.shield(c_t)
+                            except Exception:
+                                pass
+                            try:
+                                await t_s
+                            except BaseException:
+                                pass
+
+                        reap_t = asyncio.create_task(_reap_send(st, close_t), name="sota-reap-opt-send")
+                        self._retired_reap_tasks.append(reap_t)
+                        if len(self._retired_reap_tasks) > 16:
+                            self._retired_reap_tasks = [t for t in self._retired_reap_tasks if not t.done()]
+
+                    async def _cleanup_opt_send(st: asyncio.Task[Any], ws_ref: Any) -> None:
+                        nonlocal cleanup_started
+                        if not st.done():
+                            st.cancel()
+                        if cleanup_started:
+                            if not st.done():
+                                _retire_wedged_ws(st, ws_ref)
+                            return
+                        cleanup_started = True
+                        try:
+                            await asyncio.wait_for(asyncio.shield(st), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            _retire_wedged_ws(st, ws_ref)
+                        except asyncio.CancelledError:
+                            cur_c = asyncio.current_task()
+                            if not st.done():
+                                st.cancel()
+                                _retire_wedged_ws(st, ws_ref)
+                            if cur_c is not None and cur_c.cancelling() > 0:
+                                raise
+                        except Exception:
+                            pass
+
                     try:
-                        await asyncio.wait_for(ws.send(raw_text), timeout=ws_t)
-                    except asyncio.TimeoutError:
-                        # Bytes may have left socket before send timeout -> MUST raise DerivAPIError so buy_unknown is preserved!
-                        raise DerivAPIError(f"ws_send_timeout_uncertain:{ws_t:.3f}s") from None
+                        done_set, _ = await asyncio.wait(
+                            (send_task, preempt_waiter),
+                            timeout=ws_t,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if send_task in done_set:
+                            send_task.result()
+                        elif preempt_waiter in done_set:
+                            await _cleanup_opt_send(send_task, ws)
+                            cur_p = asyncio.current_task()
+                            if cur_p is not None and cur_p.cancelling() > 0:
+                                raise asyncio.CancelledError()
+                            if self._closing:
+                                raise DerivAPIError("client closed")
+                            raise DerivAPIError("opportunistic_send_preempted_by_foreground")
+                        else:
+                            await _cleanup_opt_send(send_task, ws)
+                            raise DerivAPIError(f"ws_send_timeout_uncertain:{ws_t:.3f}s")
+                    except asyncio.CancelledError:
+                        cur_t = asyncio.current_task()
+                        outer_cancelled = cur_t is not None and cur_t.cancelling() > 0
+                        if not cleanup_started:
+                            await _cleanup_opt_send(send_task, ws)
+                        elif not send_task.done():
+                            _retire_wedged_ws(send_task, ws)
+                        if outer_cancelled or (cur_t is not None and cur_t.cancelling() > 0):
+                            raise
+                        if self._closing:
+                            raise DerivAPIError("client closed") from None
+                        raise DerivAPIError("opportunistic_send_preempted_by_foreground") from None
+                    finally:
+                        if self._active_opportunistic_send is not None and self._active_opportunistic_send[0] is send_task:
+                            self._active_opportunistic_send = None
+                        if send_task.done() and send_task in self._active_opt_send_tasks:
+                            self._active_opt_send_tasks.remove(send_task)
+                        if not preempt_waiter.done():
+                            preempt_waiter.cancel()
                 else:
-                    await ws.send(raw_text)
+                    self.outbound_log.append((send_class, dict(msg)))
+                    ws_send_entered = True
+                    if ws_t is not None:
+                        try:
+                            await asyncio.wait_for(ws.send(raw_text), timeout=ws_t)
+                        except asyncio.TimeoutError:
+                            # Bytes may have left socket before send timeout -> MUST raise DerivAPIError so buy_unknown is preserved!
+                            raise DerivAPIError(f"ws_send_timeout_uncertain:{ws_t:.3f}s") from None
+                    else:
+                        await ws.send(raw_text)
+                self._last_outbound_json_at = time.monotonic()
 
             try:
                 if need_handoff_lock and extra_send_lock_ctx is not None:
@@ -1087,7 +1559,13 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     await _run_guarded_send()
             except BaseException as exc:
                 if expect_response:
-                    self._pending.pop(rid, None)
+                    popped = self._pending.pop(rid, None)
+                    if popped is not None:
+                        if popped.done():
+                            if not popped.cancelled():
+                                popped.exception()
+                        else:
+                            popped.cancel()
                 if isinstance(exc, (ExecutorError, DerivAPIError)):
                     raise
                 if not isinstance(exc, Exception):
@@ -1114,15 +1592,45 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         except websockets.exceptions.ConnectionClosed as exc:
             raise DerivAPIError(f"connection lost during request: {exc}") from exc
         finally:
-            self._pending.pop(rid, None)
+            popped_f = self._pending.pop(rid, None)
+            if popped_f is not None and popped_f.done() and not popped_f.cancelled():
+                popped_f.exception()
 
-    async def request_public_read(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
-        res = await self._exclusive_send_text("public_read", payload, timeout=timeout, expect_response=True)
+    async def request_public_read(
+        self,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        expected_generation: int | None = None,
+        opportunistic: bool = False,
+        send_timeout_fn: Callable[[], float] | None = None,
+    ) -> dict[str, Any]:
+        res = await self._exclusive_send_text(
+            "public_read",
+            payload,
+            timeout=timeout,
+            expected_generation=expected_generation,
+            expect_response=True,
+            opportunistic=opportunistic,
+            send_timeout_fn=send_timeout_fn,
+        )
         assert isinstance(res, dict)
         return res
 
-    async def request_identity(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
-        res = await self._exclusive_send_text("identity", payload, timeout=timeout, expect_response=True)
+    async def request_identity(
+        self,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> dict[str, Any]:
+        res = await self._exclusive_send_text(
+            "identity",
+            payload,
+            timeout=timeout,
+            expected_generation=expected_generation,
+            expect_response=True,
+        )
         assert isinstance(res, dict)
         return res
 
@@ -1212,67 +1720,135 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         timeout: float = 10.0,
     ) -> int:
         """Establish generation-bound identity via v3_authorize OR options_otp bootstrap balance, then venue time."""
-        gen = self._generation
-        if transport_kind == "v3_authorize":
-            try:
-                auth_resp = await self.request_identity({"authorize": pat}, timeout=timeout)
-            except Exception as exc:
-                safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
-                raise ExecutorError(f"v3_authorize failed: {safe_msg}") from None
-            info = auth_resp.get("authorize") or {}
-            loginid = str(info.get("loginid") or "").strip()
-            ccy = str(info.get("currency") or "").strip().upper()
-            is_virt = info.get("is_virtual")
-            if not loginid or loginid != account_id:
-                raise ExecutorError(
-                    f"PAT authorized account mismatch: got={redact_account_id(loginid)} != expected={redact_account_id(account_id)}"
-                )
-            if ccy != "USD":
-                raise ExecutorError(f"account currency must be USD, got {ccy!r}")
-            if account_mode == "demo" and is_virt not in {1, True}:
-                raise ExecutorError("demo mode refused: token authorized non-virtual account")
-            if account_mode == "demo" and not is_valid_demo_account_id(loginid, allow_v3_only=True):
-                raise ExecutorError(f"v3_authorize non-demo account ({redact_account_id(loginid)}) in demo mode")
-            if account_mode == "live" and is_virt in {1, True}:
-                raise ExecutorError("live mode refused: token authorized virtual account")
-        elif transport_kind == "options_otp":
-            try:
-                bal_resp = await self.request_identity({"balance": 1}, timeout=timeout)
-            except Exception as exc:
-                safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
-                raise ExecutorError(f"OTP bootstrap balance failed: {safe_msg}") from None
-            binfo = bal_resp.get("balance") or {}
-            loginid = str(binfo.get("loginid") or "").strip()
-            ccy = str(binfo.get("currency") or "").strip().upper()
-            is_virt_otp = binfo.get("is_virtual")
-            if not loginid or loginid != account_id:
-                raise ExecutorError(
-                    f"OTP bootstrap balance missing or mismatched account: got={redact_account_id(loginid)} != expected={redact_account_id(account_id)}"
-                )
-            if account_mode == "demo" and not is_valid_demo_account_id(loginid):
-                raise ExecutorError(f"OTP bootstrap balance non-demo account ({redact_account_id(loginid)}) in demo mode")
-            # MAJOR #1: reject conflicting virtual-account evidence on OTP bootstrap balance!
-            if is_virt_otp is not None:
-                if account_mode == "demo" and is_virt_otp not in {1, True}:
-                    raise ExecutorError(f"OTP bootstrap conflicting is_virtual={is_virt_otp!r} in demo mode")
-                if account_mode == "live" and is_virt_otp in {1, True}:
-                    raise ExecutorError(f"OTP bootstrap conflicting is_virtual={is_virt_otp!r} in live mode")
-            if ccy != "USD":
-                raise ExecutorError(f"OTP account currency must be USD, got {ccy!r}")
+        # Capture generation BEFORE waiting on _identity_lock so a queued OTP attempt cannot jump onto a replacement
+        # generation and consume its single-use balance allowance.
+        entry_gen = self._generation
+        in_flight = self._in_flight_otp
+        share_otp = (
+            transport_kind == "options_otp"
+            and in_flight is not None
+            and in_flight[0] == entry_gen
+            and in_flight[1] == account_id
+            and in_flight[2] == account_mode
+        )
+        shared_gen: int | None = None
+        shared_epoch: int | None = None
+        if share_otp:
+            assert in_flight is not None
+            shared_gen = in_flight[0]
+            shared_epoch = in_flight[3]
+            my_epoch = shared_epoch
         else:
-            raise ExecutorError(f"unsupported transport_kind {transport_kind!r}")
+            self._identity_epoch += 1
+            my_epoch = self._identity_epoch
+            self._invalidate_identity(clear_bootstrap_balance=False)
+        async with self._identity_lock:
+            if share_otp:
+                assert shared_gen is not None and shared_epoch is not None
+                if (
+                    self._generation != shared_gen
+                    or self._identity_epoch != shared_epoch
+                    or not self.is_identity_verified()
+                    or self._verified_account_id != account_id
+                ):
+                    raise ExecutorError("shared OTP bootstrap failed or superseded")
+                venue_ep = await self.fetch_venue_time_epoch(timeout=timeout, expected_generation=shared_gen)
+                if (
+                    self._generation != shared_gen
+                    or self._identity_epoch != shared_epoch
+                    or not self.is_identity_verified()
+                    or self._verified_account_id != account_id
+                ):
+                    raise ExecutorError("shared OTP bootstrap superseded during venue clock")
+                return venue_ep
+            if self._generation != entry_gen:
+                self._invalidate_identity(clear_bootstrap_balance=False)
+                raise ExecutorError("transport rotated while waiting for identity lock")
+            if my_epoch != self._identity_epoch:
+                self._invalidate_identity(clear_bootstrap_balance=False)
+                raise ExecutorError("identity establishment superseded by newer attempt")
+            self._invalidate_identity(clear_bootstrap_balance=False)
+            gen = entry_gen
+            if transport_kind == "options_otp":
+                self._in_flight_otp = (gen, account_id, account_mode, my_epoch)
+            try:
+                if transport_kind == "v3_authorize":
+                    try:
+                        auth_resp = await self.request_identity(
+                            {"authorize": pat}, timeout=timeout, expected_generation=gen
+                        )
+                    except Exception as exc:
+                        safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
+                        raise ExecutorError(f"v3_authorize failed: {safe_msg}") from None
+                    info = auth_resp.get("authorize") or {}
+                    loginid = str(info.get("loginid") or "").strip()
+                    ccy = str(info.get("currency") or "").strip().upper()
+                    is_virt = info.get("is_virtual")
+                    if not loginid or loginid != account_id:
+                        raise ExecutorError(
+                            f"PAT authorized account mismatch: got={redact_account_id(loginid)} != expected={redact_account_id(account_id)}"
+                        )
+                    if ccy != "USD":
+                        raise ExecutorError(f"account currency must be USD, got {ccy!r}")
+                    if account_mode == "demo" and is_virt not in {1, True}:
+                        raise ExecutorError("demo mode refused: token authorized non-virtual account")
+                    if account_mode == "demo" and not is_valid_demo_account_id(loginid, allow_v3_only=True):
+                        raise ExecutorError(f"v3_authorize non-demo account ({redact_account_id(loginid)}) in demo mode")
+                    if account_mode == "live" and is_virt in {1, True}:
+                        raise ExecutorError("live mode refused: token authorized virtual account")
+                elif transport_kind == "options_otp":
+                    try:
+                        bal_resp = await self.request_identity(
+                            {"balance": 1}, timeout=timeout, expected_generation=gen
+                        )
+                    except Exception as exc:
+                        safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
+                        raise ExecutorError(f"OTP bootstrap balance failed: {safe_msg}") from None
+                    binfo = bal_resp.get("balance") or {}
+                    loginid = str(binfo.get("loginid") or "").strip()
+                    ccy = str(binfo.get("currency") or "").strip().upper()
+                    is_virt_otp = binfo.get("is_virtual")
+                    if not loginid or loginid != account_id:
+                        raise ExecutorError(
+                            f"OTP bootstrap balance missing or mismatched account: got={redact_account_id(loginid)} != expected={redact_account_id(account_id)}"
+                        )
+                    if account_mode == "demo" and not is_valid_demo_account_id(loginid):
+                        raise ExecutorError(f"OTP bootstrap balance non-demo account ({redact_account_id(loginid)}) in demo mode")
+                    # MAJOR #1: reject conflicting virtual-account evidence on OTP bootstrap balance!
+                    if is_virt_otp is not None:
+                        if account_mode == "demo" and is_virt_otp not in {1, True}:
+                            raise ExecutorError(f"OTP bootstrap conflicting is_virtual={is_virt_otp!r} in demo mode")
+                        if account_mode == "live" and is_virt_otp in {1, True}:
+                            raise ExecutorError(f"OTP bootstrap conflicting is_virtual={is_virt_otp!r} in live mode")
+                    if ccy != "USD":
+                        raise ExecutorError(f"OTP account currency must be USD, got {ccy!r}")
+                else:
+                    raise ExecutorError(f"unsupported transport_kind {transport_kind!r}")
 
-        if gen != self._generation:
-            self._invalidate_identity()
-            raise ExecutorError("transport rotated during identity establishment")
-        self._verified_generation = gen
-        self._verified_account_id = account_id
-        # Fetch verified venue clock on same generation; clear verification immediately on ANY failure (MAJOR #1)!
-        try:
-            return await self.fetch_venue_time_epoch(timeout=timeout, expected_generation=gen)
-        except Exception:
-            self._invalidate_identity()
-            raise
+                if gen != self._generation or my_epoch != self._identity_epoch:
+                    self._invalidate_identity(clear_bootstrap_balance=False)
+                    raise ExecutorError("transport rotated or superseded during identity establishment")
+                self._verified_generation = gen
+                self._verified_account_id = account_id
+                # Fetch verified venue clock on same generation; clear verification immediately on ANY failure/cancel (MAJOR #1)!
+                try:
+                    venue_ep = await self.fetch_venue_time_epoch(timeout=timeout, expected_generation=gen)
+                    if (
+                        gen != self._generation
+                        or my_epoch != self._identity_epoch
+                        or not self._has_verified_account_on_gen()
+                        or not self.is_connected()
+                    ):
+                        self._invalidate_identity(clear_bootstrap_balance=False)
+                        raise ExecutorError("transport rotated, invalidated, or superseded during venue clock bootstrap")
+                    self._identity_bootstrap_complete_gen = gen
+                    return venue_ep
+                except BaseException:
+                    self._invalidate_identity(clear_bootstrap_balance=False)
+                    raise
+            finally:
+                if transport_kind == "options_otp" and self._in_flight_otp == (gen, account_id, account_mode, my_epoch):
+                    self._in_flight_otp = None
 
     def _record_stream_error(self, sub: Subscription, err_obj: Any) -> str | None:
         err_code = str(err_obj["code"]) if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), str) else None
@@ -1343,9 +1919,23 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             self._background_error_code = None
 
     def _dispatch(self, frame: dict[str, Any]) -> None:
-        """Preserve structured top-level Deriv wire error code and sticky non-closure errors on stream frames."""
+        """Preserve structured Deriv wire error codes, isolate late ping replies, and keep silence_timeout_s stream-driven."""
         rid = frame.get("req_id")
         fut = self._pending.get(rid) if rid is not None else None
+        is_marked_ping = (
+            frame.get("msg_type") == "ping"
+            or "ping" in frame
+            or (isinstance(frame.get("echo_req"), dict) and "ping" in frame["echo_req"])
+        )
+        is_ping_req_id = isinstance(rid, int) and not isinstance(rid, bool) and rid >= _PING_REQ_ID_BASE
+        if (fut is None or fut.done()) and (is_marked_ping or is_ping_req_id):
+            self.stats["frames"] += 1
+            if "error" in frame:
+                self.stats["error_frames"] += 1
+            self.stats["unmatched_frames"] += 1
+            self.unmatched_ring.append(frame)
+            self._emit("late_ping_reply", req_id=rid, has_error=("error" in frame))
+            return
         if (fut is None or fut.done()) and "error" in frame:
             sub_id = (frame.get("subscription") or {}).get("id")
             if sub_id is None:
@@ -1355,7 +1945,14 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             sub = self._subs.get(sub_id) if sub_id else None
             if sub is not None:
                 self._record_stream_error(sub, frame["error"])
+        had_subs = bool(self._subs)
+        prev_last_frame_at = self._last_frame_at
+        prev_stream_frames = self.stats["stream_frames"]
         super()._dispatch(frame)
+        # When subscriptions are active, ONLY subscription stream frames refresh silence_timeout_s;
+        # request replies (ping/pong, bare req_id errors) and unmatched frames cannot mask a dead tick stream.
+        if had_subs and self.stats["stream_frames"] == prev_stream_frames:
+            self._last_frame_at = prev_last_frame_at
 
     async def _read_loop(self) -> None:
         while not self._closing:
@@ -4872,6 +5469,7 @@ MARKET_CLOSED_FALLBACK_PROBE_S = 300.0
 MARKET_CLOSED_LONG_PROBE_S = 1800.0
 MARKET_CLOSED_REOPEN_RETRY_S = 30.0
 RECONCILE_POLL_INTERVAL_S = 5.0
+APP_PING_INTERVAL_S = 30.0
 HISTORY_REQUEST_SPACING_S = 2.6
 LOOP_SLEEP_S = 0.15
 _MARKET_OPEN_AT_RE = re.compile(r"Market will open at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
@@ -5056,6 +5654,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         handoff_lock_path=lock_paths["handoff"],
                         pre_send_guard_fn=_prod_handoff_guard,
                         url_factory=_async_refresh_auth_url,
+                        app_ping_interval_s=APP_PING_INTERVAL_S,
                     )
                 )
                 executor.client = auth_client
@@ -5405,6 +6004,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             allow_buy=False,
                             silence_timeout_s=45.0,
                             url_factory=_async_public_ws_url,
+                            app_ping_interval_s=APP_PING_INTERVAL_S,
                         )
                         transferred = False
                         retry_fresh_socket = False
