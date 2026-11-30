@@ -170,3 +170,106 @@ systemctl --user enable --now deriv-sota-executor.service
   - Immediate durable 4th-book halt (zero restart of the 3 static books; remains halted across scheduled `--if-due` and `--force` runs until an explicit `--resume-after-revoke` refit is invoked):
     `~/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_rolling_refit.py --book-id USDJPY.sota_roll14d_m60_up.v1 --revoke-reason <reason>`
   - Full atomic revert to 3-book (`3/3/3`): stop `deriv-sota-rolling-refit.timer` & `deriv-sota-tick-archive.timer`, remove `~/.config/systemd/user/deriv-sota-executor.service.d/20-4book-cutover.conf` (which restores the untouched 3-book/`3/3/3` base `.env` and `ExecStart` atomically), `systemctl --user daemon-reload`, and restart `deriv-sota-executor.service` once open contracts settle.
+
+---
+
+## 5. Owner-Authorized 5-Book Multi-Pair Demo Expansion (`AUDNZD.sota_ens30_m15_up.v1`, Demo-Only — Owner Decision 16)
+
+> [!IMPORTANT]
+> **LIVE NY QUOTE GATE & DEMO-ONLY BOUNDARY:**
+> Static frozen book `books/AUDNZD.sota_ens30_m15_up.v1/` (`books/SOTA_INDEX.json`, `lifecycle_status: "demo_venue_settled_canary"`, `min_payout_ratio = 1.80`, 30-seed `core70` native 1s-tick features) and drop-in `ops/deriv-sota-5book-cutover.conf` (`--enforce-5book-cutover`, `5/4/4` caps: `max_open_contracts = 5`, `max_usd_factor_open = 4`, `max_jpy_factor_open = 4`) are **strictly Demo-only** (`live_real_money_eligible: false`; `CR*`/`MF*` real accounts remain unconditionally refused). Cutover on Mexico VPS `vultr` is gated on verifying live weekday NY-session (`08:00–16:35 America/New_York`) `frxAUDNZD 15m CALL` whole-cent payout `>= 1.80` clearing `AUDNZD.sota_ens30_m15_up.v1`'s `effective_floor` via `--live-smoke` (`payout_whole_cents_ok: true`; fractional-cent quotes such as `$1.818` on a `$1.00` stake are rejected fail-closed at both smoke and buy admission) and recording durable `phase1_5book_activation` under account+queue locks before starting the 5-book service.
+> - **Protected Seals Preserved:** All 15 `PHASE1_SOURCE_CLOSURE_FILES`, all 9 `PARITY_TRACKED_PATHS`, `MODEL_REGISTRY.md`, `books/INDEX.json`, and all 5 existing `USDJPY` books remain **byte-identical**.
+> - **No Rolling Tick Archive Needed:** `AUDNZD.sota_ens30_m15_up.v1` is a **static** frozen book. It uses `LiveTickBuffer`'s `36h`/`1600`-bar 1s tick warmup (`deriv_data/sota_ticks_1s/AUDNZD_ticks.parquet`) and does not require `deriv-sota-tick-archive.service` or `deriv-sota-rolling-refit.service` changes.
+
+### Stage A — Live NY Quote Verification & Optional Zero-Downtime Warmup Pre-Seed (`vultr` Only)
+1. Pause `deriv-sota-tick-archive.timer` and wait for any active `deriv-sota-tick-archive.service` run to finish (`systemctl --user stop deriv-sota-tick-archive.timer deriv-sota-tick-archive.service`) before running any public-WS probe, pre-seed, or `--live-smoke` so `~/.local/state/binary-algo/deriv_public_connection.lock` is uncontended.
+2. Confirm live NY-session `frxAUDNZD 15m CALL` whole-cent payout `>= 1.80` (and clearing `effective_floor`) on `vultr` via read-only public-WS probe holding `~/.local/state/binary-algo/deriv_public_connection.lock`.
+3. Optional zero-downtime warmup pre-seed BEFORE stopping the 4-book executor: fetch `>= 1600` distinct active minutes of recent `frxAUDNZD` ticks (within the last 5 days) to `/tmp/audnzd_warmup_ticks.parquet` — **never** writing concurrently into `deriv_data/sota_ticks_1s/`. The validated seed payload MUST be a regular (non-symlink) Parquet file matching `LiveTickBuffer`'s persisted schema: columns `epoch` (`int64`, finite positive UTC seconds, strictly sorted ascending) and `price` (`float64`, finite positive quotes), with `epoch` inside the 5-day repair window so startup repair remains bounded.
+
+### Stage B — Clean Drain-to-5-Book Cutover Sequence (`vultr` Only)
+> All manual credentialed commands below follow the exact **Mode A / Mode B** launch boundary from Step 3 and Stage C: pass `--property=EnvironmentFile="$HOME/.config/binary-algo/deriv-sota-executor.env"` on Mode A hosts, and prepend `--property=EnvironmentFile="$HOME/.config/binary-algo/deriv-demo-executor.env"` **only** on Mode B (`single_host_units_masked`) hosts.
+
+1. Fast-forward `~/git/binary-algo` on `vultr` to the reviewed/pushed `origin/main` commit (`git fetch origin main && git merge --ff-only <commit>`).
+2. Confirm `deriv-sota-tick-archive.timer` and `deriv-sota-tick-archive.service` remain stopped so `~/.local/state/binary-algo/deriv_public_connection.lock` stays free through Step 6.
+3. Confirm `0` open/unknown contracts and `0` `buy_intent`/`buy_unknown` signals on the 4-book Demo cohort, then stop `deriv-sota-executor.service` cleanly (`systemctl --user stop deriv-sota-executor.service`) without creating `<log_dir>/KILL` or setting `phase1_safety_latch`. While the executor is stopped, if using the optional pre-seed `/tmp/audnzd_warmup_ticks.parquet`, validate its exact non-symlink schema/freshness BEFORE moving it into `deriv_data/sota_ticks_1s/AUDNZD_ticks.parquet`:
+   ```bash
+   ~/binary-algo-venv/bin/python -c '
+   import time, numpy as np, pyarrow as pa, pyarrow.parquet as pq
+   from pathlib import Path
+   p = Path("/tmp/audnzd_warmup_ticks.parquet")
+   assert p.is_file() and not p.is_symlink()
+   t = pq.read_table(p)
+   assert t.column_names == ["epoch", "price"]
+   assert pa.types.is_int64(t.schema.field("epoch").type)
+   assert pa.types.is_float64(t.schema.field("price").type)
+   ep = t["epoch"].to_numpy(); px = t["price"].to_numpy()
+   now_s = int(time.time())
+   assert len(ep) > 0 and np.all(ep[:-1] < ep[1:])
+   assert np.all((ep >= now_s - 5 * 86400) & (ep <= now_s + 5))
+   assert len(set((ep // 60).tolist())) >= 1600
+   assert np.all(np.isfinite(px)) and np.all(px > 0.0)
+   print("PRE_SEED_VALIDATED_OK", len(ep), len(set((ep // 60).tolist())))
+   ' && mv -f /tmp/audnzd_warmup_ticks.parquet ~/git/binary-algo/deriv_data/sota_ticks_1s/AUDNZD_ticks.parquet
+   ```
+   Note: `ops/deriv-sota-5book-cutover.conf` pins `--tick-feed-mode integrated` directly (never inheriting an external writer that streams only the 7 majors), ensuring all 8 tick lanes (`7 MAJORS + AUDNZD`) are always served and refreshed together.
+4. Durably seal the 4-book (`4/4/4`) cohort observation cutoff in `sota_risk_state` (`schema: "sota-4book-cohort-cutoff/v1"`, requiring existing `phase1_3book_cohort_cutoff`, `cutoff_3 <= cutoff_4 <= sealed_utc <= now`, `0` open/unresolved rows, and `cutoff_4 >= latest settled contract close`):
+   ```bash
+   # Mode A shown; prepend --property=EnvironmentFile="$HOME/.config/binary-algo/deriv-demo-executor.env" ONLY on Mode B hosts
+   systemd-run --user --wait --pipe --collect --working-directory="$HOME/git/binary-algo" \
+     --property=EnvironmentFile="$HOME/.config/binary-algo/deriv-sota-executor.env" -- \
+     ~/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_executor.py \
+       --seal-4book-cohort-cutoff \
+       --cutoff-utc <RFC3339_WHOLE_SECOND_UTC> \
+       --reason "pre_5book_cutover_owner_decision_16" \
+       --account-mode demo \
+       --credential-isolation-receipt ~/.config/binary-algo/sota-credential-isolation-receipt.json
+   ```
+5. Register the strictly prospective `G6` cohort anchor for `AUDNZD.sota_ens30_m15_up.v1` (`cohort_start_utc >= cutoff_4` and `cohort_start_utc > registered_utc`; incumbent `USDJPY` books keep their existing cohort anchors intact):
+   ```bash
+   # Mode A shown; prepend deriv-demo-executor.env ONLY on Mode B hosts
+   systemd-run --user --wait --pipe --collect --working-directory="$HOME/git/binary-algo" \
+     --property=EnvironmentFile="$HOME/.config/binary-algo/deriv-sota-executor.env" -- \
+     ~/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_executor.py \
+       --register-cohort-anchor \
+       --book-id AUDNZD.sota_ens30_m15_up.v1 \
+       --cohort-start-utc <PROSPECTIVE_RFC3339_WHOLE_SECOND_UTC_GE_CUTOFF4> \
+       --account-mode demo \
+       --credential-isolation-receipt ~/.config/binary-algo/sota-credential-isolation-receipt.json
+   ```
+6. Run strict weekday NY-session 5-book live-smoke preflight (`--enforce-5book-cutover --strict-rolling-vintage-state --live-smoke`) with 5-book `--book-ids`, `--rolling-vintage-dir deriv_data/runtime/rolling_vintages`, and `5/4/4` caps, capturing its JSON stdout to a non-symlink receipt file `/tmp/ny_5book_smoke_receipt.json` (verifies `four_book_cohort_cutoff_sealed`, all 5 books loaded, whole-cent `frxAUDNZD 15m CALL` quote `>= 1.80` clearing `effective_floor`, and `0` buy/sell frames sent):
+   ```bash
+   # Mode A shown; prepend deriv-demo-executor.env ONLY on Mode B hosts
+   systemd-run --user --wait --pipe --collect --working-directory="$HOME/git/binary-algo" \
+     --property=EnvironmentFile="$HOME/.config/binary-algo/deriv-sota-executor.env" -- \
+     ~/binary-algo-venv/bin/python -B -E -s scripts/vps_preflight.py \
+       --live-smoke --phase1-policy --require-explicit-book-ids \
+       --enforce-5book-cutover --strict-rolling-vintage-state \
+       --account-mode demo \
+       --book-ids USDJPY.sota_ens5_m30_up.v1,USDJPY.sota_stack05_m30_up.v1,USDJPY.sota_ens5_m15_up.v1,USDJPY.sota_roll14d_m60_up.v1,AUDNZD.sota_ens30_m15_up.v1 \
+       --rolling-vintage-dir deriv_data/runtime/rolling_vintages \
+       --max-open-contracts 5 --max-usd-factor-open 4 --max-jpy-factor-open 4 \
+       --credential-isolation-receipt ~/.config/binary-algo/sota-credential-isolation-receipt.json \
+       > /tmp/ny_5book_smoke_receipt.json
+   ```
+7. Durably record `phase1_5book_activation` (`schema: "sota-5book-activation/v1"`) under account+queue locks, cryptographically binding account, `phase1_4book_cohort_cutoff`, `AUDNZD.sota_ens30_m15_up.v1` frozen `content_id`, prospective `AUDNZD` G6 anchor, locked prior-cohort drain (`0` open/unknown contracts and `0` `buy_intent`/`buy_unknown` signals), and the weekday NY-session whole-cent smoke receipt (required by both `ExecStartPre --offline-only` and `run_integrated_vps_loop`; later restarts recover legitimate open 5-book contracts cleanly without re-draining):
+   ```bash
+   # Mode A shown; prepend deriv-demo-executor.env ONLY on Mode B hosts
+   systemd-run --user --wait --pipe --collect --working-directory="$HOME/git/binary-algo" \
+     --property=EnvironmentFile="$HOME/.config/binary-algo/deriv-sota-executor.env" -- \
+     ~/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_executor.py \
+       --record-5book-activation \
+       --smoke-receipt /tmp/ny_5book_smoke_receipt.json \
+       --account-mode demo \
+       --credential-isolation-receipt ~/.config/binary-algo/sota-credential-isolation-receipt.json
+   ```
+8. Replace `~/.config/systemd/user/deriv-sota-executor.service.d/20-4book-cutover.conf` with `ops/deriv-sota-5book-cutover.conf` (`20-5book-cutover.conf`), run `systemctl --user daemon-reload`, inspect `systemctl --user show deriv-sota-executor.service -p ExecStartPre,ExecStart,DropInPaths`, start `deriv-sota-executor.service`, verify `ActiveState=active`, `NRestarts=0`, and clean 5-book `book_scored` logs, then resume `deriv-sota-tick-archive.timer` (`systemctl --user start deriv-sota-tick-archive.timer`) and remove `/tmp/ny_5book_smoke_receipt.json`.
+
+### Stage C — 5-Book Demo MVT Evaluation & Atomic Rollback to 4-Book
+- **Read-Only 5-Book Demo MVT Report:**
+  ```bash
+  ~/binary-algo-venv/bin/python -B -E -s scripts/deriv_live_pnl_ledger.py \
+    --portfolio-mvt-report \
+    --book-ids USDJPY.sota_ens5_m30_up.v1,USDJPY.sota_stack05_m30_up.v1,USDJPY.sota_ens5_m15_up.v1,USDJPY.sota_roll14d_m60_up.v1,AUDNZD.sota_ens30_m15_up.v1
+  ```
+  Requires valid sealed `phase1_3book_cohort_cutoff` and `phase1_4book_cohort_cutoff`, enforces per-book `min_payout_ratio` and `venue_start >= signal_close` on `AUDNZD` and all `5book` fills, admits ONLY `portfolio_mode == "5book"` fills started at/after `phase1_4book_cohort_cutoff` into the 5-book portfolio pool, de-overlaps prospectively across all settled fills before excluding early-`sold` rows, checks Pillar 2 payout parity independently per pair×horizon (`AUDNZD_15m >= 1.80`, `USDJPY_15m >= 1.76`, `USDJPY_30m >= 1.78`, `USDJPY_60m >= 1.78`), applies the exact quote-specific conditional-null (`p0_t = buy_price_cents / payout_cents = 1/R_t`) and per-book-`H1` (`0.625` for `USDJPY`, `0.590` for `AUDNZD`) likelihood-ratio supermartingale with Ville's exact anytime threshold `ln_a = log(1/alpha)` in Pillar 3, and emits strictly Demo-only verdicts (`DEMO_5BOOK_*`, `HOLD_COLLECTING`, `HALT_INVESTIGATE`).
+- **Atomic Rollback to 4-Book (`4/4/4`):** Once open contracts settle, swap `20-5book-cutover.conf` back to `ops/deriv-sota-4book-cutover.conf` (`20-4book-cutover.conf`), run `systemctl --user daemon-reload`, and restart `deriv-sota-executor.service`. Note that the historical pre-cutover 4-book MVT report remains permanently capped at `phase1_4book_cohort_cutoff`; fresh 4-book observations collected after a rollback require a new cohort boundary rather than reopening the sealed pre-cutover cohort.

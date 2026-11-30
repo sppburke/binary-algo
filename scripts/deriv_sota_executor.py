@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo
 
 import websockets
 import websockets.exceptions
@@ -86,6 +87,7 @@ from deriv_runtime_core_v2 import (
 from deriv_sota_tick_stream import (
     DEFAULT_SOTA_TICK_STORE,
     DEFAULT_WARMUP_MIN_BARS,
+    MAJORS,
     LiveTickBuffer,
     SotaFeatureError,
     build_pair_decision_snapshot,
@@ -131,6 +133,13 @@ PHASE1_4BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = (
     "USDJPY.sota_stack05_m30_up.v1",
     "USDJPY.sota_ens5_m15_up.v1",
     "USDJPY.sota_roll14d_m60_up.v1",
+)
+PHASE1_5BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = (
+    "USDJPY.sota_ens5_m30_up.v1",
+    "USDJPY.sota_stack05_m30_up.v1",
+    "USDJPY.sota_ens5_m15_up.v1",
+    "USDJPY.sota_roll14d_m60_up.v1",
+    "AUDNZD.sota_ens30_m15_up.v1",
 )
 SQLITE_INT64_MIN = -(1 << 63)
 SQLITE_INT64_MAX = (1 << 63) - 1
@@ -637,6 +646,7 @@ class ValidatedSotaRuntimeConfig:
     lock_paths: dict[str, Path]
     rolling_vintage_dir: Path | None = None
     enforce_4book_cutover: bool = False
+    enforce_5book_cutover: bool = False
 
 
 def resolve_and_validate_sota_runtime_config(
@@ -659,19 +669,23 @@ def resolve_and_validate_sota_runtime_config(
     credential_isolation_receipt_raw: str | None,
     enforce_3book_cutover: bool = False,
     enforce_4book_cutover: bool = False,
+    enforce_5book_cutover: bool = False,
     rolling_vintage_dir_raw: str | None = None,
     require_explicit_book_ids: bool = True,
     fixture_home: Path | None = None,
     fixture_repo_root: Path | None = None,
     allow_fixture: bool = False,
 ) -> ValidatedSotaRuntimeConfig:
-    """Single non-bypassable Phase 1 Demo runtime configuration validator (spec §3.6 + Decision 15)."""
+    """Single non-bypassable Phase 1 Demo runtime configuration validator (spec §3.6 + Decisions 15-16)."""
     fh, fr = validate_fixture_roots(fixture_home, fixture_repo_root, allow_fixture=allow_fixture)
     pw_home = fh if fh is not None else canonical_pw_home()
     repo_root = fr if fr is not None else LEXICAL_REPO_ROOT
 
-    if enforce_3book_cutover and enforce_4book_cutover:
-        raise ExecutorError("--enforce-3book-cutover and --enforce-4book-cutover are mutually exclusive")
+    cutover_flags_on = sum((bool(enforce_3book_cutover), bool(enforce_4book_cutover), bool(enforce_5book_cutover)))
+    if cutover_flags_on > 1:
+        raise ExecutorError(
+            "--enforce-3book-cutover, --enforce-4book-cutover, and --enforce-5book-cutover are mutually exclusive"
+        )
 
     mode = str(account_mode).strip().lower()
     if mode != "demo":
@@ -687,8 +701,19 @@ def resolve_and_validate_sota_runtime_config(
     if require_explicit_book_ids and not parsed_books:
         raise ExecutorError("explicit non-empty --book-ids is required")
     assert parsed_books is not None
-    # Rolling 4th-book admission is strictly gated on --enforce-4book-cutover!
-    if enforce_4book_cutover:
+    # Rolling 4th-book and AUDNZD 5th-book admission are strictly gated on their respective cutover flags!
+    if enforce_5book_cutover:
+        if tuple(parsed_books) != PHASE1_5BOOK_ORDERED_BOOK_IDS:
+            raise ExecutorError(
+                f"--enforce-5book-cutover requires exact ordered 5 books {PHASE1_5BOOK_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
+            )
+        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (5, 4, 4):
+            raise ExecutorError(
+                f"--enforce-5book-cutover requires 5/4/4 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
+            )
+        open_cap_upper = 5
+        factor_cap_upper = 4
+    elif enforce_4book_cutover:
         if tuple(parsed_books) != PHASE1_4BOOK_ORDERED_BOOK_IDS:
             raise ExecutorError(
                 f"--enforce-4book-cutover requires exact ordered 4 books {PHASE1_4BOOK_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
@@ -697,7 +722,8 @@ def resolve_and_validate_sota_runtime_config(
             raise ExecutorError(
                 f"--enforce-4book-cutover requires 4/4/4 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
             )
-        cap_upper = 4
+        open_cap_upper = 4
+        factor_cap_upper = 4
     else:
         allowed_set = set(PHASE1_ORDERED_BOOK_IDS)
         for b in parsed_books:
@@ -715,7 +741,8 @@ def resolve_and_validate_sota_runtime_config(
                 raise ExecutorError(
                     f"--enforce-3book-cutover requires 3/3/3 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
                 )
-        cap_upper = 3
+        open_cap_upper = 3
+        factor_cap_upper = 3
 
     stake_cents = parse_exact_whole_cents(stake_raw, allow_zero=False, allow_negative=False)
     if stake_cents != 100:
@@ -727,13 +754,13 @@ def resolve_and_validate_sota_runtime_config(
         raise ExecutorError(f"max_daily_loss_usd={max_daily_loss_usd} outside [1, 25]")
     if not (1.0 <= float(max_drawdown_usd) <= 50.0):
         raise ExecutorError(f"max_drawdown_usd={max_drawdown_usd} outside [1, 50]")
-    for cap_name, cap_val in (
-        ("max_open_contracts", max_open_contracts),
-        ("max_usd_factor_open", max_usd_factor_open),
-        ("max_jpy_factor_open", max_jpy_factor_open),
+    for cap_name, cap_val, cap_hi in (
+        ("max_open_contracts", max_open_contracts, open_cap_upper),
+        ("max_usd_factor_open", max_usd_factor_open, factor_cap_upper),
+        ("max_jpy_factor_open", max_jpy_factor_open, factor_cap_upper),
     ):
-        if isinstance(cap_val, bool) or not (1 <= int(cap_val) <= cap_upper):
-            raise ExecutorError(f"{cap_name}={cap_val} outside [1, {cap_upper}]")
+        if isinstance(cap_val, bool) or not (1 <= int(cap_val) <= cap_hi):
+            raise ExecutorError(f"{cap_name}={cap_val} outside [1, {cap_hi}]")
     if not (0.0 < float(absolute_breakeven_ceiling) <= 0.60):
         raise ExecutorError(f"absolute_breakeven_ceiling={absolute_breakeven_ceiling} > 0.60")
     if not (0.005 <= float(ev_margin) < 1.0):
@@ -790,6 +817,7 @@ def resolve_and_validate_sota_runtime_config(
         lock_paths=lock_paths,
         rolling_vintage_dir=v_path,
         enforce_4book_cutover=bool(enforce_4book_cutover),
+        enforce_5book_cutover=bool(enforce_5book_cutover),
     )
 
 
@@ -1295,6 +1323,24 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         if sub.sub_id:
             self._subs.pop(sub.sub_id, None)
             await self.request_public_read({"forget": sub.sub_id})
+
+    def clear_optional_market_closed_subscription(self, sub: Subscription | None) -> None:
+        """Detach a MarketIsClosed optional-pair subscription and clear the background latch iff no other sub has errors."""
+        if sub is not None:
+            sub.active = False
+            if sub in self._registry:
+                self._registry.remove(sub)
+            if sub.sub_id:
+                self._subs.pop(sub.sub_id, None)
+        if (
+            self._background_failed.is_set()
+            and is_market_closed_error(self._background_error_code)
+            and self._sticky_non_closed_error is None
+            and not any(s.error is not None for s in self._subs.values())
+        ):
+            self._background_failed.clear()
+            self._background_error = None
+            self._background_error_code = None
 
     def _dispatch(self, frame: dict[str, Any]) -> None:
         """Preserve structured top-level Deriv wire error code and sticky non-closure errors on stream frames."""
@@ -2816,7 +2862,7 @@ def validate_3book_cohort_cutoff_record(
     if cut_ep > sealed_ep:
         raise ExecutorError("phase1_3book_cohort_cutoff cutoff_epoch exceeds sealed_utc")
     ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
-    if sealed_ep > ref_now + 60 or cut_ep > ref_now + 60:
+    if sealed_ep > ref_now or cut_ep > ref_now:
         raise ExecutorError("phase1_3book_cohort_cutoff is future-dated relative to current clock")
     return rec
 
@@ -2897,6 +2943,494 @@ def seal_3book_cohort_cutoff(
             try:
                 conn.execute(
                     "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_3book_cohort_cutoff', ?, ?)",
+                    (json.dumps(rec, sort_keys=True), rec["sealed_utc"]),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return {"status": "sealed", "cutoff": rec}
+        finally:
+            conn.close()
+
+
+def validate_4book_cohort_cutoff_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate durable phase1_4book_cohort_cutoff record (typed schema, account binding, cutoff <= sealed_utc <= now)."""
+    if not isinstance(rec, dict):
+        raise ExecutorError("invalid phase1_4book_cohort_cutoff: not a JSON object")
+    if rec.get("schema") != "sota-4book-cohort-cutoff/v1":
+        raise ExecutorError(f"invalid phase1_4book_cohort_cutoff schema: {rec.get('schema')!r}")
+    if rec.get("account_id") != expected_account_id:
+        raise ExecutorError("phase1_4book_cohort_cutoff account_id mismatch")
+    reason = rec.get("reason")
+    if type(reason) is not str or not reason.strip():
+        raise ExecutorError("phase1_4book_cohort_cutoff missing non-empty reason")
+    cut_ep = rec.get("cutoff_epoch")
+    if type(cut_ep) is not int or cut_ep <= 0:
+        raise ExecutorError("phase1_4book_cohort_cutoff invalid cutoff_epoch")
+    cut_dt = _parse_iso_utc(rec.get("cutoff_utc"))
+    if cut_dt is None or cut_dt.microsecond != 0 or int(cut_dt.timestamp()) != cut_ep:
+        raise ExecutorError("phase1_4book_cohort_cutoff cutoff_utc mismatch")
+    sealed_dt = _parse_iso_utc(rec.get("sealed_utc"))
+    if sealed_dt is None:
+        raise ExecutorError("phase1_4book_cohort_cutoff invalid sealed_utc")
+    sealed_ep = int(sealed_dt.timestamp())
+    if cut_ep > sealed_ep:
+        raise ExecutorError("phase1_4book_cohort_cutoff cutoff_epoch exceeds sealed_utc")
+    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if sealed_ep > ref_now or cut_ep > ref_now:
+        raise ExecutorError("phase1_4book_cohort_cutoff is future-dated relative to current clock")
+    return rec
+
+
+PHASE1_5BOOK_ACTIVATION_KEY = "phase1_5book_activation"
+AUDNZD_5BOOK_ID = "AUDNZD.sota_ens30_m15_up.v1"
+NY_TZ_EXEC = ZoneInfo("America/New_York")
+MAX_5BOOK_SMOKE_RECEIPT_AGE_S = 3600
+
+
+def _is_ny_quote_window_utc(dt_utc: datetime) -> bool:
+    """True when timestamp lies inside weekday NY cash window (08:00..16:35 America/New_York)."""
+    ny = dt_utc.astimezone(NY_TZ_EXEC)
+    if ny.weekday() >= 5:
+        return False
+    mins = ny.hour * 60 + ny.minute
+    return (8 * 60) <= mins <= (16 * 60 + 35)
+
+
+def _latest_settled_contract_close_epoch(conn: sqlite3.Connection) -> int | None:
+    """Return true numeric maximum close epoch across all settled contracts in sota_contracts."""
+    settled_rows = conn.execute(
+        "SELECT venue_end_epoch, closed_utc FROM sota_contracts WHERE status IN ('won','lost','sold','expired','cancelled')"
+    ).fetchall()
+    latest_ep: int | None = None
+    for ve_raw, cls_raw in settled_rows:
+        if ve_raw is not None:
+            ve_i = int(ve_raw)
+            latest_ep = ve_i if latest_ep is None else max(latest_ep, ve_i)
+        if cls_raw is not None:
+            cls_dt = _parse_iso_utc(cls_raw)
+            if cls_dt is not None:
+                cls_ep = int(math.ceil(cls_dt.timestamp()))
+                latest_ep = cls_ep if latest_ep is None else max(latest_ep, cls_ep)
+    return latest_ep
+
+
+def validate_5book_activation_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    expected_cut4_epoch: int,
+    expected_audnzd_content_id: str,
+    expected_audnzd_effective_floor: float,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate durable phase1_5book_activation record (cutoff, AUDNZD content_id, prospective anchor, fresh NY whole-cent smoke)."""
+    if not isinstance(rec, dict):
+        raise ExecutorError("invalid phase1_5book_activation: not a JSON object")
+    if rec.get("schema") != "sota-5book-activation/v1":
+        raise ExecutorError(f"invalid phase1_5book_activation schema: {rec.get('schema')!r}")
+    if rec.get("account_id") != expected_account_id:
+        raise ExecutorError("phase1_5book_activation account_id mismatch")
+    if rec.get("audnzd_book_id") != AUDNZD_5BOOK_ID:
+        raise ExecutorError(f"phase1_5book_activation audnzd_book_id mismatch: {rec.get('audnzd_book_id')!r}")
+    if rec.get("audnzd_book_content_id") != expected_audnzd_content_id:
+        raise ExecutorError("phase1_5book_activation audnzd_book_content_id mismatch vs frozen book")
+    if rec.get("four_book_cutoff_epoch") != int(expected_cut4_epoch):
+        raise ExecutorError("phase1_5book_activation four_book_cutoff_epoch mismatch")
+    act_dt = _parse_iso_utc(rec.get("activated_utc"))
+    if act_dt is None:
+        raise ExecutorError("phase1_5book_activation invalid activated_utc")
+    act_ep = int(act_dt.timestamp())
+    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if act_ep > ref_now or act_ep < int(expected_cut4_epoch):
+        raise ExecutorError("phase1_5book_activation activated_utc out of order")
+    anc_coh_dt = _parse_iso_utc(rec.get("audnzd_anchor_cohort_start_utc"))
+    if anc_coh_dt is None or int(anc_coh_dt.timestamp()) < int(expected_cut4_epoch):
+        raise ExecutorError("phase1_5book_activation anchor cohort_start_utc precedes 4-book cutoff")
+    smoke_dt = _parse_iso_utc(rec.get("ny_smoke_captured_utc"))
+    if smoke_dt is None:
+        raise ExecutorError("phase1_5book_activation missing valid ny_smoke_captured_utc")
+    smoke_ep = int(smoke_dt.timestamp())
+    if smoke_ep > ref_now or smoke_ep > act_ep or (act_ep - smoke_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or not _is_ny_quote_window_utc(smoke_dt):
+        raise ExecutorError("phase1_5book_activation ny_smoke_captured_utc stale, future, or outside weekday NY session")
+    smoke_sha = rec.get("ny_smoke_receipt_sha256")
+    if type(smoke_sha) is not str or len(smoke_sha) != 64 or any(c not in "0123456789abcdef" for c in smoke_sha):
+        raise ExecutorError("phase1_5book_activation missing valid lowercase 64-hex ny_smoke_receipt_sha256")
+    smoke_ask_c = rec.get("ny_smoke_ask_cents")
+    smoke_pay_c = rec.get("ny_smoke_payout_cents")
+    if type(smoke_ask_c) is not int or type(smoke_pay_c) is not int or smoke_ask_c != 100 or smoke_pay_c <= smoke_ask_c:
+        raise ExecutorError("phase1_5book_activation invalid whole-cent NY smoke ask/payout (must be 100c stake)")
+    if Fraction(smoke_pay_c, smoke_ask_c) < Fraction("1.80"):
+        raise ExecutorError("phase1_5book_activation NY smoke payout ratio below 1.80 floor")
+    if not (math.isfinite(float(expected_audnzd_effective_floor)) and 0.0 < float(expected_audnzd_effective_floor) < 1.0):
+        raise ExecutorError("invalid expected_audnzd_effective_floor")
+    if Fraction(smoke_ask_c, smoke_pay_c) >= Fraction(str(float(expected_audnzd_effective_floor))):
+        raise ExecutorError("phase1_5book_activation NY smoke breakeven does not strictly clear AUDNZD effective_floor")
+    if rec.get("drained_prior_cohort_verified") is not True:
+        raise ExecutorError("phase1_5book_activation missing drained_prior_cohort_verified=true")
+    return rec
+
+
+def assert_5book_cutover_activated(
+    conn: sqlite3.Connection,
+    *,
+    expected_account_id: str,
+    expected_audnzd_content_id: str,
+    expected_audnzd_effective_floor: float,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Verify valid 3-book/4-book cutoffs, prospective AUDNZD G6 anchor, AND durable phase1_5book_activation record."""
+    cut4 = assert_5book_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
+    cut4_ep = int(cut4["cutoff_epoch"])
+    anc_key = f"g6_cohort_anchor:{expected_account_id}:{AUDNZD_5BOOK_ID}:{expected_audnzd_content_id}"
+    anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
+    if anc_row is None:
+        raise ExecutorError("5book_cutover_requires_registered_audnzd_g6_anchor")
+    try:
+        anc_obj = json.loads(str(anc_row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"5book_cutover_corrupt_audnzd_g6_anchor: {exc}") from exc
+    anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc")) if isinstance(anc_obj, dict) else None
+    anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc")) if isinstance(anc_obj, dict) else None
+    if (
+        not isinstance(anc_obj, dict)
+        or anc_obj.get("account_id") != expected_account_id
+        or anc_obj.get("book_id") != AUDNZD_5BOOK_ID
+        or anc_obj.get("book_content_id") != expected_audnzd_content_id
+        or anc_reg_dt is None
+        or anc_coh_dt is None
+        or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp())
+        or int(anc_coh_dt.timestamp()) < cut4_ep
+    ):
+        raise ExecutorError("5book_cutover_invalid_audnzd_g6_anchor")
+    act_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (PHASE1_5BOOK_ACTIVATION_KEY,)).fetchone()
+    if act_row is None:
+        raise ExecutorError("5book_cutover_requires_recorded_5book_activation")
+    try:
+        act_obj = json.loads(str(act_row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"5book_cutover_corrupt_5book_activation: {exc}") from exc
+    act_valid = validate_5book_activation_record(
+        act_obj,
+        expected_account_id=expected_account_id,
+        expected_cut4_epoch=cut4_ep,
+        expected_audnzd_content_id=expected_audnzd_content_id,
+        expected_audnzd_effective_floor=expected_audnzd_effective_floor,
+        now_epoch=now_epoch,
+    )
+    if act_valid.get("audnzd_anchor_cohort_start_utc") != anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"):
+        raise ExecutorError("phase1_5book_activation audnzd_anchor_cohort_start_utc mismatch vs registered anchor")
+    return act_valid
+
+
+def _validate_ny_smoke_receipt_for_5book(
+    smoke_receipt_path: Path,
+    *,
+    expected_account_id: str,
+    expected_audnzd_min_payout_ratio: float,
+    expected_audnzd_effective_floor: float,
+    expected_cut4_epoch: int,
+    now_epoch: int,
+) -> dict[str, Any]:
+    """Verify non-symlink --live-smoke JSON receipt confirming fresh NY-session 5-book smoke & AUDNZD effective_floor clearance."""
+    if smoke_receipt_path.is_symlink():
+        raise ExecutorError(f"symlinked smoke receipt refused: {smoke_receipt_path}")
+    fd = os.open(str(smoke_receipt_path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ExecutorError(f"smoke receipt is not a regular file: {smoke_receipt_path}")
+        raw_b = b""
+        while True:
+            ch = os.read(fd, 1 << 16)
+            if not ch:
+                break
+            raw_b += ch
+    finally:
+        os.close(fd)
+    receipt_sha = hashlib.sha256(raw_b).hexdigest()
+    try:
+        obj = json.loads(raw_b.decode("utf-8"))
+    except Exception as exc:
+        raise ExecutorError(f"invalid smoke receipt JSON: {exc}") from exc
+    if not isinstance(obj, dict) or obj.get("schema") != "deriv-sota-vps-preflight/v1":
+        raise ExecutorError("smoke receipt schema must be deriv-sota-vps-preflight/v1")
+    if obj.get("passed") is not True or obj.get("account_mode") != "demo":
+        raise ExecutorError("smoke receipt must have passed=true and account_mode='demo'")
+    cap_dt = _parse_iso_utc(obj.get("captured_utc"))
+    if cap_dt is None:
+        raise ExecutorError("smoke receipt missing valid captured_utc")
+    cap_ep = int(cap_dt.timestamp())
+    if cap_ep > now_epoch or (now_epoch - cap_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or cap_ep < (expected_cut4_epoch - MAX_5BOOK_SMOKE_RECEIPT_AGE_S):
+        raise ExecutorError("smoke receipt captured_utc stale, future, or outside valid 60-minute cutover window")
+    if not _is_ny_quote_window_utc(cap_dt):
+        raise ExecutorError("smoke receipt captured_utc is outside weekday NY session (08:00-16:35 America/New_York)")
+    want_acct_sha = redact_account_id(expected_account_id)
+    checks = obj.get("checks") or []
+    cfg_chk = next((c for c in checks if isinstance(c, dict) and c.get("check") == "phase1_runtime_config"), None)
+    if (
+        not isinstance(cfg_chk, dict)
+        or cfg_chk.get("passed") is not True
+        or cfg_chk.get("account_id_sha256") != want_acct_sha
+        or tuple(cfg_chk.get("book_ids") or ()) != PHASE1_5BOOK_ORDERED_BOOK_IDS
+    ):
+        raise ExecutorError("smoke receipt account or 5-book configuration binding mismatch")
+    sm_chk = next((c for c in checks if isinstance(c, dict) and c.get("check") == "network_proposal_smoke"), None)
+    if not isinstance(sm_chk, dict) or sm_chk.get("passed") is not True:
+        raise ExecutorError("smoke receipt missing passed network_proposal_smoke check")
+    props = sm_chk.get("proposals") or []
+    if not isinstance(props, list) or len(props) != len(PHASE1_5BOOK_ORDERED_BOOK_IDS):
+        raise ExecutorError("smoke receipt must include proposal results for all 5 ordered books")
+    props_by_id: dict[str, dict[str, Any]] = {}
+    for p_ent in props:
+        if (
+            not isinstance(p_ent, dict)
+            or p_ent.get("smoke_passed") is not True
+            or p_ent.get("gate_passed_at_floor") is not True
+            or p_ent.get("payout_whole_cents_ok") is not True
+            or not isinstance(p_ent.get("book_id"), str)
+        ):
+            raise ExecutorError(f"smoke receipt contains failing or non-whole-cent proposal: {p_ent!r}")
+        p_ask = parse_exact_whole_cents(p_ent.get("ask"), allow_zero=False, allow_negative=False)
+        p_pay = parse_exact_whole_cents(p_ent.get("payout"), allow_zero=False, allow_negative=False)
+        if p_ask != 100 or p_pay <= p_ask:
+            raise ExecutorError(f"smoke receipt invalid stake/payout cents for {p_ent.get('book_id')!r}")
+        props_by_id[p_ent["book_id"]] = p_ent
+    if tuple(p.get("book_id") for p in props) != PHASE1_5BOOK_ORDERED_BOOK_IDS:
+        raise ExecutorError("smoke receipt proposals do not match exact ordered PHASE1_5BOOK_ORDERED_BOOK_IDS")
+    an_prop = props_by_id.get(AUDNZD_5BOOK_ID)
+    if (
+        not isinstance(an_prop, dict)
+        or an_prop.get("pair") != "AUDNZD"
+        or an_prop.get("horizon_minutes") != 15
+        or an_prop.get("side") != "UP"
+    ):
+        raise ExecutorError(f"smoke receipt missing valid {AUDNZD_5BOOK_ID} proposal metadata")
+    ask_c = parse_exact_whole_cents(an_prop.get("ask"), allow_zero=False, allow_negative=False)
+    pay_c = parse_exact_whole_cents(an_prop.get("payout"), allow_zero=False, allow_negative=False)
+    if Fraction(pay_c, ask_c) < Fraction(str(expected_audnzd_min_payout_ratio)):
+        raise ExecutorError("smoke receipt AUDNZD payout ratio below configured min_payout_ratio")
+    if Fraction(ask_c, pay_c) >= Fraction(str(float(expected_audnzd_effective_floor))):
+        raise ExecutorError("smoke receipt AUDNZD live breakeven does not strictly clear AUDNZD effective_floor")
+    return {
+        "captured_utc": cap_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "receipt_sha256": receipt_sha,
+        "ask_cents": ask_c,
+        "payout_cents": pay_c,
+    }
+
+
+def record_5book_activation(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    smoke_receipt_path: Path,
+    receipt_path: Path,
+    repo_root: Path = LEXICAL_REPO_ROOT,
+    pw_home: Path | None = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Durably record 5-book activation under acct+queue locks after verifying drain, cutoffs, AUDNZD anchor, and fresh NY smoke receipt."""
+    if account_mode != "demo" or not is_valid_demo_account_id(account_id):
+        raise ExecutorError("--record-5book-activation requires a concrete demo account")
+    validate_credential_isolation_receipt(
+        receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
+    )
+    an_book = load_sota_book(AUDNZD_5BOOK_ID, repo_root=repo_root, allow_demo_canary=True)
+    an_min_pay = float(an_book.min_payout_ratio if an_book.min_payout_ratio is not None else 1.80)
+    an_eff_floor = float(an_book.effective_floor("UP"))
+    locks = canonical_sota_lock_paths(queue_db, pw_home=pw_home)
+    with acquire_ordered_locks([(locks["acct"], True, True), (locks["queue"], True, True)]):
+        conn = connect_sota_queue_v3(queue_db, expected_account_id=account_id, expected_account_mode=account_mode)
+        try:
+            ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+            cut4 = assert_5book_cutover_cutoff_sealed(conn, expected_account_id=account_id)
+            cut4_ep = int(cut4["cutoff_epoch"])
+            ex_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (PHASE1_5BOOK_ACTIVATION_KEY,)).fetchone()
+            if ex_row is not None:
+                ex_obj = json.loads(str(ex_row[0]))
+                validate_5book_activation_record(
+                    ex_obj,
+                    expected_account_id=account_id,
+                    expected_cut4_epoch=cut4_ep,
+                    expected_audnzd_content_id=an_book.content_id,
+                    expected_audnzd_effective_floor=an_eff_floor,
+                    now_epoch=ref_now,
+                )
+                return {"status": "idempotent_existing_activation", "activation": ex_obj}
+            unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
+            open_c = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status IN ('open','unknown')").fetchone()[0])
+            if unresolved > 0 or open_c > 0:
+                raise ExecutorError(f"cannot activate 5-book while prior cohort undrained (unresolved={unresolved}, open/unknown={open_c})")
+            latest_settled_ep = _latest_settled_contract_close_epoch(conn)
+            if latest_settled_ep is not None and latest_settled_ep > cut4_ep:
+                raise ExecutorError(
+                    f"cannot activate 5-book: settled contract close ({latest_settled_ep}) post-dates sealed 4-book cutoff ({cut4_ep})"
+                )
+            anc_key = f"g6_cohort_anchor:{account_id}:{AUDNZD_5BOOK_ID}:{an_book.content_id}"
+            anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
+            if anc_row is None:
+                raise ExecutorError(f"missing registered prospective G6 anchor for {AUDNZD_5BOOK_ID} ({an_book.content_id})")
+            anc_obj = json.loads(str(anc_row[0]))
+            anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc"))
+            anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc"))
+            if anc_reg_dt is None or anc_coh_dt is None or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp()) or int(anc_coh_dt.timestamp()) < cut4_ep:
+                raise ExecutorError("AUDNZD G6 anchor must be strictly prospective and >= phase1_4book_cohort_cutoff")
+            smoke_meta = _validate_ny_smoke_receipt_for_5book(
+                smoke_receipt_path,
+                expected_account_id=account_id,
+                expected_audnzd_min_payout_ratio=an_min_pay,
+                expected_audnzd_effective_floor=an_eff_floor,
+                expected_cut4_epoch=cut4_ep,
+                now_epoch=ref_now,
+            )
+            act_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec = {
+                "schema": "sota-5book-activation/v1",
+                "account_id": account_id,
+                "audnzd_book_id": AUDNZD_5BOOK_ID,
+                "audnzd_book_content_id": an_book.content_id,
+                "four_book_cutoff_epoch": cut4_ep,
+                "four_book_cutoff_utc": cut4["cutoff_utc"],
+                "audnzd_anchor_cohort_start_utc": anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "ny_smoke_captured_utc": smoke_meta["captured_utc"],
+                "ny_smoke_receipt_sha256": smoke_meta["receipt_sha256"],
+                "ny_smoke_ask_cents": smoke_meta["ask_cents"],
+                "ny_smoke_payout_cents": smoke_meta["payout_cents"],
+                "drained_prior_cohort_verified": True,
+                "activated_utc": act_iso,
+            }
+            validate_5book_activation_record(
+                rec,
+                expected_account_id=account_id,
+                expected_cut4_epoch=cut4_ep,
+                expected_audnzd_content_id=an_book.content_id,
+                expected_audnzd_effective_floor=an_eff_floor,
+                now_epoch=ref_now,
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                    (PHASE1_5BOOK_ACTIVATION_KEY, json.dumps(rec, sort_keys=True), act_iso),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return {"status": "activated", "activation": rec}
+        finally:
+            conn.close()
+
+
+def assert_5book_cutover_cutoff_sealed(
+    conn: sqlite3.Connection,
+    *,
+    expected_account_id: str,
+) -> dict[str, Any]:
+    """Verify canonical v3 queue contains valid account-bound 3-book AND 4-book cohort cutoffs before 5-book activation."""
+    cut3 = assert_4book_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
+    row = conn.execute(
+        "SELECT value_json FROM sota_risk_state WHERE key='phase1_4book_cohort_cutoff'"
+    ).fetchone()
+    if row is None:
+        raise ExecutorError("5book_cutover_requires_sealed_4book_cohort_cutoff")
+    try:
+        obj = json.loads(str(row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"5book_cutover_corrupt_4book_cohort_cutoff: {exc}") from exc
+    cut4 = validate_4book_cohort_cutoff_record(obj, expected_account_id=expected_account_id)
+    if int(cut4["cutoff_epoch"]) < int(cut3["cutoff_epoch"]):
+        raise ExecutorError("5book_cutover_4book_cutoff_precedes_3book_cutoff")
+    return cut4
+
+
+def seal_4book_cohort_cutoff(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    cutoff_utc: str,
+    reason: str,
+    receipt_path: Path,
+    pw_home: Path | None = None,
+) -> dict[str, Any]:
+    """Durably seal the 4-book (4/4/4) observation cutoff in sota_risk_state prior to any 5-book cutover."""
+    if account_mode != "demo" or not is_valid_demo_account_id(account_id):
+        raise ExecutorError("--seal-4book-cohort-cutoff requires a concrete demo account")
+    if not str(reason or "").strip():
+        raise ExecutorError("--seal-4book-cohort-cutoff requires non-empty --reason")
+    validate_credential_isolation_receipt(
+        receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
+    )
+    cut_dt = _parse_iso_utc(cutoff_utc)
+    if cut_dt is None or cut_dt.microsecond != 0:
+        raise ExecutorError(f"cutoff_utc must be whole-second RFC3339 UTC, got {cutoff_utc!r}")
+    cut_ep = int(cut_dt.timestamp())
+    now_dt = utc_now().astimezone(timezone.utc)
+    now_ep = int(now_dt.timestamp())
+    if cut_ep > now_ep:
+        raise ExecutorError(f"cutoff_utc {cutoff_utc!r} is in the future relative to sealing time")
+    cut_iso = datetime.fromtimestamp(cut_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    locks = canonical_sota_lock_paths(queue_db, pw_home=pw_home)
+    with acquire_ordered_locks([(locks["acct"], True, True), (locks["queue"], True, True)]):
+        conn = connect_sota_queue_v3(queue_db, expected_account_id=account_id, expected_account_mode=account_mode)
+        try:
+            cut3 = assert_4book_cutover_cutoff_sealed(conn, expected_account_id=account_id)
+            if cut_ep < int(cut3["cutoff_epoch"]):
+                raise ExecutorError("4-book cutoff_utc cannot precede sealed phase1_3book_cohort_cutoff")
+            ex = conn.execute("SELECT value_json FROM sota_risk_state WHERE key='phase1_4book_cohort_cutoff'").fetchone()
+            if ex is not None:
+                ex_obj = json.loads(str(ex[0]))
+                validate_4book_cohort_cutoff_record(ex_obj, expected_account_id=account_id)
+                if ex_obj.get("cutoff_epoch") == cut_ep:
+                    return {"status": "idempotent_existing_cutoff", "cutoff": ex_obj}
+                raise ExecutorError("conflicting phase1_4book_cohort_cutoff already sealed")
+            unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
+            open_c = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status IN ('open','unknown')").fetchone()[0])
+            if unresolved > 0 or open_c > 0:
+                raise ExecutorError(f"cannot seal 4-book cutoff while unresolved={unresolved} or open/unknown={open_c}")
+            # Reject backdating cutoff_utc earlier than any already-settled contract's true numeric close time!
+            settled_rows = conn.execute(
+                "SELECT venue_end_epoch, closed_utc FROM sota_contracts WHERE status IN ('won','lost','sold','expired','cancelled')"
+            ).fetchall()
+            latest_settled_ep: int | None = None
+            for ve_raw, cls_raw in settled_rows:
+                if ve_raw is not None:
+                    ve_i = int(ve_raw)
+                    latest_settled_ep = ve_i if latest_settled_ep is None else max(latest_settled_ep, ve_i)
+                if cls_raw is not None:
+                    cls_dt = _parse_iso_utc(cls_raw)
+                    if cls_dt is not None:
+                        cls_ep = int(math.ceil(cls_dt.timestamp()))
+                        latest_settled_ep = cls_ep if latest_settled_ep is None else max(latest_settled_ep, cls_ep)
+            if latest_settled_ep is not None and cut_ep < latest_settled_ep:
+                raise ExecutorError(
+                    f"cannot backdate 4-book cutoff ({cut_ep}) earlier than latest settled contract ({latest_settled_ep})"
+                )
+            sealed_dt = utc_now().astimezone(timezone.utc)
+            if cut_ep > int(sealed_dt.timestamp()):
+                raise ExecutorError(f"cutoff_utc {cutoff_utc!r} exceeds sealing clock")
+            rec = {
+                "schema": "sota-4book-cohort-cutoff/v1",
+                "account_id": account_id,
+                "cutoff_utc": cut_iso,
+                "cutoff_epoch": cut_ep,
+                "reason": str(reason).strip(),
+                "sealed_utc": utc_iso(sealed_dt),
+            }
+            validate_4book_cohort_cutoff_record(rec, expected_account_id=account_id)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_4book_cohort_cutoff', ?, ?)",
                     (json.dumps(rec, sort_keys=True), rec["sealed_utc"]),
                 )
                 conn.execute("COMMIT")
@@ -3540,6 +4074,11 @@ class SotaTradeExecutor:
                         rat_err = f"ask_price_cents_mismatch:{got_ask_cents}!={want_stake_cents}"
                 except ExecutorError:
                     rat_err = "ask_price_not_exact_whole_cents"
+                if rat_err is None:
+                    try:
+                        parse_exact_whole_cents(prop.get("payout"), allow_zero=False, allow_negative=False)
+                    except ExecutorError:
+                        rat_err = "proposal_payout_not_exact_whole_cents"
             if rat_err is not None:
                 st_f = self._reject_status_for(conn, "terminal_skip")
                 _set_sig_status(st_f, rat_err, now)
@@ -3741,14 +4280,23 @@ class SotaTradeExecutor:
                 cost_unknown_flag = 1
                 stake_auth_flag = 0
                 latch_reason = f"venue_buy_price_unparseable:{raw_bp!r}"
-            # Fractional-cent proposal payout admitted with payout_cents=NULL on v3!
+            # Whole-cent proposal payout enforced pre-buy on v3; detect buy-ack payout conflict or fractional value -> latch!
             if family == "multiplier":
                 payout_cents_v3: int | None = None
             else:
-                raw_po = buy_obj.get("payout") if buy_obj.get("payout") is not None else payout_exact_frac
-                try:
-                    payout_cents_v3 = parse_exact_whole_cents(raw_po, allow_zero=False, allow_negative=False)
-                except ExecutorError:
+                prop_po_c = parse_exact_whole_cents(payout_exact_frac, allow_zero=False, allow_negative=False)
+                raw_buy_po = buy_obj.get("payout")
+                if raw_buy_po is not None:
+                    try:
+                        payout_cents_v3 = parse_exact_whole_cents(raw_buy_po, allow_zero=False, allow_negative=False)
+                        if payout_cents_v3 != prop_po_c and latch_reason is None:
+                            latch_reason = f"venue_buy_payout_differs:{payout_cents_v3}!={prop_po_c}"
+                    except ExecutorError:
+                        payout_cents_v3 = None
+                        if latch_reason is None:
+                            latch_reason = f"venue_buy_payout_unparseable:{raw_buy_po!r}"
+                else:
+                    # Buy acknowledgement omitted payout: leave NULL until terminal POC confirms authoritative venue payout!
                     payout_cents_v3 = None
             buy_price = buy_cents / 100.0
             payout_val = (payout_cents_v3 / 100.0) if payout_cents_v3 is not None else float(payout_approved)
@@ -4235,10 +4783,24 @@ class SotaTradeExecutor:
                             v_sym = str(poc.get("underlying") or poc.get("underlying_symbol") or "") or None
                             v_ct = str(poc.get("contract_type") or "") or None
                             v_term = status_raw if status_raw in {"won", "lost", "sold"} else None
+                            existing_po_c = int(row["payout_cents"]) if row["payout_cents"] is not None else None
+                            final_po_c: int | None = existing_po_c
+                            poc_latch_reason: str | None = None
+                            if family != "multiplier" and poc.get("payout") is not None:
+                                try:
+                                    poc_po_c = parse_exact_whole_cents(
+                                        poc.get("payout"), allow_zero=False, allow_negative=False
+                                    )
+                                    if existing_po_c is not None and poc_po_c != existing_po_c:
+                                        poc_latch_reason = f"venue_terminal_payout_differs:{poc_po_c}!={existing_po_c}"
+                                    final_po_c = poc_po_c
+                                except ExecutorError:
+                                    final_po_c = None
+                                    poc_latch_reason = f"venue_terminal_payout_unparseable:{poc.get('payout')!r}"
                             conn.execute(
                                 """
                                 UPDATE sota_contracts
-                                SET status=?, buy_price_cents=?, cost_unknown=?, sell_price_cents=?, profit_cents=?, closed_utc=?, raw_hash=?,
+                                SET status=?, buy_price_cents=?, payout_cents=?, cost_unknown=?, sell_price_cents=?, profit_cents=?, closed_utc=?, raw_hash=?,
                                     venue_start_epoch=?,
                                     venue_end_epoch=?,
                                     venue_terminal_status=?,
@@ -4247,8 +4809,18 @@ class SotaTradeExecutor:
                                     updated_utc=?
                                 WHERE contract_id=?
                                 """,
-                                (final_st, resolved_buy_cents, resolved_cost_unknown, sell_cents, profit_cents, utc_iso(now), raw_hash(resp), v_start, v_end, v_term, v_sym, v_ct, utc_iso(now), cid),
+                                (final_st, resolved_buy_cents, final_po_c, resolved_cost_unknown, sell_cents, profit_cents, utc_iso(now), raw_hash(resp), v_start, v_end, v_term, v_sym, v_ct, utc_iso(now), cid),
                             )
+                            if poc_latch_reason is not None:
+                                now_pl = utc_iso(now)
+                                conn.execute(
+                                    """
+                                    INSERT INTO sota_risk_state (key, value_json, updated_utc)
+                                    VALUES ('phase1_safety_latch', ?, ?)
+                                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_utc=excluded.updated_utc
+                                    """,
+                                    (json.dumps({"latched_utc": now_pl, "reason": poc_latch_reason, "contract_id": str(cid)}, sort_keys=True), now_pl),
+                                )
                         else:
                             conn.execute(
                                 """
@@ -4380,6 +4952,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
         credential_isolation_receipt_raw=args.credential_isolation_receipt,
         enforce_3book_cutover=bool(args.enforce_3book_cutover),
         enforce_4book_cutover=bool(args.enforce_4book_cutover),
+        enforce_5book_cutover=bool(args.enforce_5book_cutover),
         rolling_vintage_dir_raw=args.rolling_vintage_dir,
         require_explicit_book_ids=True,
         allow_fixture=False,
@@ -4387,7 +4960,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     if cfg.lock_paths["hold"].exists():
         raise ExecutorError(f"activation hold present: {cfg.lock_paths['hold']}")
     _check_no_legacy_buyers_proc()
-    if cfg.enforce_4book_cutover:
+    if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover:
         books = load_enabled_sota_books_any(
             repo_root=cfg.repo_root,
             account_mode="demo",
@@ -4430,7 +5003,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     with acquire_ordered_locks([(lock_paths["acct"], True, True), (lock_paths["queue"], True, True)]):
         conn = connect_sota_queue_v3(db_path, expected_account_id=env.account_id, expected_account_mode=args.account_mode)
         try:
-            if cfg.enforce_4book_cutover:
+            if cfg.enforce_5book_cutover:
+                an_b = next((b for b in books if b.book_id == AUDNZD_5BOOK_ID), None)
+                if an_b is None:
+                    raise ExecutorError(f"5book_cutover_missing_loaded_{AUDNZD_5BOOK_ID}")
+                assert_5book_cutover_activated(
+                    conn,
+                    expected_account_id=env.account_id,
+                    expected_audnzd_content_id=an_b.content_id,
+                    expected_audnzd_effective_floor=float(an_b.effective_floor("UP")),
+                )
+            elif cfg.enforce_4book_cutover:
                 assert_4book_cutover_cutoff_sealed(conn, expected_account_id=env.account_id)
             ws_url, transport_kind = await asyncio.to_thread(request_authenticated_ws_url, env, args.account_mode)
             latched_recovery_only = is_safety_latch_set(conn) is not None or (log_dir / "KILL").exists()
@@ -4446,7 +5029,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 max_buy_dispatch_delay_s=cfg.max_buy_dispatch_delay_s,
                 env=env,
                 rolling_handles=rolling_handles,
-                portfolio_cohort_mode="4book" if cfg.enforce_4book_cutover else "3book",
+                portfolio_cohort_mode=(
+                    "5book"
+                    if cfg.enforce_5book_cutover
+                    else ("4book" if cfg.enforce_4book_cutover else "3book")
+                ),
             )
             executor.transport_kind = transport_kind
 
@@ -4604,12 +5191,210 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         or txt.startswith("websocket closed")
                     )
 
+                optional_pairs_set = {p for p in (tick_buf.pairs if tick_buf is not None else ()) if p not in MAJORS}
+                optional_closed_next_probe: dict[str, float] = {}
+                pending_optional_subs: dict[str, Subscription] = {}
+                optional_reprobe_task: asyncio.Task[
+                    tuple[str, str, SotaDerivAsyncClient, int, Subscription | None, list[int], list[float], list[int], list[float], float | None]
+                ] | None = None
+
+                def _retire_optional_reprobe_task_bg() -> None:
+                    nonlocal optional_reprobe_task
+                    pending_optional_subs.clear()
+                    if optional_reprobe_task is None:
+                        return
+                    old_opt = optional_reprobe_task
+                    optional_reprobe_task = None
+                    if old_opt.done():
+                        if not old_opt.cancelled() and old_opt.exception() is None:
+                            res_o = old_opt.result()
+                            if isinstance(res_o, tuple) and len(res_o) >= 5 and res_o[4] is not None:
+                                res_o[2].clear_optional_market_closed_subscription(res_o[4])
+                        return
+                    old_opt.cancel()
+
+                    async def _reap_opt(t_ref: asyncio.Task[Any]) -> None:
+                        try:
+                            res_r = await t_ref
+                            if isinstance(res_r, tuple) and len(res_r) >= 5 and res_r[4] is not None:
+                                res_r[2].clear_optional_market_closed_subscription(res_r[4])
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            pass
+
+                    reaper_o = asyncio.create_task(_reap_opt(old_opt))
+                    closing_tasks.add(reaper_o)
+                    reaper_o.add_done_callback(closing_tasks.discard)
+
+                def _is_optional_only_closed(c_prs: list[str]) -> bool:
+                    return bool(c_prs) and set(c_prs).issubset(optional_pairs_set)
+
+                def _detach_optional_closed_pairs(
+                    cli: SotaDerivAsyncClient,
+                    cur_subs: dict[str, Subscription],
+                    target_map: dict[str, float],
+                    c_prs: list[str],
+                    c_rsn: BaseException | str,
+                ) -> None:
+                    now_det = time.time()
+                    open_ep = parse_market_open_epoch(c_rsn)
+                    for cp in c_prs:
+                        sub_pop = cur_subs.pop(cp, None)
+                        pend_pop = pending_optional_subs.pop(cp, None)
+                        if sub_pop is not None:
+                            cli.clear_optional_market_closed_subscription(sub_pop)
+                        if pend_pop is not None and pend_pop is not sub_pop:
+                            cli.clear_optional_market_closed_subscription(pend_pop)
+                        if sub_pop is None and pend_pop is None:
+                            cli.clear_optional_market_closed_subscription(None)
+                        target_map[cp] = compute_market_closed_next_probe_epoch(now_det, open_ep)
+
+                async def _reprobe_optional_pair_bg(
+                    cli_rp: SotaDerivAsyncClient,
+                    gen_rp: int,
+                    p_rp: str,
+                    ex_ep_rp: list[int],
+                ) -> tuple[str, str, SotaDerivAsyncClient, int, Subscription | None, list[int], list[float], list[int], list[float], float | None]:
+                    """Background in-place re-probe & paced 5-day-clamped repair of one optional pair without stalling MAJORS."""
+                    assert tick_buf is not None
+                    sym_rp = SOTA_DERIV_SYMBOLS[p_rp]
+                    new_sub_rp: Subscription | None = None
+                    transferred_rp = False
+                    try:
+                        if cli_rp.generation != gen_rp or not cli_rp.is_connected():
+                            return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                        try:
+                            new_sub_rp = await cli_rp.subscribe({"ticks": sym_rp, "subscribe": 1})
+                        except DerivAPIError as sub_exc_rp:
+                            if is_market_closed_error(sub_exc_rp):
+                                nxt_ep = compute_market_closed_next_probe_epoch(
+                                    time.time(), parse_market_open_epoch(sub_exc_rp)
+                                )
+                                return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_ep)
+                            if _is_confirmed_transport_disconnect(sub_exc_rp):
+                                return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                            raise
+                        if cli_rp.generation != gen_rp or not cli_rp.is_connected():
+                            return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                        pending_optional_subs[p_rp] = new_sub_rp
+                        ex_max_rp = int(ex_ep_rp[-1]) if ex_ep_rp else None
+                        ex_min_rp = int(ex_ep_rp[0]) if ex_ep_rp else None
+                        seen_m_rp: set[int] = {e // 60 for e in ex_ep_rp}
+                        anc_rp = int(time.time())
+                        scan_floor_rp = anc_rp - 5 * 86_400
+                        fwd_floor_rp = max(ex_max_rp + 1, scan_floor_rp) if ex_max_rp is not None else scan_floor_rp
+                        stg_e_rp: list[int] = []
+                        stg_p_rp: list[float] = []
+                        live_e_rp: list[int] = []
+                        live_p_rp: list[float] = []
+
+                        def _drain_rp_live() -> tuple[str | None, float | None]:
+                            assert new_sub_rp is not None
+                            if new_sub_rp.overflow > 0:
+                                raise ExecutorError(f"public tick queue overflow on {p_rp}: overflow={new_sub_rp.overflow}")
+                            sticky_rp = getattr(new_sub_rp, "non_closed_error", None)
+                            if sticky_rp is not None:
+                                raise ExecutorError(f"public tick subscription error on {p_rp}: {sticky_rp}")
+                            if new_sub_rp.error is not None:
+                                code_rp = getattr(new_sub_rp, "error_code", None)
+                                if is_market_closed_error(code_rp):
+                                    nxt_c = compute_market_closed_next_probe_epoch(
+                                        time.time(), parse_market_open_epoch(new_sub_rp.error)
+                                    )
+                                    return ("still_closed", nxt_c)
+                                raise ExecutorError(f"public tick subscription error on {p_rp}: {new_sub_rp.error}")
+                            while not new_sub_rp.queue.empty():
+                                fr = new_sub_rp.queue.get_nowait()
+                                tk = fr.get("tick")
+                                if isinstance(tk, dict) and "epoch" in tk and "quote" in tk:
+                                    live_e_rp.append(int(tk["epoch"]))
+                                    live_p_rp.append(float(tk["quote"]))
+                            if cli_rp.generation != gen_rp or not cli_rp.is_connected():
+                                return ("transport_lost", None)
+                            return (None, None)
+
+                        cur_rp = anc_rp
+                        while cur_rp >= fwd_floor_rp:
+                            if ex_max_rp is None and len(seen_m_rp) >= DEFAULT_WARMUP_MIN_BARS and cur_rp <= (anc_rp - 36 * 3600):
+                                break
+                            ws_rp = max(fwd_floor_rp, cur_rp - 999)
+                            try:
+                                tw_rp, pw_rp = await tick_buf._request_history_paced(
+                                    cli_rp,
+                                    sym_rp,
+                                    ws_rp,
+                                    cur_rp,
+                                    request_spacing_s=HISTORY_REQUEST_SPACING_S,
+                                    history_request_fn=cli_rp.request_public_read,
+                                )
+                            except DerivAPIError as he_rp:
+                                if is_market_closed_error(he_rp):
+                                    nxt_h = compute_market_closed_next_probe_epoch(
+                                        time.time(), parse_market_open_epoch(he_rp)
+                                    )
+                                    return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_h)
+                                if _is_confirmed_transport_disconnect(he_rp):
+                                    return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                                raise
+                            st_chk, nxt_chk = _drain_rp_live()
+                            if st_chk is not None:
+                                return (st_chk, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_chk)
+                            if tw_rp:
+                                stg_e_rp.extend(tw_rp)
+                                stg_p_rp.extend(pw_rp)
+                                seen_m_rp.update(t // 60 for t in tw_rp)
+                            cur_rp = ws_rp - 1
+
+                        if len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS and ex_min_rp is not None:
+                            cur_old_rp = ex_min_rp - 1
+                            while cur_old_rp > scan_floor_rp and len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS:
+                                ws_rp = max(scan_floor_rp, cur_old_rp - 999)
+                                try:
+                                    tw_rp, pw_rp = await tick_buf._request_history_paced(
+                                        cli_rp,
+                                        sym_rp,
+                                        ws_rp,
+                                        cur_old_rp,
+                                        request_spacing_s=HISTORY_REQUEST_SPACING_S,
+                                        history_request_fn=cli_rp.request_public_read,
+                                    )
+                                except DerivAPIError as he_rp:
+                                    if is_market_closed_error(he_rp):
+                                        nxt_h2 = compute_market_closed_next_probe_epoch(
+                                            time.time(), parse_market_open_epoch(he_rp)
+                                        )
+                                        return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_h2)
+                                    if _is_confirmed_transport_disconnect(he_rp):
+                                        return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                                    raise
+                                st_chk2, nxt_chk2 = _drain_rp_live()
+                                if st_chk2 is not None:
+                                    return (st_chk2, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_chk2)
+                                if tw_rp:
+                                    stg_e_rp.extend(tw_rp)
+                                    stg_p_rp.extend(pw_rp)
+                                    seen_m_rp.update(t // 60 for t in tw_rp)
+                                cur_old_rp = ws_rp - 1
+
+                        st_fin, nxt_fin = _drain_rp_live()
+                        if st_fin is not None:
+                            return (st_fin, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_fin)
+                        transferred_rp = True
+                        return ("reopened", p_rp, cli_rp, gen_rp, new_sub_rp, stg_e_rp, stg_p_rp, live_e_rp, live_p_rp, None)
+                    finally:
+                        if not transferred_rp:
+                            pending_optional_subs.pop(p_rp, None)
+                            if new_sub_rp is not None:
+                                cli_rp.clear_optional_market_closed_subscription(new_sub_rp)
+
                 async def _open_public_tick_session() -> tuple[
                     SotaDerivAsyncClient | None,
                     dict[str, Subscription],
                     int | None,
                     BaseException | str | None,
                     list[str],
+                    dict[str, float],
                 ]:
                     """Open a fresh single-generation public tick session and repair strictly from each pair's last committed tick."""
                     assert tick_buf is not None
@@ -4627,16 +5412,23 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             await cand.connect()
                             sub_gen = cand.generation
                             cand_subs: dict[str, Subscription] = {}
-                            closed_pairs: list[str] = []
+                            closed_core_pairs: list[str] = []
+                            closed_opt_next: dict[str, float] = {}
                             first_closed_exc: DerivAPIError | None = None
                             for p in tick_buf.pairs:
                                 try:
                                     cand_subs[p] = await cand.subscribe({"ticks": SOTA_DERIV_SYMBOLS[p], "subscribe": 1})
                                 except DerivAPIError as sub_exc:
                                     if is_market_closed_error(sub_exc):
-                                        closed_pairs.append(p)
-                                        if first_closed_exc is None:
-                                            first_closed_exc = sub_exc
+                                        if p in optional_pairs_set:
+                                            now_c = time.time()
+                                            closed_opt_next[p] = compute_market_closed_next_probe_epoch(
+                                                now_c, parse_market_open_epoch(sub_exc)
+                                            )
+                                        else:
+                                            closed_core_pairs.append(p)
+                                            if first_closed_exc is None:
+                                                first_closed_exc = sub_exc
                                     elif _is_confirmed_transport_disconnect(sub_exc) and attempt == 0:
                                         retry_fresh_socket = True
                                         break
@@ -4644,15 +5436,16 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         raise
                             if retry_fresh_socket:
                                 continue
-                            if closed_pairs:
+                            if closed_core_pairs:
                                 # Never allow MarketIsClosed on one lane to mask a non-closure error on another lane!
                                 _inspect_public_health(cand, cand_subs)
-                                return None, {}, None, first_closed_exc, closed_pairs
+                                return None, {}, None, first_closed_exc, closed_core_pairs + sorted(closed_opt_next), {}
 
-                            live_e: dict[str, list[int]] = {p: [] for p in tick_buf.pairs}
-                            live_p: dict[str, list[float]] = {p: [] for p in tick_buf.pairs}
-                            staged_hist_e: dict[str, list[int]] = {p: [] for p in tick_buf.pairs}
-                            staged_hist_p: dict[str, list[float]] = {p: [] for p in tick_buf.pairs}
+                            active_pairs = [p for p in tick_buf.pairs if p in cand_subs]
+                            live_e: dict[str, list[int]] = {p: [] for p in active_pairs}
+                            live_p: dict[str, list[float]] = {p: [] for p in active_pairs}
+                            staged_hist_e: dict[str, list[int]] = {p: [] for p in active_pairs}
+                            staged_hist_p: dict[str, list[float]] = {p: [] for p in active_pairs}
 
                             def _drain_and_check() -> tuple[str | None, list[str], bool]:
                                 c_reason, c_pairs = _inspect_public_health(cand, cand_subs)
@@ -4661,7 +5454,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
 
                             c_rsn, c_prs, rotated = _drain_and_check()
                             if c_rsn is not None:
-                                return None, {}, None, c_rsn, c_prs
+                                if _is_optional_only_closed(c_prs):
+                                    _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                else:
+                                    return None, {}, None, c_rsn, c_prs, {}
                             if rotated:
                                 if attempt == 0:
                                     continue
@@ -4694,7 +5490,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         return [], [], None, True
                                     raise
 
-                            for p in tick_buf.pairs:
+                            for p in list(active_pairs):
+                                if p not in cand_subs:
+                                    continue
                                 sym = SOTA_DERIV_SYMBOLS[p]
                                 ex_epochs = list(tick_buf._epochs[p])
                                 ex_max = int(ex_epochs[-1]) if ex_epochs else None
@@ -4702,9 +5500,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                 seen_mins: set[int] = {e // 60 for e in ex_epochs}
                                 pair_end = max(anchor_s, max(live_e[p])) if live_e[p] else anchor_s
 
-                                # Single unified staged history repair strictly from each pair's last committed tick!
-                                forward_floor = (ex_max + 1) if ex_max is not None else max_scan_floor
+                                # Single unified staged history repair strictly clamped to max_scan_floor (5-day cap)!
+                                forward_floor = max(ex_max + 1, max_scan_floor) if ex_max is not None else max_scan_floor
                                 cursor = pair_end
+                                opt_closed_here = False
                                 while cursor >= forward_floor:
                                     if (
                                         ex_max is None
@@ -4715,7 +5514,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     w_start = max(forward_floor, cursor - 999)
                                     t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor)
                                     if h_closed is not None:
-                                        return None, {}, None, h_closed, [p]
+                                        if p in optional_pairs_set:
+                                            _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, [p], h_closed)
+                                            opt_closed_here = True
+                                            break
+                                        return None, {}, None, h_closed, [p], {}
                                     if h_rot:
                                         retry_fresh_socket = True
                                         break
@@ -4725,19 +5528,28 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         seen_mins.update(t // 60 for t in t_w)
                                     c_rsn, c_prs, rotated = _drain_and_check()
                                     if c_rsn is not None:
-                                        return None, {}, None, c_rsn, c_prs
+                                        if _is_optional_only_closed(c_prs):
+                                            _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                            if p in c_prs:
+                                                opt_closed_here = True
+                                                break
+                                        else:
+                                            return None, {}, None, c_rsn, c_prs, {}
                                     if rotated:
                                         retry_fresh_socket = True
                                         break
                                     cursor = w_start - 1
 
-                                if not retry_fresh_socket and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS and ex_min is not None:
+                                if not opt_closed_here and not retry_fresh_socket and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS and ex_min is not None:
                                     cursor_old = ex_min - 1
                                     while cursor_old > max_scan_floor and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS:
                                         w_start = max(max_scan_floor, cursor_old - 999)
                                         t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor_old)
                                         if h_closed is not None:
-                                            return None, {}, None, h_closed, [p]
+                                            if p in optional_pairs_set:
+                                                _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, [p], h_closed)
+                                                break
+                                            return None, {}, None, h_closed, [p], {}
                                         if h_rot:
                                             retry_fresh_socket = True
                                             break
@@ -4747,7 +5559,12 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                             seen_mins.update(t // 60 for t in t_w)
                                         c_rsn, c_prs, rotated = _drain_and_check()
                                         if c_rsn is not None:
-                                            return None, {}, None, c_rsn, c_prs
+                                            if _is_optional_only_closed(c_prs):
+                                                _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                                if p in c_prs:
+                                                    break
+                                            else:
+                                                return None, {}, None, c_rsn, c_prs, {}
                                         if rotated:
                                             retry_fresh_socket = True
                                             break
@@ -4764,23 +5581,26 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             # Final pre-commit continuity & health check on unbroken generation `sub_gen`!
                             c_rsn, c_prs, rotated = _drain_and_check()
                             if c_rsn is not None:
-                                return None, {}, None, c_rsn, c_prs
+                                if _is_optional_only_closed(c_prs):
+                                    _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                else:
+                                    return None, {}, None, c_rsn, c_prs, {}
                             if rotated:
                                 if attempt == 0:
                                     continue
                                 raise ExecutorError("public tick transport rotated before warmup commit")
 
                             # Transactional commit: only now mutate tick_buf — history FIRST, live SECOND!
-                            for p in tick_buf.pairs:
-                                if staged_hist_e[p]:
+                            for p in list(cand_subs):
+                                if staged_hist_e.get(p):
                                     tick_buf.merge_sorted_ticks(p, staged_hist_e[p], staged_hist_p[p])  # type: ignore[arg-type]
-                                if live_e[p]:
+                                if live_e.get(p):
                                     tick_buf.merge_sorted_ticks(p, live_e[p], live_p[p])  # type: ignore[arg-type]
                                     live_e[p].clear()
                                     live_p[p].clear()
                             tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
                             transferred = True
-                            return cand, cand_subs, sub_gen, None, []
+                            return cand, cand_subs, sub_gen, None, [], closed_opt_next
                         finally:
                             if not transferred:
                                 # Hand close to tracked teardown task so cancelling probe_task can NEVER cancel cand.close()!
@@ -4796,6 +5616,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     pair: str | None = None,
                 ) -> None:
                     nonlocal pub_client, subs, live_pub_gen, market_closed_standby, market_closed_next_probe_wall
+                    _retire_optional_reprobe_task_bg()
                     if pub_client is not None:
                         cli_old = pub_client
                         pub_client = None
@@ -4840,6 +5661,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             latched_recovery_only = True
                             market_closed_standby = False
                             _retire_probe_task_bg()
+                            _retire_optional_reprobe_task_bg()
                             if pub_client is not None:
                                 cli_halt = pub_client
                                 pub_client = None
@@ -4851,8 +5673,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             if probe_task is not None and probe_task.done():
                                 done_t = probe_task
                                 probe_task = None
-                                new_pub, new_subs, verified_gen, closed_err, closed_prs = await done_t
+                                new_pub, new_subs, verified_gen, closed_err, closed_prs, closed_opt_map = await done_t
                                 if closed_err is not None:
+                                    optional_closed_next_probe.clear()
                                     _enter_market_closed_standby(
                                         closed_err,
                                         source="standby_probe" if market_closed_standby else "startup_subscribe",
@@ -4866,7 +5689,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     except BaseException:
                                         _schedule_public_close(new_pub)
                                         raise
-                                    if c_rsn_adopt is not None:
+                                    if c_rsn_adopt is not None and not _is_optional_only_closed(c_prs_adopt):
                                         _schedule_public_close(new_pub)
                                         _enter_market_closed_standby(
                                             c_rsn_adopt, source="adopt_closed", closed_pairs=c_prs_adopt
@@ -4875,29 +5698,54 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         _schedule_public_close(new_pub)
                                         probe_task = asyncio.create_task(_open_public_tick_session())
                                     else:
+                                        if c_rsn_adopt is not None:
+                                            _detach_optional_closed_pairs(new_pub, new_subs, closed_opt_map, c_prs_adopt, c_rsn_adopt)
                                         was_standby = market_closed_standby
                                         pub_client = new_pub
                                         subs = new_subs
                                         live_pub_gen = verified_gen
                                         market_closed_standby = False
+                                        optional_closed_next_probe = dict(closed_opt_map)
                                         last_scored_minute = (int(time.time()) // 60) * 60
+                                        if closed_opt_map:
+                                            executor._safe_log(
+                                                "optional_pair_market_closed",
+                                                closed_optional_pairs=sorted(closed_opt_map),
+                                                active_pairs=sorted(new_subs),
+                                            )
                                         if was_standby:
                                             executor._safe_log(
                                                 "market_reopened_resumed",
-                                                pairs=list(tick_buf.pairs),
-                                                distinct_minutes={p: tick_buf.distinct_minute_count(p) for p in tick_buf.pairs},
+                                                pairs=sorted(new_subs),
+                                                distinct_minutes={p: tick_buf.distinct_minute_count(p) for p in sorted(new_subs)},
                                             )
                             elif market_closed_standby and probe_task is None:
                                 if time.time() >= market_closed_next_probe_wall:
                                     probe_task = asyncio.create_task(_open_public_tick_session())
                             elif pub_client is not None:
-                                closed_reason_live, closed_pairs_live = _inspect_public_health(pub_client, subs)
+                                all_live_subs = {**subs, **pending_optional_subs}
+                                closed_reason_live, closed_pairs_live = _inspect_public_health(pub_client, all_live_subs)
                                 rotated_live = live_pub_gen is not None and pub_client.generation != live_pub_gen
-                                if closed_reason_live is not None:
+                                if closed_reason_live is not None and _is_optional_only_closed(closed_pairs_live) and not rotated_live:
+                                    # Target-only non-major outage (e.g. AUDNZD) — detach sub & clear latch FIRST, then retire bg task!
+                                    had_pending_opt = any(cp in pending_optional_subs for cp in closed_pairs_live)
+                                    _detach_optional_closed_pairs(pub_client, subs, optional_closed_next_probe, closed_pairs_live, closed_reason_live)
+                                    if had_pending_opt:
+                                        _retire_optional_reprobe_task_bg()
+                                    executor._safe_log(
+                                        "optional_pair_market_closed",
+                                        source="public_tick_closed",
+                                        closed_optional_pairs=sorted(closed_pairs_live),
+                                        active_pairs=sorted(subs),
+                                    )
+                                    _drain_valid_sub_ticks(subs, use_sorted_merge=False)
+                                elif closed_reason_live is not None:
+                                    _retire_optional_reprobe_task_bg()
                                     if not rotated_live:
                                         # Verified single-generation closing tail -> preserve BEFORE off-loop teardown!
                                         _drain_valid_sub_ticks(subs, use_sorted_merge=True)
                                         tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
+                                    optional_closed_next_probe.clear()
                                     _enter_market_closed_standby(
                                         closed_reason_live,
                                         source="public_tick_closed_rotated" if rotated_live else "public_tick_closed",
@@ -4906,6 +5754,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     )
                                 elif rotated_live or not pub_client.is_connected():
                                     # Transport reconnected or dropped live -> DO NOT ingest post-reconnect ticks!
+                                    _retire_optional_reprobe_task_bg()
                                     cli_rot = pub_client
                                     pub_client = None
                                     subs = {}
@@ -4913,7 +5762,73 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     _schedule_public_close(cli_rot)
                                     probe_task = asyncio.create_task(_open_public_tick_session())
                                 else:
+                                    # Always drain MAJORS / active subs immediately so optional repair NEVER stalls or overflows them!
                                     _drain_valid_sub_ticks(subs, use_sorted_merge=False)
+                                    if optional_reprobe_task is not None and optional_reprobe_task.done():
+                                        done_opt = optional_reprobe_task
+                                        optional_reprobe_task = None
+                                        opt_st, opt_pair, opt_cli, opt_gen, opt_sub, opt_he, opt_hp, opt_le, opt_lp, opt_nxt = await done_opt
+                                        pending_optional_subs.pop(opt_pair, None)
+                                        same_live = (
+                                            pub_client is opt_cli
+                                            and live_pub_gen == opt_gen
+                                            and pub_client.is_connected()
+                                            and pub_client.generation == live_pub_gen
+                                        )
+                                        if not same_live:
+                                            if opt_sub is not None:
+                                                opt_cli.clear_optional_market_closed_subscription(opt_sub)
+                                        elif opt_st == "transport_lost":
+                                            cli_re = pub_client
+                                            pub_client = None
+                                            subs = {}
+                                            live_pub_gen = None
+                                            _schedule_public_close(cli_re)
+                                            probe_task = asyncio.create_task(_open_public_tick_session())
+                                        elif opt_st == "still_closed":
+                                            if opt_sub is not None:
+                                                pub_client.clear_optional_market_closed_subscription(opt_sub)
+                                            optional_closed_next_probe[opt_pair] = (
+                                                float(opt_nxt)
+                                                if opt_nxt is not None
+                                                else compute_market_closed_next_probe_epoch(time.time(), None)
+                                            )
+                                        elif opt_st == "reopened" and opt_sub is not None:
+                                            if opt_sub.error is not None or opt_sub.overflow > 0 or getattr(opt_sub, "non_closed_error", None) is not None:
+                                                if opt_sub.error is not None and is_market_closed_error(getattr(opt_sub, "error_code", None)) and opt_sub.overflow == 0 and getattr(opt_sub, "non_closed_error", None) is None:
+                                                    _detach_optional_closed_pairs(pub_client, {opt_pair: opt_sub}, optional_closed_next_probe, [opt_pair], opt_sub.error)
+                                                else:
+                                                    pub_client.clear_optional_market_closed_subscription(opt_sub)
+                                                    raise ExecutorError(f"optional pair {opt_pair} reopened with unhealthy sub")
+                                            else:
+                                                if opt_he:
+                                                    tick_buf.merge_sorted_ticks(opt_pair, opt_he, opt_hp)  # type: ignore[arg-type]
+                                                if opt_le:
+                                                    tick_buf.merge_sorted_ticks(opt_pair, opt_le, opt_lp)  # type: ignore[arg-type]
+                                                _drain_valid_sub_ticks({opt_pair: opt_sub}, use_sorted_merge=True)
+                                                subs[opt_pair] = opt_sub
+                                                optional_closed_next_probe.pop(opt_pair, None)
+                                                executor._safe_log(
+                                                    "optional_pair_reopened",
+                                                    pair=opt_pair,
+                                                    distinct_minutes=tick_buf.distinct_minute_count(opt_pair),
+                                                    active_pairs=sorted(subs),
+                                                )
+                                    if (
+                                        pub_client is not None
+                                        and live_pub_gen is not None
+                                        and optional_reprobe_task is None
+                                        and optional_closed_next_probe
+                                    ):
+                                        now_rp = time.time()
+                                        due_opt = [p_k for p_k, nxt_k in sorted(optional_closed_next_probe.items()) if now_rp >= nxt_k]
+                                        if due_opt:
+                                            p_next = due_opt[0]
+                                            optional_reprobe_task = asyncio.create_task(
+                                                _reprobe_optional_pair_bg(
+                                                    pub_client, live_pub_gen, p_next, list(tick_buf._epochs[p_next])
+                                                )
+                                            )
 
                         now_wall = time.time()
                         minute_close = (int(now_wall) // 60) * 60
@@ -4963,13 +5878,33 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         or pub_client.generation != live_pub_gen
                                     ):
                                         continue
-                                    c_rsn_post, _ = _inspect_public_health(pub_client, subs)
+                                    c_rsn_post, c_prs_post = _inspect_public_health(pub_client, {**subs, **pending_optional_subs})
                                     if c_rsn_post is not None:
-                                        continue
+                                        if _is_optional_only_closed(c_prs_post):
+                                            had_pending_post = any(cp in pending_optional_subs for cp in c_prs_post)
+                                            _detach_optional_closed_pairs(pub_client, subs, optional_closed_next_probe, c_prs_post, c_rsn_post)
+                                            if had_pending_post:
+                                                _retire_optional_reprobe_task_bg()
+                                            executor._safe_log(
+                                                "optional_pair_market_closed",
+                                                source="post_reconcile",
+                                                closed_optional_pairs=sorted(c_prs_post),
+                                                active_pairs=sorted(subs),
+                                            )
+                                        else:
+                                            continue
                                 snap = tick_buf.snapshot_ticks()
                                 # Cache ONE causal snapshot-or-error per (pair, minute_close) across books in priority order!
                                 pair_cache: dict[tuple[str, int], tuple[Any | None, Exception | None]] = {}
                                 for book in books:
+                                    if not external_ticks and book.pair in optional_closed_next_probe:
+                                        executor._safe_log(
+                                            "optional_pair_scoring_skipped",
+                                            book_id=book.book_id,
+                                            pair=book.pair,
+                                            reason="optional_pair_market_closed",
+                                        )
+                                        continue
                                     cache_key = (book.pair, minute_close)
                                     if cache_key not in pair_cache:
                                         union_cols = sorted({c for b in books if b.pair == book.pair for c in b.feature_cols})
@@ -5104,6 +6039,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         await asyncio.sleep(LOOP_SLEEP_S)
                 finally:
                     _retire_probe_task_bg()
+                    _retire_optional_reprobe_task_bg()
                     if pub_client is not None:
                         _schedule_public_close(pub_client)
                         pub_client = None
@@ -5133,6 +6069,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adopt-legacy-account", action="store_true")
     ap.add_argument("--register-cohort-anchor", action="store_true")
     ap.add_argument("--seal-3book-cohort-cutoff", action="store_true")
+    ap.add_argument("--seal-4book-cohort-cutoff", action="store_true")
+    ap.add_argument("--record-5book-activation", action="store_true")
+    ap.add_argument("--smoke-receipt", default="")
     ap.add_argument("--clear-stale-legacy-lock", action="store_true")
     ap.add_argument("--request-stop-latch", action="store_true")
 
@@ -5140,6 +6079,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--require-explicit-book-ids", action="store_true")
     ap.add_argument("--enforce-3book-cutover", action="store_true")
     ap.add_argument("--enforce-4book-cutover", action="store_true")
+    ap.add_argument("--enforce-5book-cutover", action="store_true")
     ap.add_argument("--account-mode", choices=("demo", "live"), default=os.environ.get("DERIV_ACCOUNT_MODE", "demo"))
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
     ap.add_argument("--book-id", default="")
@@ -5189,6 +6129,8 @@ def main(argv: list[str] | None = None) -> int:
             ("--adopt-legacy-account", args.adopt_legacy_account),
             ("--register-cohort-anchor", args.register_cohort_anchor),
             ("--seal-3book-cohort-cutoff", args.seal_3book_cohort_cutoff),
+            ("--seal-4book-cohort-cutoff", args.seal_4book_cohort_cutoff),
+            ("--record-5book-activation", args.record_5book_activation),
             ("--clear-stale-legacy-lock", args.clear_stale_legacy_lock),
             ("--request-stop-latch", args.request_stop_latch),
         )
@@ -5357,6 +6299,47 @@ def main(argv: list[str] | None = None) -> int:
             if "account_id" in pub_out["cutoff"]:
                 co["account_id_sha256"] = redact_account_id(str(pub_out["cutoff"]["account_id"]))
             pub_out["cutoff"] = co
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
+    if args.seal_4book_cohort_cutoff:
+        if not all((args.cutoff_utc, args.reason, args.credential_isolation_receipt)):
+            raise ExecutorError("--seal-4book-cohort-cutoff requires --cutoff-utc, --reason, and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = seal_4book_cohort_cutoff(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            cutoff_utc=args.cutoff_utc,
+            reason=args.reason,
+            receipt_path=Path(args.credential_isolation_receipt),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("cutoff"), dict):
+            co = {k: v for k, v in pub_out["cutoff"].items() if k != "account_id"}
+            if "account_id" in pub_out["cutoff"]:
+                co["account_id_sha256"] = redact_account_id(str(pub_out["cutoff"]["account_id"]))
+            pub_out["cutoff"] = co
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
+    if args.record_5book_activation:
+        if not all((args.smoke_receipt, args.credential_isolation_receipt)):
+            raise ExecutorError("--record-5book-activation requires --smoke-receipt and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = record_5book_activation(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            smoke_receipt_path=Path(args.smoke_receipt),
+            receipt_path=Path(args.credential_isolation_receipt),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("activation"), dict):
+            ac = {k: v for k, v in pub_out["activation"].items() if k != "account_id"}
+            if "account_id" in pub_out["activation"]:
+                ac["account_id_sha256"] = redact_account_id(str(pub_out["activation"]["account_id"]))
+            pub_out["activation"] = ac
         print(json.dumps(pub_out, indent=2, sort_keys=True))
         return 0
 

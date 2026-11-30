@@ -1114,6 +1114,53 @@ integration for Demo paper trading alongside the 3 live books). Binding terms:
   after sealing the original 3-book cohort cutoff in `sota_risk_state`) each require separate owner approval under
   `deriv-runtime-ops`.
 
+**Answer of 2026-11-29 (Owner Decision 16 — Conditional Demo-Only 5-Book Multi-Pair Expansion `AUDNZD.sota_ens30_m15_up.v1`).**
+Put to the owner on `2026-11-29` while the 4-book `USDJPY` Demo cohort held weekend standby on `vultr`, and answered by
+selecting Option 1 (pre-authorizing autonomous **Demo-only** expansion to a 5th orthogonal book on `[AUDNZD·15m·UP]`,
+contingent on full 5-gate DEV certification passing without loosening any gate AND live Monday NY-session `frxAUDNZD 15m CALL`
+quotes on `vultr` clearing the book's payout floor). Binding terms:
+
+- **Strict Demo-only & multi-pair scope (`lifecycle_status: "demo_venue_settled_canary"`):** Static frozen book
+  `AUDNZD.sota_ens30_m15_up.v1` (`[AUDNZD·15m·UP]`, `CALL` `risefall`, 30-seed `500`-comp RBF Nyström + unweighted L2
+  logistic SGD `nystroem-ens`, `core70` native 1s-tick features, `cov = 0.04`, `min_payout_ratio = 1.80`,
+  `payout_edge_margin = 0.005`) is registered in `books/SOTA_INDEX.json` with zero edits to any of the 15
+  `PHASE1_SOURCE_CLOSURE_FILES`, `MODEL_REGISTRY.md`, `books/INDEX.json`, `PARITY_TRACKED_PATHS`, or
+  `books/SOTA_ROLLING_INDEX.json`. Real-money (`CR*`/`MF*`) trading remains unconditionally refused
+  (`live_real_money_eligible: false`).
+- **Unloosened DEV `< 2026-08-01` certification (`results/json/deriv_5gate_AUDNZD_sota_ens30_m15_up_v1_result.json`, `sha256 = 16df6f3e8c893745...`, `content_id = 29f87b6ac7062f25`):**
+  Prior lower-seed arms remain permanently recorded as honest fail-closed negatives (`AUDNZD.sota_ens5_m15_up.v1` failed
+  `G3`/`G5` on 5-seed landmark variance; `AUDNZD.sota_ens15_m15_up.v1` passed `G1–G5` at `R=1.80` but missed its extra
+  pre-registered disjoint `seeds 15..29` bar by `8 bps` at `0.5548 < 0.5556`). `AUDNZD.sota_ens30_m15_up.v1` (`K=30`,
+  within sealed `sota_book_runtime.py`'s `1..32` ceiling) cleared canonical `scripts/certificate.py` `strict_certificate`
+  (`status = certified`) and every unloosened pre-registered gate under runtime-aligned `960s` non-touching cooldown at
+  `R = 1.800` (`G1` `14/15` clear `0.541`, `p10 = 0.5575`, `mean = 0.5875`, strict `[0.47, 0.53]` moved band `0.51464`,
+  per-path `[0.5045, 0.5245]`, `tie = 0.01804`, expanding forward `3/4` clear `0.5860`, frozen `2025->2026` `n = 150`
+  `0.6000` `ev@1.80 = +0.0800`; sensitivity on disjoint random seeds `30..59` over the same DEV folds `15/15` clear
+  `0.541`, `14/15` clear `R=1.80`, `p10 = 0.5634`, `mean = 0.5924`, `+4s = 0.5606`; `G2` `15/15` `+0.0863`; `G3` `+4s = 0.5627`
+  `14/15`, `+29s = 0.5603` `15/15`, `100%` fresh `<=2s`; `G4` `16/16` per-group donor-purged shifts `n_fit = 60,547..61,039`
+  replay rank `17/17`, `0/16` null passes, `null_max = 0.4915`; `G5` `R=1.800` `13/15` `p10_ev = +0.0034`, `R=1.818`
+  `14/15` `p10_ev = +0.0135`, `g*_p10 = +0.0509/yr`, `832` tr/yr; `final_fit` `platt_coef = +0.7425`, `val_h1 = 0.6731`,
+  `val_h2 = 0.6296`). Note that `R = 1.780` fails `G5` (`p10_ev = -0.0077`); while the pre-`960s` preregistration noted
+  `>= 1.81`, the frozen `v3` `effective_floor = 0.552456` requires live `R_live > 1.8101` (whole-cent **`>= $1.82`** on a
+  `$1.00` stake; fractional-cent payouts such as `$1.818` on `$1.00` are rejected fail-closed at both `--live-smoke` and
+  pre-buy admission).
+- **5-book runtime, factor caps, & quote-specific Ville supermartingale MVT (`--enforce-5book-cutover`, `5/4/4` caps):**
+  Adds orthogonal `AUD/NZD` leg exposure (`{"AUD": +1, "NZD": -1}`) under `max_open_contracts = 5`, `max_usd_factor_open = 4`,
+  `max_jpy_factor_open = 4` (`ops/deriv-sota-5book-cutover.conf`), requiring sealed `phase1_4book_cohort_cutoff`,
+  prospective `AUDNZD` G6 anchor, and durable `phase1_5book_activation` (`--record-5book-activation`) bound to a locked
+  prior-cohort drain and weekday NY whole-cent `--live-smoke` receipt before startup (while preserving restart recovery of
+  legitimate open 5-book contracts). Non-major `AUDNZD` `MarketIsClosed` outages isolate `AUDNZD` scoring without halting
+  the 7 `MAJORS` / 4 `USDJPY` books. Pillar 2 payout parity is split by `pair_horizon` (`AUDNZD_15m >= 1.80`,
+  `USDJPY_15m >= 1.76`, `USDJPY_30m >= 1.78`, `USDJPY_60m >= 1.78`), per-book G6 enforces configured `min_payout_ratio`
+  and `venue_start >= signal_close` on `AUDNZD` and all `5book` fills, prospective de-overlap runs across all settled
+  fills before excluding early-`sold` rows, and Pillar 3 applies the exact quote-specific conditional-null
+  (`p0_t = buy_price_cents / payout_cents = 1/R_t`) and per-book-`H1` (`0.625` for `USDJPY`, `0.590` for `AUDNZD`)
+  likelihood-ratio supermartingale with Ville's exact anytime threshold `ln_a = log(1/alpha)`.
+- **Live NY-session cutover gate:** Deployment on `vultr` (`ops/deriv-sota-5book-cutover.conf`) is authorized strictly
+  after live weekday NY-session `frxAUDNZD 15m CALL` whole-cent quotes on `vultr` confirm `>= $1.82` on `$1.00`
+  (`payout_whole_cents_ok = true`, clearing `effective_floor = 0.5525`) via `--live-smoke` (`0` buy/sell frames sent) and
+  `--record-5book-activation` commits `phase1_5book_activation`.
+
 ## Open owner decisions
 
 (Decision 1 is resolved above. Its background: strategy-eval §2 treats a moved up-rate outside [0.47, 0.53] as a

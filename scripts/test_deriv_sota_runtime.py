@@ -619,7 +619,8 @@ def test_real_frozen_sota_books_end_to_end() -> None:
     dec_t = t0 + 28 * 3600  # 2026-07-15 12:00 UTC (08:00 EDT)
     ts = np.arange(t0, dec_t + 60, 5, dtype=np.int64)
     rng = np.random.default_rng(123)
-    ticks = {p: (ts.copy(), 100.0 + np.cumsum(rng.normal(0.0, 0.01, size=len(ts)))) for p in MAJORS}
+    all_pairs = sorted(set(MAJORS) | {b.pair for b in demo_books})
+    ticks = {p: (ts.copy(), 100.0 + np.cumsum(rng.normal(0.0, 0.01, size=len(ts)))) for p in all_pairs}
 
     for b in demo_books:
         frow = extract_decision_feature_row(b.pair, ticks, dec_t, b.feature_cols)
@@ -5526,7 +5527,8 @@ def test_rolling_policy_index_journal_and_watermark() -> None:
 
     # 1. Static loader remains completely isolated from SOTA_ROLLING_INDEX.json
     static_books = load_enabled_sota_books(repo_root=repo_real, account_mode="demo")
-    assert bid not in {b.book_id for b in static_books} and len(static_books) == 5
+    static_ids = {b.book_id for b in static_books}
+    assert bid not in static_ids and "AUDNZD.sota_ens30_m15_up.v1" in static_ids and len(static_books) == 6
 
     # 2. Tracked rolling policy loads in demo, unconditionally refused in live
     r_idx = _srr.load_rolling_index(repo_root=repo_real)
@@ -6705,16 +6707,18 @@ def test_rolling_refitter_downloader_and_4book_g6_mvt_e2e() -> None:
             # 3b. Durable manual revocation via CLI --revoke-reason: blocks --if-due AND --force until explicit --resume-after-revoke!
             import contextlib as _ctx_rf
             import io as _io_rf
+            from unittest import mock as _mock_rf
             orig_ref_root = _ref_e.REPO_ROOT
             _ref_e.REPO_ROOT = f_repo
             try:
                 buf_rev = _io_rf.StringIO()
-                with _ctx_rf.redirect_stdout(buf_rev):
-                    rc_rev = _ref_e.main([
-                        "--book-id", bid4,
-                        "--vintage-root", str(v_root),
-                        "--revoke-reason", "operator_emergency_halt",
-                    ])
+                with _mock_rf.patch.object(_ref_e.time, "time", return_value=float(sched_ep + 210)):
+                    with _ctx_rf.redirect_stdout(buf_rev):
+                        rc_rev = _ref_e.main([
+                            "--book-id", bid4,
+                            "--vintage-root", str(v_root),
+                            "--revoke-reason", "operator_emergency_halt",
+                        ])
                 assert rc_rev == 0
                 rev_cli_out = json.loads(buf_rev.getvalue())
                 assert rev_cli_out["status"] == "revoked" and rev_cli_out["reason"] == "operator_emergency_halt"
@@ -8769,6 +8773,1875 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         assert open_m[0] == 1, f"Local ValueError should fail closed without retry, got opens={open_m[0]}"
 
 
+def test_audnzd_5book_cutover_config_preflight_and_mvt() -> None:
+    """Comprehensive positive & adversarial verification for 5-book Demo expansion (`AUDNZD.sota_ens30_m15_up.v1`)."""
+    import contextlib as _ctx5
+    import io as _io5
+    import os as _os5
+    import shutil as _sh5
+    import sqlite3 as _sq5
+    import deriv_live_pnl_ledger as _pnl5
+    import deriv_sota_executor as _ex5
+    import sota_rolling_runtime as _srr5
+    import vps_preflight as _pf5
+    from deriv_sota_tick_stream import LiveTickBuffer, build_sota_feature_frame_from_ticks
+
+    repo_real = Path(__file__).resolve().parents[1]
+    bid5 = "AUDNZD.sota_ens30_m15_up.v1"
+    bid4 = "USDJPY.sota_roll14d_m60_up.v1"
+    books3 = ",".join(_ex5.PHASE1_ORDERED_BOOK_IDS)
+    books4 = ",".join(_ex5.PHASE1_4BOOK_ORDERED_BOOK_IDS)
+    books5 = ",".join(_ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS)
+
+    # 1. Frozen AUDNZD static book loads in demo, unconditionally refused in live, exact 70-feature contract
+    an_book = load_sota_book(bid5, repo_root=repo_real, allow_demo_canary=True)
+    assert an_book.pair == "AUDNZD" and an_book.horizon_minutes == 15 and an_book.allowed_sides == ("UP",)
+    assert an_book.model_kind == "nystroem-ens" and len(an_book.feature_cols) == 70
+    assert an_book.min_payout_ratio == 1.80 and an_book.lifecycle_status == "demo_venue_settled_canary"
+    assert an_book.manifest["gate_certificates"]["G6_holdout_or_prospective"]["passed"] is False
+    _expect_raises(SotaBookError, load_sota_book, bid5, repo_root=repo_real, allow_demo_canary=False)
+
+    # 1b. LiveTickBuffer + build_sota_feature_frame_from_ticks produces exact 70 features for AUDNZD and scores cleanly
+    with tempfile.TemporaryDirectory() as td_tk:
+        buf8 = LiveTickBuffer(pairs=["USDJPY", "AUDNZD"], store_dir=Path(td_tk))
+        assert len(buf8.pairs) == 8 and "AUDNZD" in buf8.pairs
+        rng8 = np.random.default_rng(17)
+        t0_ep = int(datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+        ep_grid = np.arange(t0_ep, t0_ep + 3600 * 5, 5, dtype=np.int64)
+        ticks_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for idx_p, p_nm in enumerate(buf8.pairs):
+            px_p = (1.08 + 0.01 * idx_p) * np.exp(np.cumsum(rng8.normal(0.0, 1e-4, len(ep_grid))))
+            ticks_map[p_nm] = (ep_grid, px_p.astype(np.float64))
+        frame_an = build_sota_feature_frame_from_ticks("AUDNZD", ticks_map, feature_cols=an_book.feature_cols)
+        assert not frame_an.empty
+        row_an = frame_an.iloc[-1][an_book.feature_cols]
+        dec_ep = int(frame_an.iloc[-1]["decision_ts"])
+        sc_an = an_book.score_row(row_an, dec_ep)
+        assert math.isfinite(sc_an.proba_up_raw) and 0.0 < sc_an.proba_up_raw < 1.0
+        assert sc_an.pair == "AUDNZD" and sc_an.horizon_minutes == 15
+
+    # 2. Exact quote-specific conditional-null & heterogeneous-H1 Ville supermartingale verification
+    for p0_chk in (0.50, 1.0 / 1.76, 1.0 / 1.78, 1.0 / 1.80, 1.0 / 1.82):
+        for p1_chk in (0.625, 0.590):
+            e_lr = p0_chk * (p1_chk / p0_chk) + (1.0 - p0_chk) * ((1.0 - p1_chk) / (1.0 - p0_chk))
+            assert abs(e_lr - 1.0) < 1e-12
+    # Fixed p0=1/1.78 at q=1/1.76 has E[LR]=1.001639 > 1, whereas quote-specific p0_t=1/1.76 has E[LR]=1.0 exactly!
+    q_176 = 1.0 / 1.76
+    e_fixed_bad = q_176 * (0.625 / (1.0 / 1.78)) + (1.0 - q_176) * ((1.0 - 0.625) / (1.0 - 1.0 / 1.78))
+    assert e_fixed_bad > 1.0016
+    # 100 outcomes at 59% WR on AUDNZD at 1.81: heterogeneous H1=0.590 + p0_t=1/1.81 + Ville ln_a=log(1/alpha)
+    an_seq = [(i % 100) < 59 for i in range(100)]
+    s_het = _pnl5.evaluate_wald_sprt(
+        59, 100, p0=1.0 / 1.78, p1=0.625, alpha=0.05, beta=0.20, outcomes=an_seq,
+        p0_per_outcome=[1.0 / 1.81] * 100, p1_per_outcome=[0.590] * 100, exact_anytime_alpha_bound=True,
+    )
+    s_hom = _pnl5.evaluate_wald_sprt(
+        59, 100, p0=1.0 / 1.78, p1=0.625, alpha=0.05, beta=0.20, outcomes=an_seq
+    )
+    assert s_het["llr"] > 0.0 and s_het.get("heterogeneous_h1_martingale") is True
+    assert s_het.get("quote_specific_null_p0") is True and s_het.get("exact_ville_anytime_bound") is True
+    assert abs(s_het["upper_bound_ln_a"] - math.log(1.0 / 0.05)) < 1e-4 and s_het["upper_bound_ln_a"] > s_hom["upper_bound_ln_a"]
+    assert s_hom["llr"] < 0.0 and "heterogeneous_h1_martingale" not in s_hom
+    _expect_raises(
+        ValueError,
+        _pnl5.evaluate_wald_sprt,
+        2, 2, p0=0.55, p1=0.625, outcomes=[True, True], p0_per_outcome=[0.58, 0.58], p1_per_outcome=[0.57, 0.625],
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f_home = root / "home"
+        f_home.mkdir()
+        f_repo = root / "repo"
+        _sh5.copytree(repo_real / "books", f_repo / "books")
+        (f_repo / "deriv_data" / "runtime").mkdir(parents=True)
+        log_d = f_repo / "logs" / "sota_runtime"
+        log_d.mkdir(parents=True)
+        rcpt = f_home / "rcpt.json"
+        acct5 = "DMO99887766"
+        rcpt.write_text(
+            json.dumps({
+                "schema": "sota-credential-isolation-receipt/v1",
+                "account_id": acct5,
+                "account_mode": "demo",
+                "legacy_credentials_revoked": True,
+                "attested_by": "test",
+                "attested_utc": "2026-11-29T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        base_kw: dict[str, Any] = dict(
+            account_mode="demo",
+            account_id=acct5,
+            stake_raw="1.0",
+            max_stake_usd=5.0,
+            max_daily_loss_usd=25.0,
+            max_drawdown_usd=50.0,
+            absolute_breakeven_ceiling=0.60,
+            ev_margin=0.005,
+            max_buy_dispatch_delay_s=4.0,
+            queue_db_raw="",
+            log_dir_raw="logs/sota_runtime",
+            credential_isolation_receipt_raw=str(rcpt),
+            fixture_home=f_home,
+            fixture_repo_root=f_repo,
+            allow_fixture=True,
+        )
+
+        # 3. Config validator: 5th book strictly gated on --enforce-5book-cutover + 5/4/4 caps + mutual exclusion + CR/MF refusal
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_4book_cutover=True, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_3book_cutover=True, enforce_5book_cutover=True, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_4book_cutover=True, enforce_5book_cutover=True, **base_kw)
+        # CR*/MF* accounts requested as demo AND live mode MUST be unconditionally refused!
+        for bad_acct in ("CR123456", "MF123456"):
+            bad_kw = dict(base_kw, account_id=bad_acct)
+            _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **bad_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **dict(base_kw, account_mode="live", account_id="CR123456"))
+        # Each wrong cap independently refused: open != 5, usd != 4, jpy != 4
+        for bad_caps in ((4, 4, 4), (6, 4, 4), (5, 5, 4), (5, 3, 4), (5, 4, 5), (5, 4, 3), (5, 5, 5)):
+            _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=bad_caps[0], max_usd_factor_open=bad_caps[1], max_jpy_factor_open=bad_caps[2], enforce_5book_cutover=True, **base_kw)
+        # Permutation of the exact same 5 book IDs AND 3/4-book lists refused!
+        books5_perm = ",".join((bid5,) + _ex5.PHASE1_4BOOK_ORDERED_BOOK_IDS)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5_perm, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books4, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books3, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **base_kw)
+        _expect_raises(ExecutorError, _ex5.resolve_and_validate_sota_runtime_config, book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, rolling_vintage_dir_raw="../escape", **base_kw)
+        cfg5 = _ex5.resolve_and_validate_sota_runtime_config(
+            book_ids_raw=books5, max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4, enforce_5book_cutover=True, **base_kw
+        )
+        assert cfg5.enforce_5book_cutover is True and cfg5.book_ids == _ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS
+        assert (cfg5.max_open_contracts, cfg5.max_usd_factor_open, cfg5.max_jpy_factor_open) == (5, 4, 4)
+
+        # 4. Disjoint AUD/NZD vs USD/JPY risk breakers under 5/4/4 caps + locked drain refusals BEFORE clearing!
+        q_db = f_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        conn = _create_bound_v3_test_db(q_db, acct5)
+        now_dt = datetime(2026, 11, 27, 13, 0, 0, tzinfo=timezone.utc)
+        now_iso = now_dt.isoformat()
+        exp_iso = (now_dt + timedelta(minutes=30)).isoformat()
+        for i_o, b_uj in enumerate(_ex5.PHASE1_4BOOK_ORDERED_BOOK_IDS):
+            sid_o = f"sig-uj-open-{i_o}"
+            cid_o = f"uj-open-{i_o}"
+            conn.execute(
+                """
+                INSERT INTO sota_signals (
+                    signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                    signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                    status, reason, contract_id, proposal_id, created_utc, updated_utc
+                ) VALUES (?, ?, 'USDJPY', 30, 'UP', 'wall', 0, ?, 0.56, 0.63, '{}', 'bought', 'buy_confirmed', ?, 'p1', ?, ?)
+                """,
+                (sid_o, b_uj, now_iso, cid_o, now_iso, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                    pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                    buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                    venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                    venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                    proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+                ) VALUES (?, ?, ?, 'cid', ?, 'demo', 'USDJPY', 30, 'UP', 'risefall', 0, 0,
+                          100, 182, 0, 0, 1, ?, NULL, NULL, 'frxUSDJPY', 'CALL', ?, 'open',
+                          'p1', ?, 'rh', ?, NULL, ?)
+                """,
+                (cid_o, sid_o, b_uj, acct5, int(now_dt.timestamp()), now_iso, exp_iso, now_iso, now_iso),
+            )
+        conn.commit()
+        rcfg5 = _ex5.RiskBreakerConfig(
+            max_stake_usd=5.0,
+            max_daily_loss_usd=25.0,
+            max_drawdown_usd=50.0,
+            max_open_contracts=5,
+            max_usd_factor_open=4,
+            max_jpy_factor_open=4,
+        )
+        # 5th USDJPY blocked by USD factor cap (4); AUDNZD admitted (disjoint AUD/NZD legs!)
+        assert _ex5.check_risk_and_exposure(conn, book_id="USDJPY.extra", pair="USDJPY", horizon_minutes=15, side="UP", stake_usd=1.0, cfg=rcfg5, now_utc=now_dt) == "max_usd_factor_open_reached"
+        assert _ex5.check_risk_and_exposure(conn, book_id=bid5, pair="AUDNZD", horizon_minutes=15, side="UP", stake_usd=1.0, cfg=rcfg5, now_utc=now_dt) is None
+        # Adding 1 open AUDNZD fills max_open_contracts=5 -> next trade rejected
+        conn.execute(
+            """
+            INSERT INTO sota_signals (
+                signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                status, reason, contract_id, proposal_id, created_utc, updated_utc
+            ) VALUES ('sig-an-open-0', ?, 'AUDNZD', 15, 'UP', 'wall', 0, ?, 0.553, 0.59, '{}', 'bought', 'buy_confirmed', 'an-open-0', 'p2', ?, ?)
+            """,
+            (bid5, now_iso, now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+            ) VALUES ('an-open-0', 'sig-an-open-0', ?, 'cid', ?, 'demo', 'AUDNZD', 15, 'UP', 'risefall', 0, 0,
+                      100, 182, 0, 0, 1, ?, NULL, NULL, 'frxAUDNZD', 'CALL', ?, 'open',
+                      'p2', ?, 'rh', ?, NULL, ?)
+            """,
+            (bid5, acct5, int(now_dt.timestamp()), now_iso, exp_iso, now_iso, now_iso),
+        )
+        conn.commit()
+        assert _ex5.check_risk_and_exposure(conn, book_id="OTHER.book", pair="EURGBP", horizon_minutes=15, side="UP", stake_usd=1.0, cfg=rcfg5, now_utc=now_dt) == "max_open_contracts_reached"
+
+        # 5. 4-book cutoff sealing invariants (drain checks BEFORE clearing, future/backdate rejection) + HIGH-1 activation gate
+        # Use Friday 2026-11-27 NY cash session epochs so NY-window validation is deterministic at any wall-clock time!
+        t_cut3 = int(datetime(2026, 11, 27, 13, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_cut4 = int(datetime(2026, 11, 27, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        cut3_iso = datetime.fromtimestamp(t_cut3, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cut4_iso = datetime.fromtimestamp(t_cut4, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        earlier_iso = datetime.fromtimestamp(t_cut3 - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Future-dated (+30s) cutoff records MUST be rejected by BOTH executor and ledger validators (no +60s slack)!
+        now_wall = int(datetime.now(timezone.utc).timestamp())
+        fut_rec3 = {
+            "schema": "sota-3book-cohort-cutoff/v1", "account_id": acct5, "reason": "fut",
+            "cutoff_epoch": now_wall + 30,
+            "cutoff_utc": datetime.fromtimestamp(now_wall + 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sealed_utc": datetime.fromtimestamp(now_wall + 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        fut_rec4 = dict(fut_rec3, schema="sota-4book-cohort-cutoff/v1")
+        _expect_raises(ExecutorError, _ex5.validate_3book_cohort_cutoff_record, fut_rec3, expected_account_id=acct5, now_epoch=now_wall)
+        _expect_raises(ExecutorError, _ex5.validate_4book_cohort_cutoff_record, fut_rec4, expected_account_id=acct5, now_epoch=now_wall)
+        assert _pnl5._validate_3book_cutoff_obj(fut_rec3, expected_account_id=acct5, now_epoch=now_wall) is None
+        assert _pnl5._validate_4book_cutoff_obj(fut_rec4, expected_account_id=acct5, now_epoch=now_wall) is None
+        # Account mismatch & malformed cutoff rejected by both!
+        bad_acct_rec4 = dict(fut_rec4, account_id="DMO00000000", cutoff_epoch=t_cut4, cutoff_utc=cut4_iso, sealed_utc=cut4_iso)
+        _expect_raises(ExecutorError, _ex5.validate_4book_cohort_cutoff_record, bad_acct_rec4, expected_account_id=acct5, now_epoch=now_wall)
+        assert _pnl5._validate_4book_cutoff_obj(bad_acct_rec4, expected_account_id=acct5, now_epoch=now_wall) is None
+        assert _pnl5._validate_4book_cutoff_obj({"schema": "wrong"}, expected_account_id=acct5, now_epoch=now_wall) is None
+
+        # Pre-seed valid 3-book cutoff directly while open rows still exist so we can test EVERY undrained state on seal_4book_cohort_cutoff!
+        rec3_seed = {
+            "schema": "sota-3book-cohort-cutoff/v1", "account_id": acct5, "reason": "seed3",
+            "cutoff_epoch": t_cut3, "cutoff_utc": cut3_iso, "sealed_utc": cut3_iso,
+        }
+        conn.execute("INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_3book_cohort_cutoff', ?, ?)", (json.dumps(rec3_seed), cut3_iso))
+        conn.commit()
+        conn.close()
+        # Undrained state (a): open contracts present -> seal_4book_cohort_cutoff MUST refuse!
+        _expect_raises(ExecutorError, _ex5.seal_4book_cohort_cutoff, queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut4_iso, reason="has_open", receipt_path=rcpt, pw_home=f_home)
+        # Undrained state (b): unknown contract present -> MUST refuse!
+        conn = _sq5.connect(str(q_db))
+        conn.execute("UPDATE sota_contracts SET status='unknown'")
+        conn.commit()
+        conn.close()
+        _expect_raises(ExecutorError, _ex5.seal_4book_cohort_cutoff, queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut4_iso, reason="has_unknown", receipt_path=rcpt, pw_home=f_home)
+        # Undrained states (c) & (d): buy_intent and buy_unknown signals present -> MUST refuse!
+        for unres_st in ("buy_intent", "buy_unknown"):
+            conn = _sq5.connect(str(q_db))
+            conn.execute("DELETE FROM sota_contracts")
+            conn.execute("UPDATE sota_signals SET status=? WHERE signal_id='sig-an-open-0'", (unres_st,))
+            conn.commit()
+            conn.close()
+            _expect_raises(ExecutorError, _ex5.seal_4book_cohort_cutoff, queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut4_iso, reason=f"has_{unres_st}", receipt_path=rcpt, pw_home=f_home)
+
+        # Now clear undrained rows and insert ONE settled contract closing at 13:30 UTC -> backdating cutoff to 13:20 MUST refuse!
+        conn = _sq5.connect(str(q_db))
+        conn.execute("DELETE FROM sota_contracts")
+        conn.execute("DELETE FROM sota_signals")
+        conn.execute("DELETE FROM sota_risk_state WHERE key='phase1_3book_cohort_cutoff'")
+        t_set_end = t_cut3 + 1800  # 13:30:00Z
+        set_end_iso = datetime.fromtimestamp(t_set_end, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            """
+            INSERT INTO sota_signals (
+                signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                status, reason, contract_id, proposal_id, created_utc, updated_utc
+            ) VALUES ('sig-settled-pre4', 'USDJPY.sota_ens5_m15_up.v1', 'USDJPY', 15, 'UP', 'wall', 0, ?, 0.56, 0.63, '{}',
+                      'bought', 'buy_confirmed', 'c-settled-pre4', 'p1', ?, ?)
+            """,
+            (cut3_iso, cut3_iso, set_end_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-settled-pre4', 'sig-settled-pre4', 'USDJPY.sota_ens5_m15_up.v1', 'cid', ?, 'demo',
+                      'USDJPY', 15, 'UP', 'risefall', 0, 0, 100, 182, 182, 82, 1, ?, ?, 'won',
+                      'frxUSDJPY', 'CALL', ?, 'won', 'p1', ?, 'rh', ?, ?, ?)
+            """,
+            (acct5, t_cut3, t_set_end, cut3_iso, set_end_iso, cut3_iso, set_end_iso, set_end_iso),
+        )
+        conn.commit()
+        conn.close()
+
+        # Sealing 4-book cutoff BEFORE 3-book cutoff exists MUST fail!
+        _expect_raises(
+            ExecutorError,
+            _ex5.seal_4book_cohort_cutoff,
+            queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut4_iso,
+            reason="missing_3book", receipt_path=rcpt, pw_home=f_home,
+        )
+        # Seal 3-book cutoff first (use consistent Friday 2026-11-27 14:05:00Z clock so sealed_utc precedes 14:31:00Z activation!)
+        orig_unow5 = _ex5.utc_now
+        _ex5.utc_now = lambda: datetime.fromtimestamp(t_cut4 + 300, tz=timezone.utc)  # type: ignore[assignment]
+        try:
+            _ex5.seal_3book_cohort_cutoff(
+                queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut3_iso,
+                reason="seal3_for_5book_test", receipt_path=rcpt, pw_home=f_home,
+            )
+            # Sealing 4-book cutoff earlier than 3-book cutoff OR earlier than settled contract (13:30) MUST fail!
+            _expect_raises(
+                ExecutorError,
+                _ex5.seal_4book_cohort_cutoff,
+                queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=earlier_iso,
+                reason="precedes_3book", receipt_path=rcpt, pw_home=f_home,
+            )
+            backdate_iso = datetime.fromtimestamp(t_set_end - 600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _expect_raises(
+                ExecutorError,
+                _ex5.seal_4book_cohort_cutoff,
+                queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=backdate_iso,
+                reason="backdated_before_settled", receipt_path=rcpt, pw_home=f_home,
+            )
+        finally:
+            _ex5.utc_now = orig_unow5  # type: ignore[assignment]
+
+        # Preflight --offline-only --enforce-5book-cutover MUST fail before 4-book cutoff & activation are recorded
+        orig_acct = _os5.environ.get("DERIV_ACCOUNT_ID")
+        try:
+            _os5.environ["DERIV_ACCOUNT_ID"] = acct5
+            argv5 = [
+                "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--enforce-5book-cutover",
+                "--account-mode", "demo", "--book-ids", books5,
+                "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+                "--credential-isolation-receipt", str(rcpt),
+                "--fixture-home", str(f_home), "--fixture-repo-root", str(f_repo),
+            ]
+            buf_u5 = _io5.StringIO()
+            with _ctx5.redirect_stdout(buf_u5):
+                rc_u5 = _pf5.main(argv5)
+            rep_u5 = json.loads(buf_u5.getvalue())
+            assert rc_u5 == 1 and rep_u5["passed"] is False
+            c4_chk = [c for c in rep_u5["checks"] if c["check"] == "four_book_cohort_cutoff_sealed"][0]
+            a5_chk = [c for c in rep_u5["checks"] if c["check"] == "five_book_activation_recorded"][0]
+            assert c4_chk["passed"] is False and a5_chk["passed"] is False
+
+            # Seal 4-book cutoff cleanly via CLI --seal-4book-cohort-cutoff (verifying account ID redaction!)
+            orig_q_fn = _ex5.canonical_sota_queue_path
+            orig_pw_fn = _ex5.canonical_pw_home
+            orig_unow5b = _ex5.utc_now
+            orig_env_c = {k: _os5.environ.get(k) for k in ("DERIV_APP_ID", "DERIV_PAT")}
+            _ex5.canonical_sota_queue_path = lambda _m, repo_root=None: q_db  # type: ignore[assignment]
+            _ex5.canonical_pw_home = lambda: f_home  # type: ignore[assignment]
+            _ex5.utc_now = lambda: datetime.fromtimestamp(t_cut4 + 300, tz=timezone.utc)  # type: ignore[assignment]
+            _os5.environ["DERIV_APP_ID"] = "1089"
+            _os5.environ["DERIV_PAT"] = "dummy-pat"
+            try:
+                buf_s4 = _io5.StringIO()
+                with _ctx5.redirect_stdout(buf_s4):
+                    rc_s4 = _ex5.main([
+                        "--seal-4book-cohort-cutoff",
+                        "--cutoff-utc", cut4_iso,
+                        "--reason", "pre_5book_cutover_test",
+                        "--account-mode", "demo",
+                        "--credential-isolation-receipt", str(rcpt),
+                    ])
+                assert rc_s4 == 0
+                s4_txt = buf_s4.getvalue()
+                assert acct5 not in s4_txt
+                s4_obj = json.loads(s4_txt)
+                assert s4_obj["status"] == "sealed" and s4_obj["cutoff"]["cutoff_utc"] == cut4_iso
+            finally:
+                _ex5.canonical_sota_queue_path = orig_q_fn  # type: ignore[assignment]
+                _ex5.canonical_pw_home = orig_pw_fn  # type: ignore[assignment]
+                _ex5.utc_now = orig_unow5b  # type: ignore[assignment]
+                for ke, ve in orig_env_c.items():
+                    if ve is None:
+                        _os5.environ.pop(ke, None)
+                    else:
+                        _os5.environ[ke] = ve
+
+            # Idempotent re-seal & conflict refusal
+            s4_idem = _ex5.seal_4book_cohort_cutoff(
+                queue_db=q_db, account_id=acct5, account_mode="demo", cutoff_utc=cut4_iso, reason="same", receipt_path=rcpt, pw_home=f_home
+            )
+            assert s4_idem["status"] == "idempotent_existing_cutoff"
+            _expect_raises(
+                ExecutorError,
+                _ex5.seal_4book_cohort_cutoff,
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                cutoff_utc=datetime.fromtimestamp(t_cut4 - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                reason="conflict", receipt_path=rcpt, pw_home=f_home,
+            )
+
+            # HIGH-1: Even AFTER 4-book cutoff is sealed, offline preflight MUST STILL FAIL until AUDNZD anchor + NY smoke + activation are recorded!
+            buf_noact = _io5.StringIO()
+            with _ctx5.redirect_stdout(buf_noact):
+                rc_noact = _pf5.main(argv5)
+            rep_noact = json.loads(buf_noact.getvalue())
+            assert rc_noact == 1 and rep_noact["passed"] is False
+            assert [c for c in rep_noact["checks"] if c["check"] == "four_book_cohort_cutoff_sealed"][0]["passed"] is True
+            assert [c for c in rep_noact["checks"] if c["check"] == "five_book_activation_recorded"][0]["passed"] is False
+
+            def _make_smoke_rcpt(
+                path_out: Path,
+                *,
+                captured_utc: str,
+                payout: Any = 1.82,
+                whole_ok: bool = True,
+                acct_sha: str | None = None,
+                book_ids_rcpt: list[str] | None = None,
+                proposals_override: list[dict[str, Any]] | None = None,
+            ) -> Path:
+                b_ids_use = book_ids_rcpt if book_ids_rcpt is not None else list(_ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS)
+                if proposals_override is not None:
+                    props_list = proposals_override
+                else:
+                    props_list = []
+                    for b_i in b_ids_use:
+                        is_an = (b_i == bid5)
+                        hm_i = 15 if "m15" in b_i else (30 if "m30" in b_i else 60)
+                        props_list.append({
+                            "book_id": b_i,
+                            "pair": "AUDNZD" if is_an else "USDJPY",
+                            "horizon_minutes": hm_i,
+                            "side": "UP",
+                            "ask": 1.0,
+                            "payout": payout if is_an else 1.82,
+                            "payout_whole_cents_ok": whole_ok if is_an else True,
+                            "gate_passed_at_floor": True,
+                            "smoke_passed": True,
+                        })
+                obj = {
+                    "schema": "deriv-sota-vps-preflight/v1",
+                    "captured_utc": captured_utc,
+                    "account_mode": "demo",
+                    "reconciliation_only": False,
+                    "passed": True,
+                    "checks": [
+                        {
+                            "check": "phase1_runtime_config",
+                            "passed": True,
+                            "account_id_sha256": acct_sha or _ex5.redact_account_id(acct5),
+                            "book_ids": b_ids_use,
+                        },
+                        {
+                            "check": "network_proposal_smoke",
+                            "passed": True,
+                            "proposals": props_list,
+                        },
+                    ],
+                }
+                path_out.write_text(json.dumps(obj, sort_keys=True), encoding="utf-8")
+                return path_out
+
+            t_act_ok = int(datetime(2026, 11, 27, 14, 31, 0, tzinfo=timezone.utc).timestamp())
+            ny_ok_rcpt = _make_smoke_rcpt(root / "ny_smoke_ok.json", captured_utc="2026-11-27T14:30:00Z", payout=1.82)
+            # Refuses activation before AUDNZD G6 anchor is registered!
+            _expect_raises(
+                ExecutorError, _ex5.record_5book_activation,
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                smoke_receipt_path=ny_ok_rcpt, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                now_epoch=t_act_ok,
+            )
+            # Register prospective AUDNZD G6 anchor (>= cut4 and > registered_utc)
+            anc_coh_iso = datetime.fromtimestamp(t_cut4 + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _ex5.register_cohort_anchor(
+                queue_db=q_db, account_id=acct5, account_mode="demo", book_id=bid5,
+                cohort_start_utc=anc_coh_iso, venue_time_epoch=t_cut4, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+            )
+            # Refuses bad smoke receipts: outside NY window (Tokyo 02:00Z / Saturday 15:00Z), $1.80 & $1.81 (below effective_floor 0.552456!),
+            # fractional 1.818 payout, wrong account, 4-book receipt, partial 1-book proposals, symlink!
+            bad_tokyo = _make_smoke_rcpt(root / "smoke_tokyo.json", captured_utc="2026-11-28T02:00:00Z", payout=1.82)
+            bad_sat = _make_smoke_rcpt(root / "smoke_sat.json", captured_utc="2026-11-28T15:00:00Z", payout=1.82)
+            bad_180 = _make_smoke_rcpt(root / "smoke_180.json", captured_utc="2026-11-27T14:30:00Z", payout=1.80)
+            bad_181 = _make_smoke_rcpt(root / "smoke_181.json", captured_utc="2026-11-27T14:30:00Z", payout=1.81)
+            bad_frac = _make_smoke_rcpt(root / "smoke_frac.json", captured_utc="2026-11-27T14:30:00Z", payout=1.818, whole_ok=True)
+            bad_acct_r = _make_smoke_rcpt(root / "smoke_badacct.json", captured_utc="2026-11-27T14:30:00Z", acct_sha="0" * 64)
+            bad_4b_r = _make_smoke_rcpt(root / "smoke_4b.json", captured_utc="2026-11-27T14:30:00Z", book_ids_rcpt=list(_ex5.PHASE1_4BOOK_ORDERED_BOOK_IDS))
+            bad_partial = _make_smoke_rcpt(
+                root / "smoke_partial.json",
+                captured_utc="2026-11-27T14:30:00Z",
+                proposals_override=[{
+                    "book_id": bid5, "pair": "AUDNZD", "horizon_minutes": 15, "side": "UP",
+                    "ask": 1.0, "payout": 1.82, "payout_whole_cents_ok": True,
+                    "gate_passed_at_floor": True, "smoke_passed": True,
+                }],
+            )
+            sym_r = root / "smoke_sym.json"
+            sym_r.symlink_to(ny_ok_rcpt)
+            for bad_r in (bad_tokyo, bad_sat, bad_180, bad_181, bad_frac, bad_acct_r, bad_4b_r, bad_partial, sym_r):
+                _expect_raises(
+                    ExecutorError, _ex5.record_5book_activation,
+                    queue_db=q_db, account_id=acct5, account_mode="demo",
+                    smoke_receipt_path=bad_r, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                    now_epoch=t_act_ok,
+                )
+            # Refuses stale Friday NY smoke receipt replayed days later at Monday activation (> 3600s old)!
+            _expect_raises(
+                ExecutorError, _ex5.record_5book_activation,
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                smoke_receipt_path=ny_ok_rcpt, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                now_epoch=t_act_ok + 3 * 86400,
+            )
+            # Refuses activation if an open contract OR a post-cutoff settled fill appeared between sealing and activation!
+            conn_uo = _sq5.connect(str(q_db))
+            conn_uo.execute("UPDATE sota_contracts SET status='open' WHERE contract_id='c-settled-pre4'")
+            conn_uo.commit()
+            conn_uo.close()
+            _expect_raises(
+                ExecutorError, _ex5.record_5book_activation,
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                smoke_receipt_path=ny_ok_rcpt, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                now_epoch=t_act_ok,
+            )
+            conn_uo = _sq5.connect(str(q_db))
+            orig_pre4_end = conn_uo.execute("SELECT venue_end_epoch FROM sota_contracts WHERE contract_id='c-settled-pre4'").fetchone()[0]
+            conn_uo.execute("UPDATE sota_contracts SET status='won', venue_end_epoch=? WHERE contract_id='c-settled-pre4'", (t_cut4 + 60,))
+            conn_uo.commit()
+            conn_uo.close()
+            _expect_raises(
+                ExecutorError, _ex5.record_5book_activation,
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                smoke_receipt_path=ny_ok_rcpt, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                now_epoch=t_act_ok,
+            )
+            conn_uo = _sq5.connect(str(q_db))
+            conn_uo.execute("UPDATE sota_contracts SET status='won', venue_end_epoch=? WHERE contract_id='c-settled-pre4'", (orig_pre4_end,))
+            conn_uo.commit()
+            conn_uo.close()
+
+            # Record valid 5-book activation cleanly via CLI --record-5book-activation (verifying account ID redaction + idempotency!)
+            orig_q_fn2 = _ex5.canonical_sota_queue_path
+            orig_pw_fn2 = _ex5.canonical_pw_home
+            orig_repo2 = _ex5.LEXICAL_REPO_ROOT
+            orig_tm_act = _ex5.time.time
+            orig_env_c2 = {k: _os5.environ.get(k) for k in ("DERIV_APP_ID", "DERIV_PAT")}
+            _ex5.canonical_sota_queue_path = lambda _m, repo_root=None: q_db  # type: ignore[assignment]
+            _ex5.canonical_pw_home = lambda: f_home  # type: ignore[assignment]
+            _ex5.LEXICAL_REPO_ROOT = f_repo  # type: ignore[misc]
+            _ex5.time.time = lambda: float(t_act_ok)  # type: ignore[assignment]
+            _os5.environ["DERIV_APP_ID"] = "1089"
+            _os5.environ["DERIV_PAT"] = "dummy-pat"
+            try:
+                buf_a5 = _io5.StringIO()
+                with _ctx5.redirect_stdout(buf_a5):
+                    rc_a5 = _ex5.main([
+                        "--record-5book-activation",
+                        "--smoke-receipt", str(ny_ok_rcpt),
+                        "--account-mode", "demo",
+                        "--credential-isolation-receipt", str(rcpt),
+                    ])
+                assert rc_a5 == 0
+                a5_txt = buf_a5.getvalue()
+                assert acct5 not in a5_txt
+                a5_obj = json.loads(a5_txt)
+                assert a5_obj["status"] == "activated" and a5_obj["activation"]["ny_smoke_payout_cents"] == 182
+            finally:
+                _ex5.canonical_sota_queue_path = orig_q_fn2  # type: ignore[assignment]
+                _ex5.canonical_pw_home = orig_pw_fn2  # type: ignore[assignment]
+                _ex5.LEXICAL_REPO_ROOT = orig_repo2  # type: ignore[misc]
+                _ex5.time.time = orig_tm_act  # type: ignore[assignment]
+                for ke, ve in orig_env_c2.items():
+                    if ve is None:
+                        _os5.environ.pop(ke, None)
+                    else:
+                        _os5.environ[ke] = ve
+            a5_idem = _ex5.record_5book_activation(
+                queue_db=q_db, account_id=acct5, account_mode="demo",
+                smoke_receipt_path=ny_ok_rcpt, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home,
+                now_epoch=t_act_ok,
+            )
+            assert a5_idem["status"] == "idempotent_existing_activation"
+
+            # Reject non-hex ny_smoke_receipt_sha256 ("z"*64) on durable readback!
+            bad_hex_rec = dict(a5_idem["activation"], ny_smoke_receipt_sha256="z" * 64)
+            _expect_raises(
+                ExecutorError, _ex5.validate_5book_activation_record,
+                bad_hex_rec,
+                expected_account_id=acct5,
+                expected_cut4_epoch=t_cut4,
+                expected_audnzd_content_id=an_book.content_id,
+                expected_audnzd_effective_floor=float(an_book.effective_floor("UP")),
+            )
+
+            # Preflight --offline-only --enforce-5book-cutover STILL PASSES days later under live wall clock and loads all 5 books!
+            buf_p5 = _io5.StringIO()
+            with _ctx5.redirect_stdout(buf_p5):
+                rc_p5 = _pf5.main(argv5)
+            rep_p5 = json.loads(buf_p5.getvalue())
+            assert rc_p5 == 0 and rep_p5["passed"] is True, f"5-book preflight failed: {rep_p5}"
+            assert [c for c in rep_p5["checks"] if c["check"] == "five_book_activation_recorded"][0]["passed"] is True
+            b_chk = [c for c in rep_p5["checks"] if c["check"] == "certified_sota_books"][0]
+            assert b_chk["loaded_book_ids"] == list(_ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS)
+
+            # Restart recovery invariant: a legitimate post-activation (> 14:31 UTC!) open 5-book AUDNZD contract STILL passes assert_5book_cutover_activated & offline preflight!
+            conn_rec = _sq5.connect(str(q_db))
+            t_post5 = t_act_ok + 300
+            t_post5_iso = datetime.fromtimestamp(t_post5, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_post5_exp = datetime.fromtimestamp(t_post5 + 900, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            pay_post5 = json.dumps({
+                "book_id": bid5, "pair": "AUDNZD", "horizon_minutes": 15, "side": "UP",
+                "contract_family": "risefall", "signal_close_utc": t_post5_iso,
+                "book_content_id": an_book.content_id, "portfolio_mode": "5book",
+            }, sort_keys=True)
+            conn_rec.execute(
+                """
+                INSERT INTO sota_signals (
+                    signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                    signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                    status, reason, contract_id, proposal_id, created_utc, updated_utc
+                ) VALUES ('sig-open-post5', ?, 'AUDNZD', 15, 'UP', 'wall', 0, ?, ?, 0.61, ?, 'bought', 'buy_confirmed', 'c-open-post5', 'p5', ?, ?)
+                """,
+                (bid5, t_post5_iso, float(an_book.effective_floor("UP")), pay_post5, t_post5_iso, t_post5_iso),
+            )
+            conn_rec.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                    pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                    buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                    venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                    venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                    proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+                ) VALUES ('c-open-post5', 'sig-open-post5', ?, ?, ?, 'demo', 'AUDNZD', 15, 'UP', 'risefall', 0, 0,
+                          100, 182, 0, 0, 1, ?, NULL, NULL, 'frxAUDNZD', 'CALL', ?, 'open',
+                          'p5', ?, 'rh', ?, NULL, ?)
+                """,
+                (bid5, an_book.content_id, acct5, t_post5, t_post5_iso, t_post5_exp, t_post5_iso, t_post5_iso),
+            )
+            conn_rec.commit()
+            _ex5.assert_5book_cutover_activated(
+                conn_rec,
+                expected_account_id=acct5,
+                expected_audnzd_content_id=an_book.content_id,
+                expected_audnzd_effective_floor=float(an_book.effective_floor("UP")),
+            )
+            conn_rec.close()
+            buf_rec = _io5.StringIO()
+            with _ctx5.redirect_stdout(buf_rec):
+                rc_rec = _pf5.main(argv5)
+            assert rc_rec == 0 and json.loads(buf_rec.getvalue())["passed"] is True
+        finally:
+            if orig_acct is None:
+                _os5.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os5.environ["DERIV_ACCOUNT_ID"] = orig_acct
+
+    # 6. End-to-end 5-book MVT ledger: per-pair-horizon payout floors (1.76 USDJPY_15m vs 1.78 AUDNZD_15m),
+    #    4-book cutoff isolation, heterogeneous-H1 SPRT, and DEMO_5BOOK_FULL_G6_REVIEW_PENDING_OWNER!
+    with tempfile.TemporaryDirectory() as td_m:
+        root_m = Path(td_m)
+        f_home_m = root_m / "home"
+        f_home_m.mkdir()
+        f_repo_m = root_m / "repo"
+        _sh5.copytree(repo_real / "books", f_repo_m / "books")
+        (f_repo_m / "deriv_data" / "runtime").mkdir(parents=True)
+        v_root_m = f_repo_m / "deriv_data" / "runtime" / "rolling_vintages"
+        log_m = f_repo_m / "logs" / "sota_runtime"
+        log_m.mkdir(parents=True)
+        (log_m / "sota_executor_demo.jsonl").write_text(json.dumps({"event": "book_scored"}) + "\n", encoding="utf-8")
+
+        acct_m = "DMO77665544"
+        rcpt_m = f_home_m / "rcpt.json"
+        rcpt_m.write_text(
+            json.dumps({
+                "schema": "sota-credential-isolation-receipt/v1",
+                "account_id": acct_m,
+                "account_mode": "demo",
+                "legacy_credentials_revoked": True,
+                "attested_by": "test",
+                "attested_utc": "2026-09-01T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        q_db_m = f_repo_m / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        pol_m = _srr5.load_rolling_policy(bid4, repo_root=f_repo_m, allow_demo_canary=True)
+        static_map = {
+            b: load_sota_book(b, repo_root=f_repo_m, allow_demo_canary=True)
+            for b in _ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS
+            if b != bid4
+        }
+
+        t_reg = int(datetime(2026, 9, 10, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_coh = int(datetime(2026, 9, 15, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_cut3_m = int(datetime(2026, 9, 20, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_cut4_m = int(datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_v1_m = int(datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        coh_iso = datetime.fromtimestamp(t_coh, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        reg_iso = datetime.fromtimestamp(t_reg, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cut3_m_iso = datetime.fromtimestamp(t_cut3_m, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cut4_m_iso = datetime.fromtimestamp(t_cut4_m, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        v1_iso = datetime.fromtimestamp(t_v1_m, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eval_m_iso = "2026-10-14T23:59:59Z"
+
+        book_v_dir_m = v_root_m / bid4
+        tr_v1_m = _stage_test_rolling_vintage(
+            book_v_dir_m, pol_m, sched_ep=t_v1_m, pub_ep=t_v1_m + 60, seed=31, trusted_root=f_repo_m
+        )
+
+        conn_m = _create_bound_v3_test_db(q_db_m, acct_m)
+        _srr5.verify_and_update_rolling_watermark(
+            conn_m,
+            book_id=bid4,
+            policy_content_id=pol_m.content_id,
+            transitions=[tr_v1_m],
+            now_epoch=t_v1_m + 120,
+            persist=True,
+        )
+        conn_m.commit()
+        conn_m.close()
+        for bid_a in _ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS:
+            _ex5.register_cohort_anchor(
+                queue_db=q_db_m,
+                account_id=acct_m,
+                account_mode="demo",
+                book_id=bid_a,
+                cohort_start_utc=coh_iso,
+                venue_time_epoch=t_reg,
+                receipt_path=rcpt_m,
+                repo_root=f_repo_m,
+                pw_home=f_home_m,
+            )
+        conn_m = _ex5.connect_sota_queue_v3(q_db_m, expected_account_id=acct_m, expected_account_mode="demo")
+
+        def _ins_m_trade(
+            c_db: _sq5.Connection,
+            b_id: str,
+            tag: str,
+            t_start: int,
+            *,
+            won: bool,
+            payout_cents: int,
+            portfolio_mode: str,
+            tr_use: dict[str, Any] | None = None,
+            status_override: str | None = None,
+            sell_cents_override: int | None = None,
+            sig_close_offset_s: int = 0,
+        ) -> int:
+            if b_id == bid4:
+                assert tr_use is not None
+                pair_t, hm_t, cid_t = "USDJPY", 60, str(tr_use["vintage_content_id"])
+            else:
+                sb_t = static_map[b_id]
+                pair_t, hm_t, cid_t = sb_t.pair, sb_t.horizon_minutes, sb_t.content_id
+            h_s = hm_t * 60
+            t_end = t_start + h_s
+            sig_iso = datetime.fromtimestamp(t_start + sig_close_offset_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = datetime.fromtimestamp(t_end + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            pay_sig: dict[str, Any] = {
+                "book_id": b_id,
+                "pair": pair_t,
+                "horizon_minutes": hm_t,
+                "side": "UP",
+                "contract_family": "risefall",
+                "signal_close_utc": sig_iso,
+                "book_content_id": cid_t,
+                "portfolio_mode": portfolio_mode,
+            }
+            if tr_use is not None:
+                pay_sig.update({
+                    "book_mode": _srr5.ROLLING_BOOK_MODE,
+                    "policy_content_id": pol_m.content_id,
+                    "vintage_id": tr_use["vintage_id"],
+                    "transition_seq": tr_use["seq"],
+                    "transition_sha256": tr_use["transition_sha256"],
+                    "vintage_valid_from_epoch": tr_use["valid_from_epoch"],
+                    "vintage_valid_until_epoch": tr_use["valid_until_epoch"],
+                })
+            sid_s = f"sig5-{b_id}-{tag}"
+            cid_s = f"c5-{b_id}-{tag}"
+            st_s = status_override if status_override is not None else ("won" if won else "lost")
+            sell_c = sell_cents_override if sell_cents_override is not None else (payout_cents if st_s == "won" else 0)
+            prof_c = sell_c - 100
+            c_db.execute(
+                """
+                INSERT INTO sota_signals (
+                    signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                    signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                    status, reason, contract_id, proposal_id, created_utc, updated_utc
+                ) VALUES (?, ?, ?, ?, 'UP', 'wall', 0, ?, 0.56, 0.61, ?, 'bought', 'buy_confirmed', ?, 'p1', ?, ?)
+                """,
+                (sid_s, b_id, pair_t, hm_t, sig_iso, json.dumps(pay_sig, sort_keys=True), cid_s, sig_iso, end_iso),
+            )
+            c_db.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                    pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                    buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                    venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                    venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                    proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+                ) VALUES (?, ?, ?, ?, ?, 'demo', ?, ?, 'UP', 'risefall', 0, 0,
+                          100, ?, ?, ?, 1, ?, ?, ?, ?, 'CALL', ?, ?, 'p1', ?, 'rh', ?, ?, ?)
+                """,
+                (
+                    cid_s, sid_s, b_id, cid_t, acct_m, pair_t, hm_t,
+                    payout_cents, sell_c, prof_c,
+                    t_start, t_end, st_s, f"frx{pair_t}", sig_iso, st_s, end_iso, sig_iso, end_iso, end_iso,
+                ),
+            )
+            return t_end + 120
+
+        # Pre-cut4 (4book) fills on USDJPY 15m (all settled BEFORE t_cut4_m so sealing t_cut4_m is non-backdated!)
+        cur_t4 = t_cut3_m + 3600
+        for i_pre4 in range(5):
+            cur_t4 = _ins_m_trade(conn_m, "USDJPY.sota_ens5_m15_up.v1", f"pre4-{i_pre4}", cur_t4, won=True, payout_cents=177, portfolio_mode="4book")
+        # Independent mode-vs-time check BEFORE cutoff: a fill at t_cut4_m - 1000 tagged '5book' MUST be excluded from BOTH 4book (wrong tag) and 5book (v_start < cut4)!
+        _ins_m_trade(conn_m, "USDJPY.sota_ens5_m30_up.v1", "pre4-wrongtag", t_cut4_m - 3600, won=True, payout_cents=182, portfolio_mode="5book")
+        conn_m.commit()
+        conn_m.close()
+
+        # 6a. Unsealed 4-book cutoff MUST HALT_INVESTIGATE on 5-book MVT!
+        mvt5_uns = _pnl5.evaluate_portfolio_mvt(
+            q_db_m,
+            book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo_m,
+            canonical_db_path=q_db_m,
+            canonical_log_dir=log_m,
+            rolling_vintage_root=v_root_m,
+            canonical_rolling_vintage_root_path=v_root_m,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_m_iso,
+            log_dir=log_m,
+        )
+        assert mvt5_uns["verdict"] == "HALT_INVESTIGATE" and "missing_or_invalid_4book_cohort_cutoff" in mvt5_uns["reasons"]
+
+        # Seal 3-book AND 4-book cutoffs cleanly while all settled trades precede t_cut4_m!
+        _ex5.seal_3book_cohort_cutoff(queue_db=q_db_m, account_id=acct_m, account_mode="demo", cutoff_utc=cut3_m_iso, reason="c3", receipt_path=rcpt_m, pw_home=f_home_m)
+        _ex5.seal_4book_cohort_cutoff(queue_db=q_db_m, account_id=acct_m, account_mode="demo", cutoff_utc=cut4_m_iso, reason="c4", receipt_path=rcpt_m, pw_home=f_home_m)
+
+        # 6a-empty: Empty 5-book stream (0 post-cut4 fills) evaluates cleanly with sprt_positive_ev.status == 'CONTINUE'
+        mvt5_empty = _pnl5.evaluate_portfolio_mvt(
+            q_db_m, book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+            canonical_db_path=q_db_m, canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+            canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+        )
+        assert mvt5_empty["verdict"] == "HOLD_COLLECTING", f"unexpected empty 5-book MVT verdict: {mvt5_empty}"
+        assert mvt5_empty["pillar3_portfolio_sequential_wr"]["sprt_positive_ev"]["status"] == "CONTINUE"
+
+        # 6b. HIGH-7: AUDNZD per-book G6 MUST reject 1.79 (< 1.80) AND venue_start < signal_close AND missing/empty _strategy.json!
+        conn_m = _sq5.connect(str(q_db_m))
+        # Independent mode-vs-time check AT cutoff: v_start == t_cut4_m with portfolio_mode='4book' MUST be excluded from 5book (wrong mode) and excluded from capped 4book (v_end > cut4)!
+        _ins_m_trade(conn_m, "USDJPY.sota_stack05_m30_up.v1", "atcut-4tag", t_cut4_m, won=True, payout_cents=182, portfolio_mode="4book")
+        # Independent mode-vs-time check AT cutoff: v_start == t_cut4_m + 1 with portfolio_mode='5book' IS admitted to 5book!
+        cur_t5 = t_cut4_m + 3600
+        for i_5 in range(55):
+            for b_id in _ex5.PHASE1_5BOOK_ORDERED_BOOK_IDS:
+                won_i = (i_5 % 5 != 0)  # 80% WR (clears SPRT & G6 easily)
+                pay_c = 177 if b_id == "USDJPY.sota_ens5_m15_up.v1" else (179 if b_id == bid5 else 182)
+                sig_off = 10 if (b_id == bid5 and i_5 == 0) else 0  # signal 10s AFTER venue_start on 1st AUDNZD fill!
+                cur_t5 = _ins_m_trade(
+                    conn_m,
+                    b_id,
+                    f"p5-{i_5}",
+                    cur_t5,
+                    won=won_i,
+                    payout_cents=pay_c,
+                    portfolio_mode="5book",
+                    tr_use=(tr_v1_m if b_id == bid4 else None),
+                    sig_close_offset_s=sig_off,
+                )
+        conn_m.commit()
+        conn_m.close()
+
+        # Per-book G6 on AUDNZD with 1.79 payouts and signal_close > venue_start MUST FAIL with payout_below_min_floor!
+        g6_an_bad = _pnl5.summarize_settled_queue(
+            q_db_m, book_id=bid5, cohort_start_utc=coh_iso, expected_account_id=acct_m,
+            expected_stake_usd=1.0, min_settled_for_promotion=50, repo_root=f_repo_m,
+            canonical_db_path=q_db_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso,
+        )
+        assert g6_an_bad["promotion_eligible"] is False
+        assert "payout_below_min_floor" in g6_an_bad["by_book"][bid5]["_structural_and_anomaly_codes"]
+        assert any("payout_below_min_floor" in str(r) for r in g6_an_bad["reasons"])
+        # 5-book MVT also HALTS on those AUDNZD integrity anomalies!
+        mvt5_bad_an = _pnl5.evaluate_portfolio_mvt(
+            q_db_m, book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+            canonical_db_path=q_db_m, canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+            canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+        )
+        assert mvt5_bad_an["verdict"] == "HALT_INVESTIGATE" and "contract_integrity_anomalies" in mvt5_bad_an["reasons"]
+
+        # Upgrade all AUDNZD fills to 181c EXCEPT keep fill 0 having signal_close 10s AFTER venue_start -> MUST STILL FAIL with venue_start_precedes_signal_close!
+        conn_u = _sq5.connect(str(q_db_m))
+        rows_an = conn_u.execute("SELECT contract_id, status FROM sota_contracts WHERE book_id = ?", (bid5,)).fetchall()
+        for cid_r, st_r in rows_an:
+            won_r = st_r == "won"
+            conn_u.execute(
+                "UPDATE sota_contracts SET payout_cents=181, sell_price_cents=?, profit_cents=? WHERE contract_id=?",
+                (181 if won_r else 0, 81 if won_r else -100, cid_r),
+            )
+        conn_u.commit()
+        conn_u.close()
+        g6_an_ord = _pnl5.summarize_settled_queue(
+            q_db_m, book_id=bid5, cohort_start_utc=coh_iso, expected_account_id=acct_m,
+            expected_stake_usd=1.0, min_settled_for_promotion=50, repo_root=f_repo_m,
+            canonical_db_path=q_db_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso,
+        )
+        assert g6_an_ord["promotion_eligible"] is False
+        assert "venue_start_precedes_signal_close" in g6_an_ord["by_book"][bid5]["_structural_and_anomaly_codes"]
+
+        # Fix fill 0 signal_close_utc, then test mixed valid (54 at 1.81) + 1 under-floor (1.79) -> STILL FAILS!
+        conn_u = _sq5.connect(str(q_db_m))
+        r0_vs = conn_u.execute("SELECT venue_start_epoch FROM sota_contracts WHERE contract_id = ?", (f"c5-{bid5}-p5-0",)).fetchone()[0]
+        r0_iso = datetime.fromtimestamp(int(r0_vs), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        p0_json = json.loads(conn_u.execute("SELECT payload_json FROM sota_signals WHERE signal_id = ?", (f"sig5-{bid5}-p5-0",)).fetchone()[0])
+        p0_json["signal_close_utc"] = r0_iso
+        conn_u.execute("UPDATE sota_signals SET signal_close_utc=?, payload_json=? WHERE signal_id=?", (r0_iso, json.dumps(p0_json, sort_keys=True), f"sig5-{bid5}-p5-0"))
+        conn_u.execute("UPDATE sota_contracts SET signal_close_utc=?, payout_cents=179, sell_price_cents=0, profit_cents=-100 WHERE contract_id=?", (r0_iso, f"c5-{bid5}-p5-0"))
+        conn_u.commit()
+        conn_u.close()
+        g6_an_mix = _pnl5.summarize_settled_queue(
+            q_db_m, book_id=bid5, cohort_start_utc=coh_iso, expected_account_id=acct_m,
+            expected_stake_usd=1.0, min_settled_for_promotion=50, repo_root=f_repo_m,
+            canonical_db_path=q_db_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso,
+        )
+        assert g6_an_mix["promotion_eligible"] is False
+        assert "payout_below_min_floor" in g6_an_mix["by_book"][bid5]["_structural_and_anomaly_codes"]
+
+        # Restore fill 0 to 181c and test BOTH missing AND present-empty '{}' AUDNZD _strategy.json fail closed (never fall back to 1.76!)
+        conn_u = _sq5.connect(str(q_db_m))
+        conn_u.execute("UPDATE sota_contracts SET payout_cents=181 WHERE contract_id=?", (f"c5-{bid5}-p5-0",))
+        conn_u.commit()
+        conn_u.close()
+        strat_an_p = f_repo_m / "books" / bid5 / f"{bid5}_strategy.json"
+        strat_bak = strat_an_p.read_text(encoding="utf-8")
+        try:
+            strat_an_p.unlink()
+            reg_missing = _pnl5._load_registered_books(f_repo_m)
+            assert bid5 not in reg_missing
+            mvt5_nostrat = _pnl5.evaluate_portfolio_mvt(
+                q_db_m, book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+                canonical_db_path=q_db_m, canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+                canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+            )
+            assert mvt5_nostrat["verdict"] == "HALT_INVESTIGATE"
+            # Present empty '{}' _strategy.json MUST fail closed in MVT, prospective G6, AND legacy v2 summarize_settled_queue (even with require_registered_book=False!)
+            strat_an_p.write_text("{}\n", encoding="utf-8")
+            reg_empty = _pnl5._load_registered_books(f_repo_m)
+            assert bid5 not in reg_empty
+            mvt5_emptystrat = _pnl5.evaluate_portfolio_mvt(
+                q_db_m, book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+                canonical_db_path=q_db_m, canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+                canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+            )
+            assert mvt5_emptystrat["verdict"] == "HALT_INVESTIGATE"
+            g6_empty_noreg = _pnl5.summarize_settled_queue(
+                q_db_m, book_id=bid5, expected_content_id=static_map[bid5].content_id,
+                cohort_start_utc=coh_iso, expected_account_id=acct_m, expected_stake_usd=1.0,
+                min_settled_for_promotion=50, repo_root=f_repo_m, require_registered_book=False,
+                canonical_db_path=q_db_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso,
+            )
+            assert g6_empty_noreg["promotion_eligible"] is False and "unregistered_book_id" in g6_empty_noreg["reasons"]
+            v2_empty_noreg = _pnl5.summarize_settled_queue(
+                q_db_m, book_id=bid5, expected_content_id=static_map[bid5].content_id,
+                min_settled_for_promotion=50, repo_root=f_repo_m, require_registered_book=False,
+            )
+            assert v2_empty_noreg["promotion_eligible"] is False and "unregistered_book_id" in v2_empty_noreg["by_book"][bid5]["reasons"]
+
+            # Tampering ONLY min_payout_ratio in _strategy.json (1.80 -> 1.79) breaks manifest artifact SHA-256 -> MUST fail closed!
+            man_an_p = f_repo_m / "books" / bid5 / f"{bid5}.manifest.json"
+            man_bak = man_an_p.read_text(encoding="utf-8")
+            import hashlib as _hl5
+            try:
+                tampered_strat = json.loads(strat_bak)
+                tampered_strat["min_payout_ratio"] = 1.79
+                tamp_strat_bytes = (json.dumps(tampered_strat, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                strat_an_p.write_bytes(tamp_strat_bytes)
+                assert bid5 not in _pnl5._load_registered_books(f_repo_m)
+                g6_tamper_reg = _pnl5.summarize_settled_queue(
+                    q_db_m, book_id=bid5, cohort_start_utc=coh_iso, expected_account_id=acct_m,
+                    expected_stake_usd=1.0, min_settled_for_promotion=50, repo_root=f_repo_m,
+                    require_registered_book=True, canonical_db_path=q_db_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso,
+                )
+                assert g6_tamper_reg["promotion_eligible"] is False and "unregistered_book_id" in g6_tamper_reg["reasons"]
+                # Coordinated strategy + manifest artifact sha256/bytes tamper keeping old content_id MUST STILL FAIL (content_id recomputation!)
+                man_coord = json.loads(man_bak)
+                for a_c in man_coord["artifacts"]:
+                    if a_c["file"] == f"{bid5}_strategy.json":
+                        a_c["bytes"] = len(tamp_strat_bytes)
+                        a_c["sha256"] = _hl5.sha256(tamp_strat_bytes).hexdigest()
+                man_an_p.write_text(json.dumps(man_coord, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                assert bid5 not in _pnl5._load_registered_books(f_repo_m)
+                # Omitting 'bytes' from valid manifest artifact entry MUST ALSO fail closed!
+                strat_an_p.write_text(strat_bak, encoding="utf-8")
+                man_nobytes = json.loads(man_bak)
+                for a_c in man_nobytes["artifacts"]:
+                    if a_c["file"] == f"{bid5}_strategy.json":
+                        a_c.pop("bytes", None)
+                man_an_p.write_text(json.dumps(man_nobytes, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                assert bid5 not in _pnl5._load_registered_books(f_repo_m)
+            finally:
+                man_an_p.write_text(man_bak, encoding="utf-8")
+        finally:
+            strat_an_p.write_text(strat_bak, encoding="utf-8")
+
+        # 6c. HIGH-6: Incomplete OR near-0.50 (< 1e-6 gap) POLICY_SPRT_H1_WR_BY_BOOK fails closed UP FRONT (even on nonexistent DB!);
+        #     retained trade with quote null p0_t >= policy H1 p1_t returns structured HALT_INVESTIGATE (NOT uncaught ValueError!).
+        orig_h1_map = dict(_pnl5.POLICY_SPRT_H1_WR_BY_BOOK)
+        try:
+            _pnl5.POLICY_SPRT_H1_WR_BY_BOOK.pop(bid5, None)
+            _expect_raises(
+                ValueError, _pnl5.evaluate_portfolio_mvt,
+                root_m / "does_not_exist.sqlite", book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+                canonical_db_path=root_m / "does_not_exist.sqlite", canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+                canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+            )
+            # Near-0.50 H1 (0.5000001, gap < 1e-6 vs sprt_broken null 0.50) MUST fail upfront before touching SQLite!
+            _pnl5.POLICY_SPRT_H1_WR_BY_BOOK[bid5] = 0.5000001
+            _expect_raises(
+                ValueError, _pnl5.evaluate_portfolio_mvt,
+                root_m / "does_not_exist.sqlite", book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+                canonical_db_path=root_m / "does_not_exist.sqlite", canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+                canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+            )
+            # p1_t = 0.55 <= p0_t = 1/1.81 (0.5525) -> structured HALT_INVESTIGATE with invalid_sprt_quote_null_vs_h1!
+            _pnl5.POLICY_SPRT_H1_WR_BY_BOOK[bid5] = 0.55
+            mvt5_bad_h1 = _pnl5.evaluate_portfolio_mvt(
+                q_db_m, book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS, repo_root=f_repo_m,
+                canonical_db_path=q_db_m, canonical_log_dir=log_m, rolling_vintage_root=v_root_m,
+                canonical_rolling_vintage_root_path=v_root_m, enforce_canonical_db=True, eval_now_utc=eval_m_iso, log_dir=log_m,
+            )
+            assert mvt5_bad_h1["verdict"] == "HALT_INVESTIGATE"
+            assert "invalid_sprt_quote_null_vs_h1" in mvt5_bad_h1["reasons"]
+            assert mvt5_bad_h1["pillar1_execution_and_parity"]["passed"] is False
+        finally:
+            _pnl5.POLICY_SPRT_H1_WR_BY_BOOK.clear()
+            _pnl5.POLICY_SPRT_H1_WR_BY_BOOK.update(orig_h1_map)
+
+        # 6d. Prospective de-overlap BEFORE dropping early-'sold' rows!
+        # Insert an early-'sold' USDJPY 30m trade at cur_t5 that overlaps a later 'won' AUDNZD 15m trade at cur_t5 + 300:
+        # Prospective de-overlap MUST retain the 'sold' slot for blocking so the overlapping 'won' trade is STILL excluded!
+        conn_ov = _sq5.connect(str(q_db_m))
+        t_ov_start = cur_t5 + 600
+        _ins_m_trade(
+            conn_ov, "USDJPY.sota_ens5_m30_up.v1", "ov-sold", t_ov_start,
+            won=False, payout_cents=182, portfolio_mode="5book", status_override="sold", sell_cents_override=100,
+        )
+        _ins_m_trade(
+            conn_ov, bid5, "ov-blocked-win", t_ov_start + 300,
+            won=True, payout_cents=181, portfolio_mode="5book",
+        )
+        conn_ov.commit()
+        conn_ov.close()
+
+        mvt5_ok = _pnl5.evaluate_portfolio_mvt(
+            q_db_m,
+            book_ids=_pnl5.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo_m,
+            canonical_db_path=q_db_m,
+            canonical_log_dir=log_m,
+            rolling_vintage_root=v_root_m,
+            canonical_rolling_vintage_root_path=v_root_m,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_m_iso,
+            log_dir=log_m,
+        )
+        assert mvt5_ok["verdict"] == "DEMO_5BOOK_FULL_G6_REVIEW_PENDING_OWNER", f"unexpected 5-book MVT verdict: {mvt5_ok}"
+        assert mvt5_ok["live_trading_authorized"] is False
+        assert mvt5_ok["pillar3_portfolio_sequential_wr"]["rolling_book_live_real_money_eligible"] is False
+        assert mvt5_ok["pillar3_portfolio_sequential_wr"]["all_books_demo_g6_eligible"] is True
+        sprt_ev_5 = mvt5_ok["pillar3_portfolio_sequential_wr"]["sprt_positive_ev"]
+        assert sprt_ev_5.get("heterogeneous_h1_martingale") is True
+        assert sprt_ev_5.get("quote_specific_null_p0") is True
+        assert sprt_ev_5.get("exact_ville_anytime_bound") is True
+        assert mvt5_ok["pillar1_execution_and_parity"]["n_total_accounting_settled"] == 277  # 5*55 + ov-sold + ov-blocked-win (wrong-tag & pre-cut4 excluded!)
+        assert mvt5_ok["pillar1_execution_and_parity"]["n_early_sold_excluded_from_bernoulli"] == 1
+        assert mvt5_ok["pillar1_execution_and_parity"]["n_cross_book_overlaps_excluded_from_inference"] == 1  # ov-blocked-win blocked by ov-sold!
+        assert mvt5_ok["pillar3_portfolio_sequential_wr"]["n_independent"] == 275  # ov-blocked-win MUST NOT enter binary stream!
+        assert mvt5_ok["by_book"]["USDJPY.sota_ens5_m15_up.v1"]["n"] == 60  # Per-book G6 preserves 5 pre-cut4 + 55 post-cut4!
+        assert mvt5_ok["by_book"][bid5]["g6_promotion_eligible"] is True and mvt5_ok["by_book"][bid5]["n"] == 56
+        assert mvt5_ok["four_book_cohort_cutoff_utc"] == cut4_m_iso
+        assert mvt5_ok["five_book_cohort_start_utc"] == cut4_m_iso
+        bh_ok = mvt5_ok["pillar2_live_payout_parity"]["by_horizon"]
+        assert bh_ok["USDJPY_15m"]["passed"] is True and bh_ok["USDJPY_15m"]["min_payout_ratio_floor"] == 1.76
+        assert bh_ok["AUDNZD_15m"]["passed"] is True and bh_ok["AUDNZD_15m"]["min_payout_ratio_floor"] == 1.80
+
+        # 6e. Verify 4-book MVT is capped at phase1_4book_cohort_cutoff (sees ONLY the 5 pre-cut4 4book trades; excludes wrong-tag pre-cut4 & all post-cut4!)
+        mvt4_cap = _pnl5.evaluate_portfolio_mvt(
+            q_db_m,
+            book_ids=_pnl5.DEFAULT_PHASE1_4BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo_m,
+            canonical_db_path=q_db_m,
+            canonical_log_dir=log_m,
+            rolling_vintage_root=v_root_m,
+            canonical_rolling_vintage_root_path=v_root_m,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_m_iso,
+            log_dir=log_m,
+        )
+        assert mvt4_cap["eval_now_utc"] == cut4_m_iso
+        assert mvt4_cap["pillar1_execution_and_parity"]["n_total_accounting_settled"] == 5
+        assert set(mvt4_cap["pillar2_live_payout_parity"]["by_horizon"].keys()) == {"15m", "30m", "60m"}
+
+
+def test_audnzd_5book_adversarial_hardening() -> None:
+    """Adversarial tests for HIGH-2 (whole-cent smoke/buy/POC repair), HIGH-3/5 (certifier tamper & per-group G4), and MEDIUM-3 (AUDNZD isolation & 5d repair clamp)."""
+    import hashlib as _hl_a
+    import os as _os_a
+    import shutil as _sh_a
+    import sqlite3 as _sq_a
+    import time as _tm_a
+    import pyarrow as _pa_a
+    import pyarrow.parquet as _pq_a
+    import certify_sota_audnzd_m15 as _cert_a
+    import deriv_sota_executor as _ex_a
+    import sota_rolling_runtime as _srr_a
+    import vps_preflight as _pf_a
+
+    repo_real = Path(__file__).resolve().parents[1]
+    bid5 = "AUDNZD.sota_ens30_m15_up.v1"
+    bid4 = "USDJPY.sota_roll14d_m60_up.v1"
+    an_book = load_sota_book(bid5, repo_root=repo_real, allow_demo_canary=True)
+
+    # 1. HIGH-2: Mock BOTH options_otp (underlying_symbol) and v3_authorize (symbol) smoke transports!
+    #    Verify exact request fields, 0 buy/sell frames, 1.79/1.80/1.818 rejected, 1.82 accepted!
+    async def _test_smoke_both_transports() -> None:
+        for t_kind, sym_field in (("options_otp", "underlying_symbol"), ("v3_authorize", "symbol")):
+            for raw_pay, want_ok, want_reason in (
+                (1.79, False, "payout_below_exact_rational_floor"),
+                (1.80, False, None),  # clears rational 1.80, fails effective_floor/ev_margin
+                (1.818, False, "proposal_payout_not_exact_whole_cents"),
+                (1.82, True, None),
+            ):
+                sent_frames: list[dict[str, Any]] = []
+
+                class _AudSmokeWS:
+                    def __init__(self, pay_val: float, tk: str) -> None:
+                        self.pay_val = pay_val
+                        self.tk = tk
+                        self.inbox: asyncio.Queue[str] = asyncio.Queue()
+
+                    async def send(self, text: str) -> None:
+                        req = json.loads(text)
+                        sent_frames.append(req)
+                        rid = req["req_id"]
+                        if "authorize" in req:
+                            await self.inbox.put(json.dumps({"req_id": rid, "authorize": {"loginid": "VRTC123456", "currency": "USD", "is_virtual": 1}}))
+                        elif "balance" in req:
+                            await self.inbox.put(json.dumps({"req_id": rid, "balance": {"loginid": "VRTC123456", "currency": "USD"}}))
+                        elif "time" in req:
+                            await self.inbox.put(json.dumps({"req_id": rid, "time": 1795790000}))
+                        elif "proposal" in req:
+                            await self.inbox.put(json.dumps({
+                                "req_id": rid,
+                                "proposal": {"id": "p-an-1", "ask_price": 1.0, "payout": self.pay_val, "currency": "USD"},
+                            }))
+
+                    async def recv(self) -> str:
+                        return await self.inbox.get()
+
+                    async def close(self) -> None:
+                        return None
+
+                ws_s = _AudSmokeWS(raw_pay, t_kind)
+                ws_url_s = "wss://ws.derivws.com/websockets/v3?app_id=1089" if t_kind == "v3_authorize" else "wss://api.derivws.com/trading/v1/options/ws/demo"
+                async with _ex_a.SotaDerivAsyncClient(
+                    ws_url_s, allow_buy=False, expected_account_id="VRTC123456", ws_opener=lambda _u, w=ws_s: w
+                ) as cli_s:
+                    res_s = await _pf_a.run_network_proposal_smoke(
+                        "demo", [an_book], 1.0, client_override=cli_s, transport_kind_override=t_kind, pace_s=0.0
+                    )
+                assert len(res_s) == 1
+                prop_reqs = [f for f in sent_frames if "proposal" in f]
+                assert len(prop_reqs) == 1
+                pr = prop_reqs[0]
+                assert pr[sym_field] == "frxAUDNZD" and pr["contract_type"] == "CALL"
+                assert pr["duration"] == 15 and pr["duration_unit"] == "m" and pr["currency"] == "USD" and pr["basis"] == "stake"
+                assert not any(("buy" in f or "sell" in f) for f in sent_frames)
+                assert res_s[0]["smoke_passed"] is want_ok, f"{t_kind} pay={raw_pay}: {res_s[0]}"
+                if raw_pay == 1.818:
+                    assert res_s[0]["payout_whole_cents_ok"] is False
+                    assert res_s[0]["gate_reason"] == "proposal_payout_not_exact_whole_cents"
+                elif raw_pay == 1.82:
+                    assert res_s[0]["payout_whole_cents_ok"] is True and res_s[0]["gate_passed_at_floor"] is True
+                elif want_reason is not None:
+                    assert res_s[0]["gate_reason"] == want_reason
+
+    asyncio.run(_test_smoke_both_transports())
+
+    # 2. HIGH-2: Executor v3 pre-buy gate rejects fractional 1.818 (0 buy frames sent), accepts 1.82,
+    #    and terminal POC reconciliation repairs missing payout_cents from whole-cent 1.82 (but refuses fractional 1.818)!
+    async def _test_exec_whole_cent_and_poc_repair() -> None:
+        with tempfile.TemporaryDirectory() as td_e:
+            p_e = Path(td_e)
+            q_e = p_e / "q.sqlite"
+            acct_e = "VRTC554433"
+            conn_e = _create_bound_v3_test_db(q_e, acct_e)
+            now_e = datetime(2026, 11, 30, 14, 0, 0, tzinfo=timezone.utc)
+            sig_close_e = now_e.strftime("%Y-%m-%dT%H:%M:%SZ")
+            pay_base = {
+                "book_id": bid5,
+                "book_content_id": an_book.content_id,
+                "pair": "AUDNZD",
+                "horizon_minutes": 15,
+                "side": "UP",
+                "contract_family": "risefall",
+                "lane": "wall",
+                "offset_id": 0,
+                "signal_close_utc": sig_close_e,
+                "effective_floor": an_book.effective_floor("UP"),
+                "calibrated_win_prob": 0.62,
+                "min_payout_ratio": 1.80,
+                "portfolio_mode": "5book",
+            }
+
+            class _BuyTestClient:
+                def __init__(
+                    self,
+                    proposal_payout: float,
+                    poc_payout: float | str = 1.82,
+                    *,
+                    buy_payout: Any = "SAME",
+                    omit_buy_payout: bool = False,
+                    contract_id_val: int = 770011,
+                ) -> None:
+                    self.proposal_payout = proposal_payout
+                    self.poc_payout = poc_payout
+                    self.buy_payout = buy_payout
+                    self.omit_buy_payout = omit_buy_payout
+                    self.contract_id_val = contract_id_val
+                    self.buys_sent = 0
+
+                async def request(self, payload: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+                    if "proposal" in payload:
+                        return {"proposal": {"id": f"prop-{self.contract_id_val}", "ask_price": 1.0, "payout": self.proposal_payout, "currency": "USD"}}
+                    if "buy" in payload:
+                        self.buys_sent += 1
+                        buy_obj: dict[str, Any] = {
+                            "contract_id": self.contract_id_val,
+                            "buy_price": 1.0,
+                            "start_time": int(now_e.timestamp()),
+                            "expiry_time": int(now_e.timestamp()) + 900,
+                        }
+                        if not self.omit_buy_payout:
+                            buy_obj["payout"] = self.proposal_payout if self.buy_payout == "SAME" else self.buy_payout
+                        return {"buy": buy_obj}
+                    if "proposal_open_contract" in payload:
+                        return {
+                            "proposal_open_contract": {
+                                "contract_id": payload["contract_id"],
+                                "is_sold": 1,
+                                "status": "won",
+                                "buy_price": 1.0,
+                                "payout": self.poc_payout,
+                                "sell_price": 1.82,
+                                "profit": 0.82,
+                                "date_start": int(now_e.timestamp()),
+                                "date_expiry": int(now_e.timestamp()) + 900,
+                                "underlying": "frxAUDNZD",
+                                "contract_type": "CALL",
+                            }
+                        }
+                    if "balance" in payload:
+                        return {"balance": {"loginid": acct_e, "currency": "USD"}}
+                    if "time" in payload:
+                        return {"time": int(now_e.timestamp())}
+                    return {}
+
+            env_e = _ex_a.DerivEnv(app_id="1089", pat="test-pat", account_id=acct_e)
+            # (a) Fractional 1.818 proposal MUST be rejected pre-buy (0 buys sent, latch clear!)
+            cli_frac = _BuyTestClient(1.818)
+            ex_frac = _ex_a.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q_e, log_dir=p_e / "logs1",
+                risk_cfg=_ex_a.RiskBreakerConfig(max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4),
+                env=env_e, portfolio_cohort_mode="5book",
+            )
+            ex_frac.client = cli_frac
+            p_frac = dict(pay_base, signal_close_utc="2026-11-30T14:00:00Z")
+            _, sid_frac = _ex_a.enqueue_sota_signal(conn_e, p_frac)
+            r_frac = await ex_frac.process_one_signal(conn_e, sid_frac, p_frac, now_utc=now_e)
+            assert r_frac["reason"] == "proposal_payout_not_exact_whole_cents" and cli_frac.buys_sent == 0
+            assert _ex_a.is_safety_latch_set(conn_e) is None
+
+            # (b) Whole-cent 1.82 proposal with omitted buy payout -> payout_cents IS NULL (no latch yet);
+            #     fractional terminal POC (1.818) leaves payout_cents NULL AND trips phase1_safety_latch (venue_terminal_payout_unparseable);
+            #     clearing latch + whole-cent terminal POC (1.82) repairs payout_cents=182 cleanly!
+            cli_ok = _BuyTestClient(1.82, poc_payout=1.818, omit_buy_payout=True, contract_id_val=770011)
+            ex_ok = _ex_a.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q_e, log_dir=p_e / "logs2",
+                risk_cfg=_ex_a.RiskBreakerConfig(max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4),
+                env=env_e, portfolio_cohort_mode="5book",
+            )
+            ex_ok.client = cli_ok
+            p_ok = dict(pay_base, signal_close_utc="2026-11-30T14:01:00Z")
+            _, sid_ok = _ex_a.enqueue_sota_signal(conn_e, p_ok)
+            r_ok = await ex_ok.process_one_signal(conn_e, sid_ok, p_ok, now_utc=now_e + timedelta(minutes=1))
+            assert r_ok["status"] == "bought" and cli_ok.buys_sent == 1
+            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()[0] is None
+            assert _ex_a.is_safety_latch_set(conn_e) is None
+
+            await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=20))
+            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()[0] is None
+            latch_poc_frac = _ex_a.is_safety_latch_set(conn_e)
+            assert latch_poc_frac is not None and "venue_terminal_payout_unparseable" in str(latch_poc_frac.get("reason", ""))
+
+            conn_e.execute("DELETE FROM sota_risk_state WHERE key='phase1_safety_latch'")
+            conn_e.execute("UPDATE sota_contracts SET payout_cents=NULL, status='open', closed_utc=NULL WHERE contract_id='770011'")
+            conn_e.commit()
+            cli_ok.poc_payout = 1.82
+            await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=21))
+            row_rep = conn_e.execute("SELECT status, payout_cents, sell_price_cents, profit_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()
+            assert tuple(row_rep) == ("won", 182, 182, 82)
+            assert _ex_a.is_safety_latch_set(conn_e) is None
+
+            # (c) Conflicting whole-cent terminal POC payout (existing 180 vs authoritative POC 182) overwrites payout_cents=182 AND trips latch!
+            conn_e.execute("UPDATE sota_contracts SET payout_cents=180, status='open', closed_utc=NULL WHERE contract_id='770011'")
+            conn_e.commit()
+            cli_ok.poc_payout = 1.82
+            await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=22))
+            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()[0] == 182
+            latch_poc_diff = _ex_a.is_safety_latch_set(conn_e)
+            assert latch_poc_diff is not None and "venue_terminal_payout_differs" in str(latch_poc_diff.get("reason", ""))
+            conn_e.execute("DELETE FROM sota_risk_state WHERE key='phase1_safety_latch'")
+            conn_e.commit()
+
+            # (d) Fractional buy payout (1.818) on valid $1.82 proposal -> stores payout_cents=NULL AND trips venue_buy_payout_unparseable!
+            cli_bf = _BuyTestClient(1.82, poc_payout=1.82, buy_payout=1.818, contract_id_val=770012)
+            ex_ok.client = cli_bf
+            p_bf = dict(pay_base, signal_close_utc="2026-11-30T14:25:00Z")
+            _, sid_bf = _ex_a.enqueue_sota_signal(conn_e, p_bf)
+            r_bf = await ex_ok.process_one_signal(conn_e, sid_bf, p_bf, now_utc=now_e + timedelta(minutes=25))
+            assert r_bf["status"] == "bought"
+            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770012'").fetchone()[0] is None
+            latch_bf = _ex_a.is_safety_latch_set(conn_e)
+            assert latch_bf is not None and "venue_buy_payout_unparseable" in str(latch_bf.get("reason", ""))
+            conn_e.execute("DELETE FROM sota_risk_state WHERE key='phase1_safety_latch'")
+            conn_e.commit()
+            await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=42))
+            assert tuple(conn_e.execute("SELECT status, payout_cents FROM sota_contracts WHERE contract_id='770012'").fetchone()) == ("won", 182)
+            assert _ex_a.is_safety_latch_set(conn_e) is None
+
+            # (e) Conflicting whole-cent buy payout (1.80 vs $1.82 proposal) -> stores 180 AND trips venue_buy_payout_differs!
+            cli_bd = _BuyTestClient(1.82, poc_payout=1.80, buy_payout=1.80, contract_id_val=770013)
+            ex_ok.client = cli_bd
+            p_bd = dict(pay_base, signal_close_utc="2026-11-30T14:45:00Z")
+            _, sid_bd = _ex_a.enqueue_sota_signal(conn_e, p_bd)
+            r_bd = await ex_ok.process_one_signal(conn_e, sid_bd, p_bd, now_utc=now_e + timedelta(minutes=45))
+            assert r_bd["status"] == "bought"
+            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770013'").fetchone()[0] == 180
+            latch_bd = _ex_a.is_safety_latch_set(conn_e)
+            assert latch_bd is not None and "venue_buy_payout_differs" in str(latch_bd.get("reason", ""))
+            conn_e.close()
+
+    asyncio.run(_test_exec_whole_cent_and_poc_repair())
+
+    # 3. HIGH-3 & HIGH-5: Certifier tamper resistance & per-group donor purge isolation!
+    # (a) HIGH-5: Two non-adjacent held-out groups 80 days apart MUST NEVER merge their donor intervals,
+    #     and a circular wrap inside a single group MUST split at the exact negative step!
+    day_s = 86400
+    d_t = np.array([200 * day_s, 201 * day_s, 1 * day_s, 2 * day_s, 80 * day_s, 81 * day_s, 82 * day_s], dtype=np.int64)
+    d_ext = d_t + 900
+    groups_t = [np.array([0, 1, 2, 3], dtype=np.int64), np.array([4, 5, 6], dtype=np.int64)]
+    runs = _cert_a._donor_runs_by_group(np.arange(7, dtype=np.int64), groups_t, d_t, d_ext)
+    assert runs == [
+        (200 * day_s, 201 * day_s + 900),
+        (1 * day_s, 2 * day_s + 900),
+        (80 * day_s, 82 * day_s + 900),
+    ], f"unexpected donor runs: {runs}"
+    # Verify a training row at day 40 (between day 2 and day 80!) is NOT purged!
+    assert not any((lo - 7200) <= 40 * day_s <= (hi + 7200) for lo, hi in runs)
+
+    # (b) HIGH-3 & HIGH-4: _verify_and_recompute_dossier_gates rejects tampered summaries, empty paths, 900s touching cooldown,
+    #     bad strict_certificate, NaN, and wrong SHA-256!
+    prereg_a, prereg_sha_a = _cert_a._build_preregistration()
+    fake_paths = [
+        {
+            "test_groups": [i % 6, (i + 1) % 6],
+            "n": 200,
+            "wr": 0.60,
+            "path_years": 0.25,
+            "path_moved_up_rate": 0.51,
+            "g2_excess_hour_vol": 0.08,
+            "delay_wr": {"4": 0.59, "29": 0.58},
+            "trade_ts": [1700000000 + j * 960 for j in range(200)],
+            "trade_wins": [1 if j < 120 else 0 for j in range(200)],
+        }
+        for i in range(15)
+    ]
+    canon_paths_a = [
+        {"test_groups": p["test_groups"], "moved_up_rate": 0.51, "bycov": {"0.04": {"UP": [200, 0.60]}}}
+        for p in fake_paths
+    ]
+    base_doss: dict[str, Any] = {
+        "schema": _cert_a.SCHEMA,
+        "book_id": _cert_a.BOOK_ID,
+        "verdict": "PASS",
+        "all_5_gates_passed": True,
+        "operating_cov": "0.04",
+        "covs": ["0.04"],
+        "paths": canon_paths_a,
+        "validity": {
+            "VALID": True,
+            "in_session_up_rate_in_band": True,
+            "paths_up_rate_in_tripwire": True,
+            "moved_up_rate": 0.51,
+            "tie_rate": 0.015,
+        },
+        "verdict_goal": {"UP": {"CERTIFIED": True}},
+        "moved_up_rate": 0.51,
+        "tie_rate": 0.015,
+        "preregistration": prereg_a,
+        "preregistration_sha256": prereg_sha_a,
+        "frozen_2025_to_2026_oos": {"n": 150, "wr": 0.60, "ev": 0.08},
+        "G1_cpcv": {
+            "passed": True,
+            "p10_wr": 0.60,
+            "mean_wr": 0.60,
+            "forward_folds": [{"n": 150, "wr": 0.60}, {"n": 150, "wr": 0.58}],
+            "forward_mean_ev": round(0.59 * 1.80 - 1.0, 6),
+            "paths": fake_paths,
+        },
+        "seed_stability_disjoint_30_59": {
+            "passed": True,
+            "paths": [{"n": 200, "wr": 0.60, "d4_wr": 0.59} for _ in range(15)],
+        },
+        "G3_entry_delay": {
+            "freshness_union": {"fresh_quote_le2s": {"n": 100, "wr": 0.58}, "fresh_midchg_le2s": {"n": 100, "wr": 0.58}},
+        },
+        "G4_sign_null": {
+            "passed": True,
+            "shifts": [
+                {"week_shift": s, "paths_counted": 15, "paths_clear_0541": 0, "p10_wr": 0.49, "n_fit_min": 60500, "n_fit_max": 61000}
+                for s in _cert_a.NULL_WEEK_SHIFTS
+            ],
+        },
+    }
+    # Valid synthetic dossier passes full recomputation!
+    recomp_ok = _cert_a._verify_and_recompute_dossier_gates(base_doss, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    assert recomp_ok["strict_cert_status"] == "certified" and abs(recomp_ok["p10_wr"] - 0.60) < 1e-9
+    # Tamper 1: empty G1 paths with forged p10_wr=0.99 MUST fail!
+    t1 = json.loads(json.dumps(base_doss))
+    t1["G1_cpcv"]["paths"] = []
+    t1["G1_cpcv"]["p10_wr"] = 0.99
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t1, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 2: G5-only failure! Raw WR=0.55 (110/200) clears G1 (>=0.541), strict_certificate, G2, G3, G4, but FAILS G5 at R=1.80!
+    t2 = json.loads(json.dumps(base_doss))
+    for p_rec, cp_rec in zip(t2["G1_cpcv"]["paths"], t2["paths"]):
+        p_rec["trade_wins"] = [1 if j < 110 else 0 for j in range(200)]
+        p_rec["wr"] = 0.55
+        cp_rec["bycov"]["0.04"]["UP"] = [200, 0.55]
+    t2["G1_cpcv"]["p10_wr"] = 0.55
+    t2["G1_cpcv"]["mean_wr"] = 0.55
+    try:
+        _cert_a._verify_and_recompute_dossier_gates(t2, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+        raise AssertionError("expected G5 failure at WR=0.55 / R=1.80")
+    except SotaBookError as g5_exc:
+        assert "G5 payout predicate failed" in str(g5_exc), f"unexpected error: {g5_exc}"
+    # Tamper 3: unreadable strict_certificate (missing canonical paths) MUST fail!
+    t3 = json.loads(json.dumps(base_doss))
+    t3["paths"] = []
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t3, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 4: non-finite float NaN AND string "NaN" MUST BOTH fail!
+    t4 = json.loads(json.dumps(base_doss))
+    t4["G1_cpcv"]["p10_wr"] = float("nan")
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t4, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    t4s = json.loads(json.dumps(base_doss))
+    t4s["G1_cpcv"]["forward_mean_ev"] = "NaN"
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t4s, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 5: touching 900s cooldown gap (< 960s) in trade_ts MUST fail!
+    t5 = json.loads(json.dumps(base_doss))
+    t5["G1_cpcv"]["paths"][0]["trade_ts"][1] = t5["G1_cpcv"]["paths"][0]["trade_ts"][0] + 900
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t5, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 6: duplicate G4 week_shift + negative p10_wr MUST fail!
+    t6_g4 = json.loads(json.dumps(base_doss))
+    t6_g4["G4_sign_null"]["shifts"] = [
+        {"week_shift": 3, "paths_counted": 15, "paths_clear_0541": 0, "p10_wr": -1.0, "n_fit_min": 60500, "n_fit_max": 61000}
+        for _ in _cert_a.NULL_WEEK_SHIFTS
+    ]
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t6_g4, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 7: forged G3 freshness support (n=0, wr=3.0) MUST fail!
+    t7_g3 = json.loads(json.dumps(base_doss))
+    t7_g3["G3_entry_delay"]["freshness_union"]["fresh_quote_le2s"] = {"n": 0, "wr": 3.0}
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t7_g3, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 8: top-level canonical paths disagrees with raw G1_cpcv.paths MUST fail!
+    t8_cp = json.loads(json.dumps(base_doss))
+    t8_cp["paths"][0]["bycov"]["0.04"]["UP"] = [200, 0.65]
+    _expect_raises(SotaBookError, _cert_a._verify_and_recompute_dossier_gates, t8_cp, preregistration=prereg_a, expected_prereg_sha=prereg_sha_a)
+    # Tamper 9: wrong OR missing expected_dossier_sha256 in freeze_from_verified_dossier MUST fail before touching ticks!
+    with tempfile.TemporaryDirectory() as td_c:
+        dp = Path(td_c) / "doss.json"
+        dp.write_text(json.dumps(base_doss), encoding="utf-8")
+        for bad_sha in ("0" * 64, ""):
+            _expect_raises(
+                SotaBookError, _cert_a.freeze_from_verified_dossier,
+                dp, audnzd_ticks_path=Path(td_c) / "nonexistent.parquet", expected_dossier_sha256=bad_sha,
+            )
+
+    # 4. MEDIUM-3: Real async run_integrated_vps_loop in 5-book mode testing:
+    #    (a) 30-day stale persisted AUDNZD_ticks.parquet clamps history repair forward_floor strictly to 5-day max_scan_floor!
+    #    (b) AUDNZD-only MarketIsClosed isolates AUDNZD (logs optional_pair_market_closed & optional_pair_scoring_skipped)
+    #        while keeping all 7 MAJORS (4 USDJPY books) live with ZERO market_closed_standby_entered!
+    with tempfile.TemporaryDirectory() as td_m3:
+        root3 = Path(td_m3)
+        f_home3 = root3 / "home"
+        f_home3.mkdir()
+        f_repo3 = root3 / "repo"
+        _sh_a.copytree(repo_real / "books", f_repo3 / "books")
+        (f_repo3 / "deriv_data" / "runtime").mkdir(parents=True)
+        v_root3 = f_repo3 / "deriv_data" / "runtime" / "rolling_vintages"
+        log3 = f_repo3 / "logs" / "sota_runtime"
+        log3.mkdir(parents=True)
+        tick3 = f_repo3 / "deriv_data" / "sota_ticks_1s"
+        tick3.mkdir(parents=True)
+        acct3 = "DMO33445566"
+        rcpt3 = f_home3 / "rcpt.json"
+        rcpt3.write_text(json.dumps({
+            "schema": "sota-credential-isolation-receipt/v1",
+            "account_id": acct3, "account_mode": "demo", "legacy_credentials_revoked": True,
+            "attested_by": "test", "attested_utc": "2026-11-20T00:00:00Z",
+        }), encoding="utf-8")
+
+        # Stage rolling vintage + 3book/4book cutoffs + AUDNZD anchor + 5book activation (using Fri 2026-11-27 NY timestamps!)
+        t_now3 = int(datetime(2026, 11, 27, 15, 0, 5, tzinfo=timezone.utc).timestamp())
+        t_c3 = int(datetime(2026, 11, 27, 13, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c4 = int(datetime(2026, 11, 27, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        pol3 = _srr_a.load_rolling_policy(bid4, repo_root=f_repo3, allow_demo_canary=True)
+        tr3 = _stage_test_rolling_vintage(v_root3 / bid4, pol3, sched_ep=t_c3, pub_ep=t_c3 + 30, seed=7, trusted_root=f_repo3)
+        q_db3 = f_repo3 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        c3 = _create_bound_v3_test_db(q_db3, acct3)
+        _srr_a.verify_and_update_rolling_watermark(c3, book_id=bid4, policy_content_id=pol3.content_id, transitions=[tr3], now_epoch=t_c3 + 60, persist=True)
+        c3.commit()
+        c3.close()
+        orig_unow3 = _ex_a.utc_now
+        orig_tm_seed = _tm_a.time
+        try:
+            _ex_a.utc_now = lambda: datetime.fromtimestamp(t_now3 - 60, tz=timezone.utc)  # type: ignore[assignment]
+            _tm_a.time = lambda: float(t_now3 - 60)  # type: ignore[assignment]
+            _ex_a.seal_3book_cohort_cutoff(queue_db=q_db3, account_id=acct3, account_mode="demo", cutoff_utc="2026-11-27T13:00:00Z", reason="c3", receipt_path=rcpt3, pw_home=f_home3)
+            _ex_a.seal_4book_cohort_cutoff(queue_db=q_db3, account_id=acct3, account_mode="demo", cutoff_utc="2026-11-27T14:00:00Z", reason="c4", receipt_path=rcpt3, pw_home=f_home3)
+            _ex_a.register_cohort_anchor(queue_db=q_db3, account_id=acct3, account_mode="demo", book_id=bid5, cohort_start_utc="2026-11-27T14:05:00Z", venue_time_epoch=t_c4, receipt_path=rcpt3, repo_root=f_repo3, pw_home=f_home3)
+            sm3_path = root3 / "sm3.json"
+            sm3_props = [
+                {
+                    "book_id": b_i,
+                    "pair": "AUDNZD" if b_i == bid5 else "USDJPY",
+                    "horizon_minutes": 15 if "m15" in b_i else (30 if "m30" in b_i else 60),
+                    "side": "UP",
+                    "ask": 1.0,
+                    "payout": 1.82,
+                    "payout_whole_cents_ok": True,
+                    "gate_passed_at_floor": True,
+                    "smoke_passed": True,
+                }
+                for b_i in _ex_a.PHASE1_5BOOK_ORDERED_BOOK_IDS
+            ]
+            sm3_path.write_text(json.dumps({
+                "schema": "deriv-sota-vps-preflight/v1", "captured_utc": "2026-11-27T14:30:00Z",
+                "account_mode": "demo", "reconciliation_only": False, "passed": True,
+                "checks": [
+                    {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex_a.redact_account_id(acct3), "book_ids": list(_ex_a.PHASE1_5BOOK_ORDERED_BOOK_IDS)},
+                    {"check": "network_proposal_smoke", "passed": True, "proposals": sm3_props},
+                ],
+            }), encoding="utf-8")
+            _ex_a.record_5book_activation(queue_db=q_db3, account_id=acct3, account_mode="demo", smoke_receipt_path=sm3_path, receipt_path=rcpt3, repo_root=f_repo3, pw_home=f_home3, now_epoch=t_now3 - 30)
+        finally:
+            _ex_a.utc_now = orig_unow3  # type: ignore[assignment]
+            _tm_a.time = orig_tm_seed  # type: ignore[assignment]
+
+        # Seed fresh ticks for all 7 MAJORS (up to t_now3 - 30) and a 30-DAY STALE shard for AUDNZD!
+        fresh_ep = np.arange(t_now3 - 1700 * 60, t_now3 - 30, 60, dtype=np.int64)
+        for idx_m, p_m in enumerate(_ex_a.MAJORS):
+            _pq_a.write_table(_pa_a.table({"epoch": fresh_ep, "price": np.full(len(fresh_ep), 1.1 + 0.01 * idx_m, dtype=np.float64)}), tick3 / f"{p_m}_ticks.parquet")
+        stale_ep = np.arange(t_now3 - 30 * 86400, t_now3 - 30 * 86400 + 600, 60, dtype=np.int64)
+        _pq_a.write_table(_pa_a.table({"epoch": stale_ep, "price": np.full(len(stale_ep), 1.09, dtype=np.float64)}), tick3 / "AUDNZD_ticks.parquet")
+
+        hist_starts: list[tuple[str, int]] = []
+        pub_opens = [0]
+        sub_counts: dict[str, int] = {}
+
+        class _M3PubWS:
+            def __init__(
+                self,
+                close_audnzd: bool,
+                midstream_close_audnzd: bool = False,
+                flood_eurusd_on_reopen: bool = False,
+            ) -> None:
+                self.close_audnzd = close_audnzd
+                self.midstream_close_audnzd = midstream_close_audnzd
+                self.flood_eurusd_on_reopen = flood_eurusd_on_reopen
+                self.eurusd_ticks_pushed = 0
+                self.inbox: asyncio.Queue[str] = asyncio.Queue()
+                self.sub_syms: set[str] = set()
+                self.midstream_sent = False
+
+            async def send(self, text: str) -> None:
+                req = json.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    sym = req["ticks"]
+                    sub_counts[sym] = sub_counts.get(sym, 0) + 1
+                    if self.close_audnzd and sym == "frxAUDNZD":
+                        await self.inbox.put(json.dumps({
+                            "req_id": rid,
+                            "error": {"code": "MarketIsClosed", "message": "This market is presently closed."},
+                        }))
+                        return
+                    self.sub_syms.add(sym)
+                    sub_id = f"sub-{sym}-{sub_counts[sym]}"
+                    await self.inbox.put(json.dumps({
+                        "req_id": rid, "subscription": {"id": sub_id},
+                        "tick": {"epoch": t_now3, "quote": 150.0 if sym == "frxUSDJPY" else 1.10},
+                    }))
+                elif "ticks_history" in req:
+                    sym = req["ticks_history"]
+                    st_q = int(req["start"])
+                    en_q = int(req["end"])
+                    hist_starts.append((sym, st_q))
+                    if sym == "frxAUDNZD":
+                        ts_ret = list(range(max(st_q, en_q - 999), en_q + 1, 60))
+                        # During background AUDNZD reopen (2nd sub), flood 900 EURUSD live ticks per page (>4096 across 6 pages!)
+                        # to prove background repair NEVER blocks draining MAJORS or overflows EURUSD's 4096-tick queue!
+                        if self.flood_eurusd_on_reopen and sub_counts.get("frxAUDNZD", 0) >= 2:
+                            eur_sub_id = "sub-frxEURUSD-1"
+                            for fi in range(900):
+                                self.eurusd_ticks_pushed += 1
+                                await self.inbox.put(json.dumps({
+                                    "subscription": {"id": eur_sub_id},
+                                    "tick": {"epoch": t_now3 + (self.eurusd_ticks_pushed % 50), "quote": 1.10 + 1e-5 * (fi % 10)},
+                                }))
+                    else:
+                        ts_ret = [en_q]
+                    await self.inbox.put(json.dumps({
+                        "req_id": rid, "history": {"times": ts_ret, "prices": [1.10] * len(ts_ret)},
+                    }))
+
+            async def recv(self) -> str:
+                return await self.inbox.get()
+
+            async def close(self) -> None:
+                return None
+
+        class _M3AuthWS:
+            def __init__(self) -> None:
+                self.inbox: asyncio.Queue[str] = asyncio.Queue()
+
+            async def send(self, text: str) -> None:
+                req = json.loads(text)
+                rid = req["req_id"]
+                if "balance" in req:
+                    await self.inbox.put(json.dumps({"req_id": rid, "balance": {"loginid": acct3, "currency": "USD"}}))
+                elif "time" in req:
+                    await self.inbox.put(json.dumps({"req_id": rid, "time": t_now3}))
+                elif "proposal_open_contract" in req:
+                    await self.inbox.put(json.dumps({
+                        "req_id": rid,
+                        "proposal_open_contract": {
+                            "contract_id": req["contract_id"],
+                            "is_sold": 1,
+                            "status": "won",
+                            "buy_price": 1.0,
+                            "payout": 1.82,
+                            "sell_price": 1.82,
+                            "profit": 0.82,
+                            "date_start": t_now3 - 10,
+                            "date_expiry": t_now3 + 890,
+                            "underlying": "frxAUDNZD",
+                            "contract_type": "CALL",
+                        },
+                    }))
+                else:
+                    await self.inbox.put(json.dumps({"req_id": rid, "ping": "pong"}))
+
+            async def recv(self) -> str:
+                return await self.inbox.get()
+
+            async def close(self) -> None:
+                return None
+
+        def _run_m3_case(
+            close_audnzd: bool,
+            *,
+            midstream_close_audnzd: bool = False,
+            flood_eurusd_on_reopen: bool = False,
+            hist_spacing_s: float = 0.0,
+            dur_s: float = 0.4,
+        ) -> tuple[list[dict[str, Any]], int]:
+            hist_starts.clear()
+            pub_opens[0] = 0
+            sub_counts.clear()
+            active_pub_ws: list[_M3PubWS] = []
+            log_sub3 = log3 / "sota_executor_demo"
+            if log_sub3.exists():
+                _sh_a.rmtree(log_sub3)
+            orig_cls3 = _ex_a.SotaDerivAsyncClient
+
+            class _InjM3(orig_cls3):
+                def __init__(self, url: str = _ex_a.PUBLIC_WS_URL, **kw: Any) -> None:
+                    is_pub = (url == _ex_a.PUBLIC_WS_URL)
+                    if is_pub:
+                        def _open_pub(_u: str) -> _M3PubWS:
+                            pub_opens[0] += 1
+                            ws_p = _M3PubWS(
+                                close_audnzd,
+                                midstream_close_audnzd=midstream_close_audnzd,
+                                flood_eurusd_on_reopen=flood_eurusd_on_reopen,
+                            )
+                            active_pub_ws.append(ws_p)
+                            return ws_p
+                        kw["ws_opener"] = _open_pub
+                    else:
+                        kw["ws_opener"] = lambda _u: _M3AuthWS()
+                    super().__init__(url=url, **kw)
+
+            args3 = _ex_a.build_parser().parse_args([
+                "--run", "--phase1-policy", "--require-explicit-book-ids", "--enforce-5book-cutover",
+                "--account-mode", "demo", "--book-ids", ",".join(_ex_a.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+                "--rolling-vintage-dir", str(v_root3),
+                "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+                "--tick-feed-mode", "integrated", "--tick-store-dir", str(tick3),
+                "--stake", "1.0", "--queue-db", str(q_db3), "--log-dir", str(log3),
+                "--credential-isolation-receipt", str(rcpt3), "--duration-seconds", str(dur_s),
+            ])
+            clock3 = [float(t_now3)]
+
+            def _tick_clock3() -> float:
+                clock3[0] += 15.0
+                if (
+                    midstream_close_audnzd
+                    and active_pub_ws
+                    and not active_pub_ws[0].midstream_sent
+                    and len(active_pub_ws[0].sub_syms) == 8
+                ):
+                    active_pub_ws[0].midstream_sent = True
+                    ws_tgt = active_pub_ws[0]
+                    def _inject_midstream() -> None:
+                        if flood_eurusd_on_reopen:
+                            clock3[0] += 6000.0  # Simulate 100m outage so reopen fetches >=6 paced pages!
+                        ws_tgt.inbox.put_nowait(json.dumps({
+                            "subscription": {"id": "sub-frxAUDNZD-1"},
+                            "error": {"code": "MarketIsClosed", "message": "This market is presently closed."},
+                        }))
+
+                    asyncio.get_running_loop().call_later(0.45 if hist_spacing_s > 0 else 0.15, _inject_midstream)
+                return clock3[0]
+
+            orig_t3 = _tm_a.time
+            orig_a3 = {
+                "SotaDerivAsyncClient": _ex_a.SotaDerivAsyncClient,
+                "request_authenticated_ws_url": _ex_a.request_authenticated_ws_url,
+                "assert_non_us_deriv_host": _ex_a.assert_non_us_deriv_host,
+                "canonical_pw_home": _ex_a.canonical_pw_home,
+                "canonical_sota_queue_path": _ex_a.canonical_sota_queue_path,
+                "canonical_rolling_vintage_root": _ex_a.canonical_rolling_vintage_root,
+                "LEXICAL_REPO_ROOT": _ex_a.LEXICAL_REPO_ROOT,
+                "HISTORY_REQUEST_SPACING_S": _ex_a.HISTORY_REQUEST_SPACING_S,
+                "LOOP_SLEEP_S": _ex_a.LOOP_SLEEP_S,
+                "MARKET_CLOSED_FALLBACK_PROBE_S": _ex_a.MARKET_CLOSED_FALLBACK_PROBE_S,
+            }
+            orig_e3 = {k: _os_a.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+            try:
+                _os_a.environ["DERIV_ACCOUNT_ID"] = acct3
+                _os_a.environ["DERIV_APP_ID"] = "1089"
+                _os_a.environ["DERIV_PAT"] = "dummy-pat"
+                _tm_a.time = _tick_clock3  # type: ignore[assignment]
+                _ex_a.SotaDerivAsyncClient = _InjM3  # type: ignore[misc]
+                _ex_a.request_authenticated_ws_url = lambda _e, _m, timeout=10.0: ("wss://api.derivws.com/trading/v1/options/ws/demo?otp=t", "options_otp")  # type: ignore[assignment]
+                _ex_a.assert_non_us_deriv_host = lambda *a, **kw: None  # type: ignore[assignment]
+                _ex_a.canonical_pw_home = lambda: f_home3  # type: ignore[assignment]
+                _ex_a.canonical_sota_queue_path = lambda _m, repo_root=None: q_db3  # type: ignore[assignment]
+                _ex_a.canonical_rolling_vintage_root = lambda repo_root=None: v_root3  # type: ignore[assignment]
+                _ex_a.LEXICAL_REPO_ROOT = f_repo3  # type: ignore[misc]
+                _ex_a.HISTORY_REQUEST_SPACING_S = hist_spacing_s  # type: ignore[misc]
+                _ex_a.LOOP_SLEEP_S = 0.02  # type: ignore[misc]
+                _ex_a.MARKET_CLOSED_FALLBACK_PROBE_S = 10.0  # type: ignore[misc]
+                rc3 = asyncio.run(_ex_a.run_integrated_vps_loop(args3))
+                assert rc3 == 0
+            finally:
+                _tm_a.time = orig_t3  # type: ignore[assignment]
+                for k3, v3 in orig_a3.items():
+                    setattr(_ex_a, k3, v3)
+                for k3, v3 in orig_e3.items():
+                    if v3 is None:
+                        _os_a.environ.pop(k3, None)
+                    else:
+                        _os_a.environ[k3] = v3
+            evs_out: list[dict[str, Any]] = []
+            for jf in sorted((log3 / "sota_executor_demo").glob("*.jsonl")):
+                evs_out.extend(json.loads(line) for line in jf.read_text(encoding="utf-8").splitlines() if line.strip())
+            pushed_eur = sum(w.eurusd_ticks_pushed for w in active_pub_ws)
+            return evs_out, pushed_eur
+
+        # Case (a): AUDNZD-only MarketIsClosed -> MAJORS keep running, ZERO market_closed_standby, optional_pair_market_closed logged!
+        ev_closed, _ = _run_m3_case(close_audnzd=True)
+        ev_names_c = [e.get("event") for e in ev_closed]
+        assert "optional_pair_market_closed" in ev_names_c, f"missing optional_pair_market_closed: {ev_names_c}"
+        assert "market_closed_standby" not in ev_names_c, f"MAJORS falsely entered standby on AUDNZD-only closure: {ev_names_c}"
+        assert "optional_pair_scoring_skipped" in ev_names_c, f"expected AUDNZD scoring skip: {ev_names_c}"
+
+        # Case (b): Stale 30-day AUDNZD shard with open feed -> EVERY frxAUDNZD ticks_history start MUST be >= t_now3 - 5*86400 (5-day clamp)!
+        _run_m3_case(close_audnzd=False)
+        an_starts = [st for sym, st in hist_starts if sym == "frxAUDNZD"]
+        assert an_starts, "expected frxAUDNZD repair ticks_history requests"
+        assert min(an_starts) >= (t_now3 - 5 * 86400), f"stale shard scanned past 5d clamp: min_start={min(an_starts)} vs floor={t_now3 - 5*86400}"
+
+        # Case (c): Real integrated startup reconciliation of a post-activation (> activated_utc) open 5-book AUDNZD contract +
+        #           mid-stream AUDNZD MarketIsClosed + slow paced background reopen while flooding >4,500 EURUSD live ticks!
+        #           Proves ZERO EURUSD overflow, ZERO pub_client restart (pub_opens==1), and clean in-place AUDNZD reopen!
+        c3_open = _sq_a.connect(str(q_db3))
+        t_open_p5 = t_now3 - 10  # strictly AFTER activation at t_now3 - 30!
+        t_open_iso = datetime.fromtimestamp(t_open_p5, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_open_exp = datetime.fromtimestamp(t_open_p5 + 900, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pay_open_p5 = json.dumps({
+            "book_id": bid5, "pair": "AUDNZD", "horizon_minutes": 15, "side": "UP",
+            "contract_family": "risefall", "signal_close_utc": t_open_iso,
+            "book_content_id": an_book.content_id, "portfolio_mode": "5book",
+        }, sort_keys=True)
+        c3_open.execute(
+            """
+            INSERT INTO sota_signals (
+                signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                status, reason, contract_id, proposal_id, created_utc, updated_utc
+            ) VALUES ('sig-m3-open-p5', ?, 'AUDNZD', 15, 'UP', 'wall', 0, ?, ?, 0.62, ?, 'bought', 'buy_confirmed', 'c5-open-restart', 'p5', ?, ?)
+            """,
+            (bid5, t_open_iso, float(an_book.effective_floor("UP")), pay_open_p5, t_open_iso, t_open_iso),
+        )
+        c3_open.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c5-open-restart', 'sig-m3-open-p5', ?, ?, ?, 'demo', 'AUDNZD', 15, 'UP', 'risefall', 0, 0,
+                      100, 182, 0, 0, 1, ?, NULL, NULL, 'frxAUDNZD', 'CALL', ?, 'open',
+                      'p5', ?, 'rh', ?, NULL, ?)
+            """,
+            (bid5, an_book.content_id, acct3, t_open_p5, t_open_iso, t_open_exp, t_open_iso, t_open_iso),
+        )
+        c3_open.commit()
+        c3_open.close()
+
+        # Seed AUDNZD ending 6,000s behind t_now3 so background reopen executes >= 6 paced history pages!
+        gap_ep = np.arange(t_now3 - 1700 * 60 - 6000, t_now3 - 6000, 60, dtype=np.int64)
+        _pq_a.write_table(_pa_a.table({"epoch": gap_ep, "price": np.full(len(gap_ep), 1.09, dtype=np.float64)}), tick3 / "AUDNZD_ticks.parquet")
+        ev_mid, eur_pushed = _run_m3_case(
+            close_audnzd=False, midstream_close_audnzd=True, flood_eurusd_on_reopen=True, hist_spacing_s=0.04, dur_s=1.8
+        )
+        ev_names_m = [e.get("event") for e in ev_mid]
+        assert eur_pushed >= 4500, f"expected >=4500 EURUSD live ticks flooded during AUDNZD background reopen, got {eur_pushed}"
+        assert any(e.get("event") == "optional_pair_market_closed" and e.get("source") == "public_tick_closed" for e in ev_mid), f"missing midstream optional_pair_market_closed: {ev_mid}"
+        assert any(e.get("event") == "optional_pair_reopened" and e.get("pair") == "AUDNZD" for e in ev_mid), f"missing in-place optional_pair_reopened: {ev_mid}"
+        assert "market_closed_standby" not in ev_names_m, f"MAJORS falsely entered standby on mid-stream AUDNZD close: {ev_names_m}"
+        assert pub_opens[0] == 1, f"expected ZERO pub_client restarts during in-place AUDNZD reopen, got pub_opens={pub_opens[0]}"
+        for p_maj in _ex_a.MAJORS:
+            sym_maj = _ex_a.SOTA_DERIV_SYMBOLS[p_maj]
+            assert sub_counts.get(sym_maj) == 1, f"MAJOR {sym_maj} was resubscribed unexpectedly: {sub_counts}"
+        assert sub_counts.get("frxAUDNZD") == 2, f"expected frxAUDNZD initial + 1 in-place reopen, got {sub_counts}"
+        # Verify real integrated executor startup reconciled the post-activation open 5-book AUDNZD contract cleanly!
+        c3_chk = _sq_a.connect(str(q_db3))
+        rec_row = c3_chk.execute(
+            "SELECT status, payout_cents, sell_price_cents, profit_cents FROM sota_contracts WHERE contract_id='c5-open-restart'"
+        ).fetchone()
+        c3_chk.close()
+        assert tuple(rec_row) == ("won", 182, 182, 82), f"post-activation open 5-book contract not reconciled: {rec_row}"
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -8794,6 +10667,8 @@ def main() -> int:
         test_rolling_4book_cutover_config_and_preflight,
         test_rolling_refitter_downloader_and_4book_g6_mvt_e2e,
         test_weekend_market_closed_standby_and_reopen,
+        test_audnzd_5book_cutover_config_preflight_and_mvt,
+        test_audnzd_5book_adversarial_hardening,
     ]
     for fn in tests:
         fn()

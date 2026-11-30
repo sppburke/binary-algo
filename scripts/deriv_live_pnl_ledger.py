@@ -33,6 +33,7 @@ import numpy as np
 from scipy.stats import beta as scipy_beta, t as scipy_t
 
 from deriv_runtime_core_v2 import SOTA_DERIV_SYMBOLS, contract_type_for, is_valid_demo_account_id
+from sota_book_runtime import compute_sota_content_id_from_buffers
 from sota_rolling_runtime import (
     DEFAULT_ROLLING_VINTAGE_DIR_REL,
     ROLLING_BOOK_MODE,
@@ -57,6 +58,13 @@ POLICY_SPRT_ALPHA_EV = 0.05
 POLICY_SPRT_BETA_EV = 0.20
 POLICY_SPRT_P0_EV = 1.0 / 1.78
 POLICY_SPRT_H1_WR = 0.625
+POLICY_SPRT_H1_WR_BY_BOOK: dict[str, float] = {
+    "USDJPY.sota_ens5_m30_up.v1": 0.625,
+    "USDJPY.sota_stack05_m30_up.v1": 0.625,
+    "USDJPY.sota_ens5_m15_up.v1": 0.625,
+    "USDJPY.sota_roll14d_m60_up.v1": 0.625,
+    "AUDNZD.sota_ens30_m15_up.v1": 0.590,
+}
 _VALID_BOOK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _REQUIRED_CONTRACT_COLS = frozenset({
     "contract_id", "signal_id", "book_id", "pair", "horizon_minutes", "side",
@@ -127,8 +135,12 @@ _SAFE_MVT_REASON_CODES = frozenset({
     "rolling_vintage_window_violation",
     "rolling_watermark_sequence_not_covered",
     "payout_below_min_floor",
+    "venue_start_precedes_signal_close",
+    "invalid_sprt_quote_null_vs_h1",
     "invalid_3book_cohort_cutoff",
     "missing_or_invalid_3book_cohort_cutoff",
+    "invalid_4book_cohort_cutoff",
+    "missing_or_invalid_4book_cohort_cutoff",
 })
 _KNOWN_ROLLING_BOOK_IDS = frozenset({"USDJPY.sota_roll14d_m60_up.v1"})
 DEFAULT_PHASE1_PORTFOLIO_BOOKS = (
@@ -141,6 +153,13 @@ DEFAULT_PHASE1_4BOOK_PORTFOLIO_BOOKS = (
     "USDJPY.sota_stack05_m30_up.v1",
     "USDJPY.sota_ens5_m15_up.v1",
     "USDJPY.sota_roll14d_m60_up.v1",
+)
+DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS = (
+    "USDJPY.sota_ens5_m30_up.v1",
+    "USDJPY.sota_stack05_m30_up.v1",
+    "USDJPY.sota_ens5_m15_up.v1",
+    "USDJPY.sota_roll14d_m60_up.v1",
+    "AUDNZD.sota_ens30_m15_up.v1",
 )
 DEFAULT_MIN_PAYOUT_BY_HORIZON = {15: 1.76, 30: 1.78, 60: 1.78}
 _ALLOWED_LOG_EVENTS = frozenset({
@@ -224,12 +243,79 @@ def _load_registered_books(repo_root: Path | None) -> dict[str, dict[str, Any]]:
                     bid = str(b["id"])
                     ent = dict(b)
                     ent["_book_mode"] = "static"
-                    man_path = repo_root / "books" / bid / f"{bid}.manifest.json"
-                    strat_path = repo_root / "books" / bid / f"{bid}_strategy.json"
-                    if man_path.is_file():
-                        ent["_manifest"] = json.loads(man_path.read_text(encoding="utf-8"))
-                    if strat_path.is_file():
-                        ent["_strategy"] = json.loads(strat_path.read_text(encoding="utf-8"))
+                    book_dir = repo_root / "books" / bid
+                    man_path = book_dir / f"{bid}.manifest.json"
+                    strat_name = f"{bid}_strategy.json"
+                    strat_path = book_dir / strat_name
+                    if not (man_path.is_file() and strat_path.is_file()) or man_path.is_symlink() or strat_path.is_symlink():
+                        # Fail closed: never register a static book whose manifest or strategy metadata is missing or symlinked!
+                        continue
+                    man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+                    if not isinstance(man_obj, dict):
+                        continue
+                    # Cryptographically verify manifest content_id + EVERY declared artifact's exact bytes & SHA-256!
+                    want_book_cid = str(b["content_id"])
+                    if man_obj.get("content_id") != want_book_cid:
+                        continue
+                    arts = man_obj.get("artifacts")
+                    if not isinstance(arts, list) or not arts:
+                        continue
+                    art_buffers: list[tuple[str, bytes]] = []
+                    strat_bytes: bytes | None = None
+                    arts_ok = True
+                    seen_art_names: set[str] = set()
+                    for a_rec in arts:
+                        if not isinstance(a_rec, dict):
+                            arts_ok = False
+                            break
+                        fn = a_rec.get("file")
+                        exp_b = a_rec.get("bytes")
+                        exp_sha = a_rec.get("sha256")
+                        if (
+                            type(fn) is not str
+                            or not fn
+                            or Path(fn).name != fn
+                            or fn in seen_art_names
+                            or type(exp_b) is not int
+                            or exp_b <= 0
+                            or type(exp_sha) is not str
+                            or len(exp_sha) != 64
+                            or any(c not in "0123456789abcdef" for c in exp_sha)
+                        ):
+                            arts_ok = False
+                            break
+                        seen_art_names.add(fn)
+                        a_path = book_dir / fn
+                        if not a_path.is_file() or a_path.is_symlink():
+                            arts_ok = False
+                            break
+                        raw_a = a_path.read_bytes()
+                        if len(raw_a) != exp_b or hashlib.sha256(raw_a).hexdigest() != exp_sha:
+                            arts_ok = False
+                            break
+                        art_buffers.append((fn, raw_a))
+                        if fn == strat_name:
+                            strat_bytes = raw_a
+                    if not arts_ok or strat_bytes is None:
+                        continue
+                    if compute_sota_content_id_from_buffers(art_buffers) != want_book_cid:
+                        continue
+                    strat_obj = json.loads(strat_bytes.decode("utf-8"))
+                    if not isinstance(strat_obj, dict):
+                        continue
+                    raw_min_pr = strat_obj.get("min_payout_ratio")
+                    if (
+                        strat_obj.get("book_id") != bid
+                        or str(strat_obj.get("pair") or "").upper() != str(ent.get("pair") or "").upper()
+                        or strat_obj.get("horizon_minutes") != ent.get("horizon_minutes")
+                        or type(raw_min_pr) not in (int, float)
+                        or not math.isfinite(float(raw_min_pr))
+                        or float(raw_min_pr) <= 1.0
+                    ):
+                        # Fail closed: present but empty/incomplete/tampered strategy metadata must NEVER disable floor checks!
+                        continue
+                    ent["_manifest"] = man_obj
+                    ent["_strategy"] = strat_obj
                     out[bid] = ent
         except Exception:
             return {}
@@ -256,6 +342,24 @@ def _load_registered_books(repo_root: Path | None) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _is_indexed_or_audnzd_static_book(bid: str, repo_root: Path | None) -> bool:
+    """Return True if bid is an AUDNZD book or appears in books/SOTA_INDEX.json (so corrupt sidecars NEVER bypass G6 floors)."""
+    if str(bid).upper().startswith("AUDNZD."):
+        return True
+    if repo_root is None:
+        return False
+    if (repo_root / "books" / bid).is_dir():
+        return True
+    idx_path = repo_root / "books" / "SOTA_INDEX.json"
+    if idx_path.is_file():
+        try:
+            obj = json.loads(idx_path.read_text(encoding="utf-8"))
+            return any(isinstance(b, dict) and str(b.get("id") or "") == bid for b in (obj.get("books") or []))
+        except Exception:
+            return False
+    return False
+
+
 def _is_known_rolling_book_id(bid: str, registered_books: dict[str, dict[str, Any]]) -> bool:
     """Return True for any rolling-refit book, even when repo_root=None or registry metadata is unavailable."""
     reg_ent = registered_books.get(bid)
@@ -271,16 +375,17 @@ def _is_known_rolling_book_id(bid: str, registered_books: dict[str, dict[str, An
     return False
 
 
-def _validate_3book_cutoff_obj(
+def _validate_cohort_cutoff_obj(
     cut_obj: Any,
     *,
+    expected_schema: str,
     expected_account_id: str,
     now_epoch: int | None = None,
 ) -> tuple[int, str] | None:
-    """Strictly validate typed phase1_3book_cohort_cutoff (schema, account_id, reason, cutoff_utc, cutoff <= sealed_utc <= now)."""
+    """Strictly validate typed cohort cutoff record (schema, account_id, reason, cutoff_utc, cutoff <= sealed_utc <= now)."""
     if not isinstance(cut_obj, dict):
         return None
-    if cut_obj.get("schema") != "sota-3book-cohort-cutoff/v1":
+    if cut_obj.get("schema") != expected_schema:
         return None
     if not expected_account_id or cut_obj.get("account_id") != expected_account_id:
         return None
@@ -299,9 +404,39 @@ def _validate_3book_cutoff_obj(
     if cut_ep > sealed_ep:
         return None
     ref_now = int(datetime.now(timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
-    if sealed_ep > ref_now + 60 or cut_ep > ref_now + 60:
+    if sealed_ep > ref_now or cut_ep > ref_now:
         return None
     return cut_ep, datetime.fromtimestamp(cut_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_3book_cutoff_obj(
+    cut_obj: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> tuple[int, str] | None:
+    """Strictly validate typed phase1_3book_cohort_cutoff (schema, account_id, reason, cutoff_utc, cutoff <= sealed_utc <= now)."""
+    return _validate_cohort_cutoff_obj(
+        cut_obj,
+        expected_schema="sota-3book-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
+
+
+def _validate_4book_cutoff_obj(
+    cut_obj: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> tuple[int, str] | None:
+    """Strictly validate typed phase1_4book_cohort_cutoff (schema, account_id, reason, cutoff_utc, cutoff <= sealed_utc <= now)."""
+    return _validate_cohort_cutoff_obj(
+        cut_obj,
+        expected_schema="sota-4book-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
 
 
 def _bootstrap_ci95_float(values: np.ndarray, n_boot: int = 5000, seed: int = 7) -> tuple[float, float]:
@@ -895,7 +1030,7 @@ def _summarize_settled_queue_impl(
             (reg_ent and reg_ent.get("_book_mode") == ROLLING_BOOK_MODE)
             or _is_known_rolling_book_id(book_id, registered_books)
         )
-        if (require_registered_book or is_rolling_book) and not reg_ent:
+        if (require_registered_book or is_rolling_book or _is_indexed_or_audnzd_static_book(book_id, repo_root)) and not reg_ent:
             blockers_top.append("unregistered_book_id")
         want_cid = reg_cid if is_rolling_book else (reg_cid or expected_content_id)
         if reg_cid and expected_content_id and expected_content_id != reg_cid:
@@ -1176,7 +1311,7 @@ def _summarize_settled_queue_impl(
             if bp != expected_stake_cents or sp_c is None or pf is None or (sp_c - bp != pf):
                 _add_anom(cid, "economics_mismatch")
                 continue
-            if is_rolling_book and exp_min_payout_ratio is not None:
+            if (is_rolling_book or exp_pair == "AUDNZD") and exp_min_payout_ratio is not None:
                 if Fraction(po_c, bp) < Fraction(str(exp_min_payout_ratio)):
                     _add_anom(cid, "payout_below_min_floor")
                     continue
@@ -1256,6 +1391,13 @@ def _summarize_settled_queue_impl(
                 if isinstance(spj_any, dict) and type(spj_any.get("portfolio_mode")) is str
                 else None
             )
+            if sig_portfolio_mode == "5book" and exp_min_payout_ratio is not None:
+                if Fraction(po_c, bp) < Fraction(str(exp_min_payout_ratio)):
+                    _add_anom(cid, "payout_below_min_floor")
+                    continue
+            if (exp_pair == "AUDNZD" or sig_portfolio_mode == "5book") and v_start < sig_close_ep:
+                _add_anom(cid, "venue_start_precedes_signal_close")
+                continue
 
             if is_rolling_book:
                 spj = spj_any
@@ -1465,7 +1607,7 @@ def _summarize_settled_queue_impl(
         if len(cids_seen) > 1:
             blockers.append(f"mixed_book_content_ids:{cids_seen}")
         reg_cid = registered_cids.get(bid)
-        if require_registered_book and not reg_cid:
+        if (require_registered_book or _is_indexed_or_audnzd_static_book(bid, repo_root)) and not reg_cid:
             blockers.append("unregistered_book_id")
         want_cid = reg_cid if reg_cid else (expected_content_id if (book_id == bid and expected_content_id) else None)
         if reg_cid and expected_content_id and book_id == bid and expected_content_id != reg_cid:
@@ -1576,11 +1718,19 @@ def evaluate_wald_sprt(
     alpha: float = 0.05,
     beta: float = 0.10,
     outcomes: Sequence[bool] | None = None,
+    p0_per_outcome: Sequence[float] | None = None,
+    p1_per_outcome: Sequence[float] | None = None,
+    exact_anytime_alpha_bound: bool = False,
 ) -> dict[str, Any]:
-    """Exact Bernoulli Wald Sequential Probability Ratio Test for H0: p <= p0 vs H1: p >= p1.
+    """Exact Bernoulli Wald / Ville Anytime Sequential Likelihood Ratio Test for H0: q_t <= p0_t vs H1: q_t >= p1_t.
 
     When chronological `outcomes` are supplied, evaluates true sequential path-wise stopping
     (once LLR hits <= ln_b, the test permanently stops at REJECT_TO_H0; later wins cannot undo it).
+    When `p0_per_outcome` (predictable quote breakeven 1/R_t) and/or `p1_per_outcome` are supplied,
+    each increment has E_{H0: q_t <= p0_t}[exp(dLLR_t) | F_{t-1}] <= 1 identically, so exp(LLR_t)
+    is a nonnegative supermartingale under the composite conditional null; setting
+    `exact_anytime_alpha_bound=True` sets ln_a = log(1/alpha) so Ville's inequality guarantees
+    anytime Type-I error <= alpha without Wald discrete-overshoot slack.
     """
     if not (0.0 < p0 < p1 < 1.0) or (p1 - p0) < 1e-6:
         raise ValueError(f"invalid SPRT hypotheses p0={p0}, p1={p1}")
@@ -1596,8 +1746,28 @@ def evaluate_wald_sprt(
         tot = int(n)
     if tot < 0 or k < 0 or k > tot:
         raise ValueError(f"invalid wins={k} for n={tot}")
+    p0_seq: list[float] | None = None
+    if p0_per_outcome is not None:
+        if seq is None:
+            raise ValueError("p0_per_outcome requires chronological outcomes")
+        p0_seq = [float(x) for x in p0_per_outcome]
+        if len(p0_seq) != tot:
+            raise ValueError(f"p0_per_outcome length {len(p0_seq)} != outcomes length {tot}")
+    p1_seq: list[float] | None = None
+    if p1_per_outcome is not None:
+        if seq is None:
+            raise ValueError("p1_per_outcome requires chronological outcomes")
+        p1_seq = [float(x) for x in p1_per_outcome]
+        if len(p1_seq) != tot:
+            raise ValueError(f"p1_per_outcome length {len(p1_seq)} != outcomes length {tot}")
+    if p0_seq is not None or p1_seq is not None:
+        for idx_chk in range(tot):
+            p0_i = p0_seq[idx_chk] if p0_seq is not None else float(p0)
+            p1_i = p1_seq[idx_chk] if p1_seq is not None else float(p1)
+            if not (math.isfinite(p0_i) and math.isfinite(p1_i) and 0.0 < p0_i < p1_i < 1.0) or (p1_i - p0_i) < 1e-6:
+                raise ValueError(f"invalid per-outcome SPRT hypothesis idx={idx_chk}: p0_i={p0_i}, p1_i={p1_i}")
 
-    ln_a = math.log((1.0 - beta) / alpha)
+    ln_a = math.log(1.0 / alpha) if exact_anytime_alpha_bound else math.log((1.0 - beta) / alpha)
     ln_b = math.log(beta / (1.0 - alpha))
     step_win = math.log(p1 / p0)
     step_loss = math.log((1.0 - p1) / (1.0 - p0))
@@ -1615,7 +1785,12 @@ def evaluate_wald_sprt(
     if seq is not None and tot > 0:
         running = 0.0
         for idx_s, won_s in enumerate(seq, start=1):
-            running += step_win if won_s else step_loss
+            if p0_seq is not None or p1_seq is not None:
+                p0_i = p0_seq[idx_s - 1] if p0_seq is not None else float(p0)
+                p1_i = p1_seq[idx_s - 1] if p1_seq is not None else float(p1)
+                running += math.log(p1_i / p0_i) if won_s else math.log((1.0 - p1_i) / (1.0 - p0_i))
+            else:
+                running += step_win if won_s else step_loss
             if stopped_at_n is None:
                 if running <= ln_b:
                     first_decision = "REJECT_TO_H0"
@@ -1637,14 +1812,21 @@ def evaluate_wald_sprt(
             stopped_at_n = tot
         status = first_decision
 
+    step_wins_all = [step_win]
+    if p0_seq is not None or p1_seq is not None:
+        for idx_m in range(tot):
+            p0_m = p0_seq[idx_m] if p0_seq is not None else float(p0)
+            p1_m = p1_seq[idx_m] if p1_seq is not None else float(p1)
+            step_wins_all.append(math.log(p1_m / p0_m))
+    max_step_win = max(step_wins_all)
     if status == "ACCEPT_H1":
         min_wins_more: int | None = 0
     elif status == "REJECT_TO_H0":
         min_wins_more = None
     else:
-        min_wins_more = max(1, int(math.ceil((ln_a - llr) / step_win)))
+        min_wins_more = max(1, int(math.ceil((ln_a - llr) / max_step_win)))
 
-    return {
+    out_sprt: dict[str, Any] = {
         "p0": round(float(p0), 6),
         "p1": round(float(p1), 6),
         "alpha": float(alpha),
@@ -1663,6 +1845,13 @@ def evaluate_wald_sprt(
         "expected_n_under_h1": round(float(en_h1), 1),
         "expected_n_under_h0": round(float(en_h0), 1),
     }
+    if p1_seq is not None:
+        out_sprt["heterogeneous_h1_martingale"] = True
+    if p0_seq is not None:
+        out_sprt["quote_specific_null_p0"] = True
+    if exact_anytime_alpha_bound:
+        out_sprt["exact_ville_anytime_bound"] = True
+    return out_sprt
 
 
 def evaluate_payout_horizon_parity(
@@ -1983,6 +2172,25 @@ def evaluate_portfolio_mvt(
             "runtime_logs": log_summary,
         }
 
+    # HIGH-6: Validate 5-book per-book H1 policy mapping UP FRONT before reading SQLite or constructing outcomes!
+    is_5book_canon_pre = tuple(safe_book_ids) == DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS
+    use_hetero_h1_pre = bool(
+        is_5book_canon_pre and math.isclose(float(h1_wr), POLICY_SPRT_H1_WR, rel_tol=0.0, abs_tol=1e-12)
+    )
+    if use_hetero_h1_pre:
+        missing_h1_pre = [b for b in safe_book_ids if b not in POLICY_SPRT_H1_WR_BY_BOOK]
+        if missing_h1_pre:
+            raise ValueError(f"incomplete POLICY_SPRT_H1_WR_BY_BOOK mapping for 5-book portfolio: missing {missing_h1_pre}")
+        for b_h1 in safe_book_ids:
+            v_h1 = POLICY_SPRT_H1_WR_BY_BOOK[b_h1]
+            if (
+                type(v_h1) not in (int, float)
+                or not math.isfinite(float(v_h1))
+                or (float(v_h1) - 0.50) < 1e-6
+                or float(v_h1) >= 1.0
+            ):
+                raise ValueError(f"invalid POLICY_SPRT_H1_WR_BY_BOOK[{b_h1!r}]={v_h1!r}")
+
     # Acquire ONE zero-sidecar read-only snapshot via strict O_NOFOLLOW before inspecting anything else!
     try:
         snap = _read_db_snapshot(db_p, trusted_root=repo_root)
@@ -2067,12 +2275,16 @@ def evaluate_portfolio_mvt(
 
     is_3book_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_PORTFOLIO_BOOKS
     is_4book_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_4BOOK_PORTFOLIO_BOOKS
+    is_5book_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS
     eval_ep = int(eval_dt.timestamp()) if eval_dt is not None else None
     effective_eval_ep = eval_ep
     effective_eval_iso = eval_iso
     three_book_cutoff_iso: str | None = None
     four_book_pool_start_ep: int | None = None
     four_book_pool_start_iso: str | None = None
+    four_book_cutoff_iso: str | None = None
+    five_book_pool_start_ep: int | None = None
+    five_book_pool_start_iso: str | None = None
 
     if is_3book_canon and "phase1_3book_cohort_cutoff" in risk_state_keys:
         parsed_cut = _validate_3book_cutoff_obj(risk_state.get("phase1_3book_cohort_cutoff"), expected_account_id=acct_id)
@@ -2093,9 +2305,38 @@ def evaluate_portfolio_mvt(
             else:
                 four_book_pool_start_ep, four_book_pool_start_iso = parsed_cut
                 three_book_cutoff_iso = four_book_pool_start_iso
+        if "phase1_4book_cohort_cutoff" in risk_state_keys:
+            parsed_cut4 = _validate_4book_cutoff_obj(risk_state.get("phase1_4book_cohort_cutoff"), expected_account_id=acct_id)
+            if parsed_cut4 is None or (four_book_pool_start_ep is not None and parsed_cut4[0] < four_book_pool_start_ep):
+                hard_blockers.append("invalid_4book_cohort_cutoff")
+            else:
+                cut4_ep, four_book_cutoff_iso = parsed_cut4
+                if effective_eval_ep is not None:
+                    effective_eval_ep = min(effective_eval_ep, cut4_ep)
+                    effective_eval_iso = datetime.fromtimestamp(effective_eval_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif is_5book_canon:
+        parsed_cut3 = (
+            _validate_3book_cutoff_obj(risk_state.get("phase1_3book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_3book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut4 = (
+            _validate_4book_cutoff_obj(risk_state.get("phase1_4book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_4book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        if parsed_cut3 is None or parsed_cut4 is None or parsed_cut4[0] < parsed_cut3[0]:
+            hard_blockers.append("missing_or_invalid_4book_cohort_cutoff")
+        else:
+            three_book_cutoff_iso = parsed_cut3[1]
+            five_book_pool_start_ep, five_book_pool_start_iso = parsed_cut4
+            four_book_cutoff_iso = five_book_pool_start_iso
 
     live_unresolved_total = unresolved_total
-    if is_3book_canon and three_book_cutoff_iso is not None and effective_eval_ep is not None:
+    if (
+        (is_3book_canon and three_book_cutoff_iso is not None)
+        or (is_4book_canon and four_book_cutoff_iso is not None)
+    ) and effective_eval_ep is not None:
         cohort_unresolved_sigs = [
             s for s in snap["unresolved_sigs"]
             if (
@@ -2112,7 +2353,7 @@ def evaluate_portfolio_mvt(
         diagnostic_only_reasons.append("diagnostic_non_canonical_or_unchecked_db")
     if log_dir is not None and isinstance(log_summary, dict) and log_summary.get("log_dir_present") is True and not log_dir_canonical:
         diagnostic_only_reasons.append("diagnostic_non_canonical_log_dir")
-    if not (is_3book_canon or is_4book_canon):
+    if not (is_3book_canon or is_4book_canon or is_5book_canon):
         diagnostic_only_reasons.append("diagnostic_non_canonical_book_set")
     if (
         int(min_parity_fills) != MIN_PARITY_FILLS_FLOOR
@@ -2126,9 +2367,15 @@ def evaluate_portfolio_mvt(
     ):
         diagnostic_only_reasons.append("diagnostic_policy_override")
 
+    distinct_pairs = {
+        str(registered[b].get("pair") or "").upper()
+        for b in safe_book_ids
+        if b in registered and registered[b].get("pair")
+    }
+    multi_pair_payout_keys = len(distinct_pairs) > 1
     per_book: dict[str, Any] = {}
-    horizon_rows: dict[int, list[dict[str, Any]]] = {}
-    floors_by_horizon: dict[int, float] = {}
+    horizon_rows: dict[str, list[dict[str, Any]]] = {}
+    floors_by_horizon: dict[str, float] = {}
     pooled_rows: list[dict[str, Any]] = []
     seen_cids: set[str] = set()
     anomaly_count = 0
@@ -2142,10 +2389,12 @@ def evaluate_portfolio_mvt(
         b_mode = str(reg_ent.get("_book_mode") or "static")
         cid_want = str(reg_ent["content_id"])
         hm = int(reg_ent["horizon_minutes"])
+        pair_u = str(reg_ent.get("pair") or "").upper()
+        h_key = f"{pair_u}_{hm}m" if multi_pair_payout_keys else f"{hm}m"
         strat = reg_ent.get("_strategy") or {}
         floor_r = float(strat.get("min_payout_ratio") or DEFAULT_MIN_PAYOUT_BY_HORIZON.get(hm, 1.78))
-        horizon_rows.setdefault(hm, [])
-        floors_by_horizon[hm] = max(floors_by_horizon.get(hm, 0.0), floor_r)
+        horizon_rows.setdefault(h_key, [])
+        floors_by_horizon[h_key] = max(floors_by_horizon.get(h_key, 0.0), floor_r)
 
         anc_key = f"g6_cohort_anchor:{acct_id}:{bid}:{cid_want}" if acct_demo_ok else ""
         anc = risk_state.get(anc_key) if anc_key else None
@@ -2244,11 +2493,18 @@ def evaluate_portfolio_mvt(
                         continue
                     if row_rec.get("sig_portfolio_mode") != "4book":
                         continue
+                elif is_5book_canon:
+                    if five_book_pool_start_ep is None:
+                        continue
+                    if int(row_rec["v_start"]) < five_book_pool_start_ep:
+                        continue
+                    if row_rec.get("sig_portfolio_mode") != "5book":
+                        continue
                 cid = str(row_rec["contract_id"])
                 if cid in seen_cids:
                     continue
                 seen_cids.add(cid)
-                horizon_rows[hm].append(row_rec)
+                horizon_rows[h_key].append(row_rec)
                 pooled_rows.append(row_rec)
 
     if missing_anchors:
@@ -2256,20 +2512,20 @@ def evaluate_portfolio_mvt(
     if anomaly_count > 0:
         hard_blockers.append("contract_integrity_anomalies")
 
-    # Keep early-'sold' contracts in accounting totals, but exclude them from fixed-payout binary Bernoulli inference!
-    binary_rows = [r for r in pooled_rows if r["status"] in {"won", "lost"}]
-    n_early_sold_excluded = len(pooled_rows) - len(binary_rows)
-    # First-come cross-book temporal de-overlap for strictly independent Bernoulli inference!
-    binary_rows.sort(key=lambda r: (r["v_start"], r["v_end"], r["contract_id"]))
-    independent_rows: list[dict[str, Any]] = []
+    # Prospective first-come temporal de-overlap across ALL settled fills BEFORE excluding early-'sold' rows!
+    # Prevents a path-dependent early exit ('sold') from retroactively admitting a previously-overlapping fill!
+    pooled_sorted = sorted(pooled_rows, key=lambda r: (r["v_start"], r["v_end"], r["contract_id"]))
+    prospective_nonoverlap: list[dict[str, Any]] = []
     last_end_ep: int | None = None
-    for row in binary_rows:
+    for row in pooled_sorted:
         if last_end_ep is None or row["v_start"] > last_end_ep:
-            independent_rows.append(row)
+            prospective_nonoverlap.append(row)
             last_end_ep = row["v_end"]
+    independent_rows = [r for r in prospective_nonoverlap if r["status"] in {"won", "lost"}]
     n_total_acct = len(pooled_rows)
+    n_early_sold_excluded = sum(1 for r in pooled_rows if r["status"] not in {"won", "lost"})
     n_indep = len(independent_rows)
-    n_overlap_excl = len(binary_rows) - n_indep
+    n_overlap_excl = len(pooled_sorted) - len(prospective_nonoverlap)
 
     # Order independent outcomes chronologically by settlement (v_end, v_start, contract_id) for path-wise SPRT
     indep_by_settle = sorted(independent_rows, key=lambda r: (r["v_end"], r["v_start"], r["contract_id"]))
@@ -2312,10 +2568,10 @@ def evaluate_portfolio_mvt(
         "runtime_logs": log_summary,
     }
 
-    # Pillar 2: Live Venue Payout Parity per horizon using strictly non-overlapping horizon observations!
+    # Pillar 2: Live Venue Payout Parity per horizon (or per pair_horizon when multi-pair) using strictly non-overlapping observations!
     by_horizon: dict[str, Any] = {}
-    for hm in sorted(horizon_rows):
-        h_sorted = sorted(horizon_rows[hm], key=lambda r: (r["v_start"], r["v_end"], r["contract_id"]))
+    for h_key in sorted(horizon_rows):
+        h_sorted = sorted(horizon_rows[h_key], key=lambda r: (r["v_start"], r["v_end"], r["contract_id"]))
         h_indep: list[float] = []
         last_h_end: int | None = None
         for r in h_sorted:
@@ -2323,21 +2579,77 @@ def evaluate_portfolio_mvt(
                 h_indep.append(float(r["ratio"]))
                 last_h_end = r["v_end"]
         h_eval = evaluate_payout_horizon_parity(
-            h_indep, min_payout_ratio=floors_by_horizon[hm], min_fills=min_horizon_fills
+            h_indep, min_payout_ratio=floors_by_horizon[h_key], min_fills=min_horizon_fills
         )
         h_eval["n_total_accounting"] = len(h_sorted)
         h_eval["n_overlaps_excluded"] = len(h_sorted) - len(h_indep)
-        by_horizon[f"{hm}m"] = h_eval
+        by_horizon[h_key] = h_eval
     pillar2_passed = bool(by_horizon) and all(v["passed"] is True for v in by_horizon.values())
     pillar2 = {"passed": pillar2_passed, "by_horizon": by_horizon}
 
-    # Pillar 3: Sequential WR Validation on strictly non-overlapping independent stream with FIXED hypotheses
+    # Pillar 3: Sequential WR / Economic-EV Validation on strictly non-overlapping independent stream
+    # For multi-pair 5-book portfolio under default policy H1:
+    # - POLICY_SPRT_H1_WR_BY_BOOK completeness & bounds were ALREADY validated before reading SQLite.
+    # - Apply quote-specific conditional null p0_t = buy_price_cents / payout_cents (predictable 1/R_t)
+    #   for sprt_positive_ev with Ville's exact anytime threshold ln_a = log(1/alpha), so
+    #   E_{H0: EV_t <= 0}[exp(dLLR_t) | F_{t-1}] <= 1 identically at every quote (1.76/1.78/1.80/1.82)!
+    use_hetero_h1 = use_hetero_h1_pre
+    invalid_sprt_quote_null = False
+    if use_hetero_h1:
+        p1_by_trade: list[float] | None = [float(POLICY_SPRT_H1_WR_BY_BOOK[str(r["book_id"])]) for r in indep_by_settle]
+        p0_ev_by_trade: list[float] | None = [
+            float(Fraction(int(r["buy_price_cents"]), int(r["payout_cents"]))) for r in indep_by_settle
+        ]
+        for p0_t, p1_t in zip(p0_ev_by_trade, p1_by_trade):
+            if not (math.isfinite(p0_t) and math.isfinite(p1_t) and 0.0 < p0_t < p1_t < 1.0) or (p1_t - p0_t) < 1e-6:
+                invalid_sprt_quote_null = True
+                break
+        if invalid_sprt_quote_null:
+            hard_blockers.append("invalid_sprt_quote_null_vs_h1")
+            pillar1_passed = False
+            pillar1["passed"] = False
+            pillar1["hard_blockers"] = list(hard_blockers)
+            p0_ev_by_trade = None
+    else:
+        p1_by_trade = None
+        p0_ev_by_trade = None
     sprt_broken = evaluate_wald_sprt(
-        wins_indep, n_indep, p0=0.50, p1=float(h1_wr), alpha=alpha_broken, beta=beta_broken, outcomes=indep_outcomes
+        wins_indep,
+        n_indep,
+        p0=0.50,
+        p1=float(h1_wr),
+        alpha=alpha_broken,
+        beta=beta_broken,
+        outcomes=indep_outcomes,
+        p1_per_outcome=p1_by_trade,
+        exact_anytime_alpha_bound=use_hetero_h1,
     )
-    sprt_ev = evaluate_wald_sprt(
-        wins_indep, n_indep, p0=float(p0_ev_fixed), p1=float(h1_wr), alpha=alpha_ev, beta=beta_ev, outcomes=indep_outcomes
-    )
+    if invalid_sprt_quote_null:
+        sprt_ev: dict[str, Any] = {
+            "p0": round(float(p0_ev_fixed), 6),
+            "p1": round(float(h1_wr), 6),
+            "alpha": float(alpha_ev),
+            "beta": float(beta_ev),
+            "n": n_indep,
+            "wins": wins_indep,
+            "status": "INVALID_QUOTE_NULL_VS_H1",
+            "quote_specific_null_p0": True,
+            "exact_ville_anytime_bound": True,
+            "heterogeneous_h1_martingale": True,
+        }
+    else:
+        sprt_ev = evaluate_wald_sprt(
+            wins_indep,
+            n_indep,
+            p0=float(p0_ev_fixed),
+            p1=float(h1_wr),
+            alpha=alpha_ev,
+            beta=beta_ev,
+            outcomes=indep_outcomes,
+            p0_per_outcome=p0_ev_by_trade,
+            p1_per_outcome=p1_by_trade,
+            exact_anytime_alpha_bound=use_hetero_h1,
+        )
     cp_lo95 = (
         0.0 if wins_indep == 0 else float(scipy_beta.ppf(0.05, wins_indep, n_indep - wins_indep + 1))
     ) if n_indep > 0 else None
@@ -2360,8 +2672,10 @@ def evaluate_portfolio_mvt(
         all_books_g6
         if is_3book_canon
         else (
-            is_4book_canon
-            and len(per_book) == len(DEFAULT_PHASE1_4BOOK_PORTFOLIO_BOOKS)
+            (
+                (is_4book_canon and len(per_book) == len(DEFAULT_PHASE1_4BOOK_PORTFOLIO_BOOKS))
+                or (is_5book_canon and len(per_book) == len(DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS))
+            )
             and all(
                 (b.get("demo_rolling_g6_passed") is True if b.get("book_mode") == ROLLING_BOOK_MODE else b.get("g6_promotion_eligible") is True)
                 for b in per_book.values()
@@ -2403,13 +2717,14 @@ def evaluate_portfolio_mvt(
         verdict = "HALT_INVESTIGATE"
     elif diagnostic_only_reasons:
         verdict = "DIAGNOSTIC_ONLY_NOT_PORTFOLIO_READY"
-    elif is_4book_canon:
+    elif is_4book_canon or is_5book_canon:
+        v_prefix = "DEMO_5BOOK" if is_5book_canon else "DEMO_4BOOK"
         if pillar1_passed and pillar2_passed and sprt_ev["status"] == "ACCEPT_H1" and all_books_demo_g6 and ev_pos:
-            verdict = "DEMO_4BOOK_FULL_G6_REVIEW_PENDING_OWNER"
+            verdict = f"{v_prefix}_FULL_G6_REVIEW_PENDING_OWNER"
         elif pillar1_passed and pillar2_passed and sprt_ev["status"] == "ACCEPT_H1" and ev_pos:
-            verdict = "DEMO_4BOOK_MVT_EV_REVIEW_PENDING_OWNER"
+            verdict = f"{v_prefix}_MVT_EV_REVIEW_PENDING_OWNER"
         elif pillar1_passed and pillar2_passed and sprt_broken["status"] == "ACCEPT_H1" and ev_pos:
-            verdict = "DEMO_4BOOK_MVT_MICRO_REVIEW_PENDING_OWNER"
+            verdict = f"{v_prefix}_MVT_MICRO_REVIEW_PENDING_OWNER"
         else:
             verdict = "HOLD_COLLECTING"
             if cohort_not_started_books:
@@ -2464,6 +2779,10 @@ def evaluate_portfolio_mvt(
         out_mvt["three_book_cohort_cutoff_utc"] = three_book_cutoff_iso
     if four_book_pool_start_iso is not None:
         out_mvt["four_book_cohort_start_utc"] = four_book_pool_start_iso
+    if four_book_cutoff_iso is not None:
+        out_mvt["four_book_cohort_cutoff_utc"] = four_book_cutoff_iso
+    if five_book_pool_start_iso is not None:
+        out_mvt["five_book_cohort_start_utc"] = five_book_pool_start_iso
     return out_mvt
 
 

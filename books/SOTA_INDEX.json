@@ -4,6 +4,29 @@
       "allowed_sides": [
         "UP"
       ],
+      "content_id": "29f87b6ac7062f25",
+      "horizon_minutes": 15,
+      "id": "AUDNZD.sota_ens30_m15_up.v1",
+      "lifecycle_status": "demo_venue_settled_canary",
+      "manifest": "books/AUDNZD.sota_ens30_m15_up.v1/AUDNZD.sota_ens30_m15_up.v1.manifest.json",
+      "metrics": {
+        "annual_floor_log_growth_p10": 0.0509,
+        "cpcv_mean_ev": 0.0575,
+        "cpcv_mean_wr": 0.5875,
+        "cpcv_p10_ev": 0.0034,
+        "cpcv_p10_ev_at_1818": 0.0135,
+        "cpcv_p10_wr": 0.5575,
+        "cpcv_paths_clear": "14/15",
+        "decision5_per_trade_15m_payout_reading": "unavailable",
+        "est_trades_per_year": 832
+      },
+      "model_kind": "nystroem-ens",
+      "pair": "AUDNZD"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
       "content_id": "456b095585e5696b",
       "horizon_minutes": 15,
       "id": "USDJPY.sota_c2nysabs_m15_up.v1",
