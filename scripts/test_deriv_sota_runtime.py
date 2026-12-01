@@ -268,9 +268,20 @@ def test_currency_legs_and_risk_circuit_breakers() -> None:
         assert check_risk_and_exposure(conn, book_id="b3", pair="GBPJPY", horizon_minutes=15, side="UP", stake_usd=1.0, cfg=cfg, now_utc=now) == "max_jpy_factor_open_reached"
         # Opposite JPY direction (GBPJPY DOWN -> JPY:+1) is NOT blocked by JPY cap!
         assert check_risk_and_exposure(conn, book_id="b3", pair="GBPJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now) is None
-        # Same (pair, horizon) cooldown blocks USDJPY 15m at +5m, while exact +15m bar close is NOT falsely blocked by 2.4s open lag (MAJOR-2)!
-        assert check_risk_and_exposure(conn, book_id="b1", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=5), signal_close_utc=(now + timedelta(minutes=5)).isoformat()) == "same_pair_horizon_cooldown"
-        assert check_risk_and_exposure(conn, book_id="b1", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=15, seconds=1), signal_close_utc=(now + timedelta(minutes=15)).isoformat()) is None
+        # Active open contract on b1 blocks ALL same-book buys until settled (even at exact +15m boundary)!
+        assert check_risk_and_exposure(conn, book_id="b1", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=5), signal_close_utc=(now + timedelta(minutes=5)).isoformat()) == "same_book_open_contract_active"
+        assert check_risk_and_exposure(conn, book_id="b1", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=15, seconds=1), signal_close_utc=(now + timedelta(minutes=15)).isoformat()) == "same_book_open_contract_active"
+        # Settled contract on separate book b1_settled verifies MAJOR-2: +5m blocked by same_pair_horizon_cooldown, while exact +15m bar close is NOT falsely blocked by 2.4s open lag!
+        conn.execute(
+            "INSERT INTO sota_signals VALUES ('sig-settled','b1_settled','USDJPY',15,'UP','wall',0,?,0.57,0.58,'{}','contract_closed',NULL,?,?)",
+            (now.isoformat(), now.isoformat(), now.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO sota_contracts VALUES ('c-settled','sig-settled','b1_settled','USDJPY',15,'UP','p-settled',100,180,100,0,'won',?,?,?,'h',?,'risefall',NULL,'demo',NULL)",
+            ((now + timedelta(seconds=2.4)).isoformat(), (now + timedelta(minutes=15)).isoformat(), (now + timedelta(minutes=15)).isoformat(), now.isoformat()),
+        )
+        assert check_risk_and_exposure(conn, book_id="b1_settled", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=5), signal_close_utc=(now + timedelta(minutes=5)).isoformat()) == "same_pair_horizon_cooldown"
+        assert check_risk_and_exposure(conn, book_id="b1_settled", pair="USDJPY", horizon_minutes=15, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=15, seconds=1), signal_close_utc=(now + timedelta(minutes=15)).isoformat()) is None
         assert check_risk_and_exposure(conn, book_id="b1_30", pair="USDJPY", horizon_minutes=30, side="DOWN", stake_usd=1.0, cfg=cfg, now_utc=now + timedelta(minutes=5), signal_close_utc=(now + timedelta(minutes=5)).isoformat()) is None
 
         # Settle two losing contracts (-$9.00 realized today) + $2.00 open stake + $1.00 new stake = $12.00 > $10.00 daily loss cap!
@@ -3840,6 +3851,141 @@ def test_phase1_v3_queue_and_6shape_adoption() -> None:
         cfg_r = RiskBreakerConfig(max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0, same_book_min_gap_seconds=0)
         assert check_risk_and_exposure(conn_v3, book_id="b1", pair="USDJPY", horizon_minutes=30, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1784125800) == "venue_clock_cooldown_active"
         assert check_risk_and_exposure(conn_v3, book_id="b1", pair="USDJPY", horizon_minutes=30, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1784125801) is None
+
+        # Same-book open-contract + COALESCE(venue_end_epoch, venue_start_epoch + horizon_minutes * 60) cooldown boundary guards:
+        # (a) Open contract with venue_end_epoch IS NULL blocks same book_id at, past, or without venue_time_epoch, while allowing a different book on the same pair!
+        conn_v3.execute(
+            "INSERT INTO sota_signals VALUES ('s-open-null','b_open_null','USDJPY',60,'UP','wall',0,?,0.57,0.60,'{}','bought',NULL,'c-open-null',NULL,?,?)",
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        conn_v3.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, signal_close_utc, status, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-open-null','s-open-null','b_open_null','cid_on','VRTC123456','demo','USDJPY',60,'UP','risefall',0,0,100,182,NULL,NULL,1,1796062082,NULL,?,'open',?,NULL,?)
+            """,
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        assert check_risk_and_exposure(conn_v3, book_id="b_open_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065682) == "same_book_open_contract_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_open_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065683) == "same_book_open_contract_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_open_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=None) == "same_book_open_contract_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_other_usdjpy", pair="USDJPY", horizon_minutes=15, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065682) is None
+        # Once settled with venue_end_epoch == 1796065682: exact boundary still blocked by venue_clock_cooldown_active, +1s strictly allowed!
+        conn_v3.execute(
+            "UPDATE sota_contracts SET status='won', sell_price_cents=182, profit_cents=82, venue_end_epoch=1796065682, closed_utc=? WHERE contract_id='c-open-null'",
+            (t_c.isoformat(),),
+        )
+        assert check_risk_and_exposure(conn_v3, book_id="b_open_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065682) == "venue_clock_cooldown_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_open_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065683) is None
+
+        # (b) Settled contract missing venue_end_epoch falls back to venue_start_epoch + horizon_minutes * 60!
+        conn_v3.execute(
+            "INSERT INTO sota_signals VALUES ('s-set-null','b_set_null','USDJPY',60,'UP','wall',0,?,0.57,0.60,'{}','bought',NULL,'c-set-null',NULL,?,?)",
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        conn_v3.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, signal_close_utc, status, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-set-null','s-set-null','b_set_null','cid_sn','VRTC123456','demo','USDJPY',60,'UP','risefall',0,0,100,182,182,82,1,1796062082,NULL,?,'won',?,?,?)
+            """,
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065682) == "venue_clock_cooldown_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_null", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065683) is None
+
+        # (c) Settled contract whose authoritative venue_end_epoch exceeds venue_start_epoch + horizon_minutes * 60 uses venue_end_epoch!
+        conn_v3.execute(
+            "INSERT INTO sota_signals VALUES ('s-set-late','b_set_late','USDJPY',60,'UP','wall',0,?,0.57,0.60,'{}','bought',NULL,'c-set-late',NULL,?,?)",
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        conn_v3.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, signal_close_utc, status, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-set-late','s-set-late','b_set_late','cid_sl','VRTC123456','demo','USDJPY',60,'UP','risefall',0,0,100,182,182,82,1,1796062082,1796065684,?,'won',?,?,?)
+            """,
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_late", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065684) == "venue_clock_cooldown_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_late", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065685) is None
+
+        # (d) Early-sold contract whose authoritative venue_end_epoch precedes venue_start_epoch + horizon_minutes * 60 uses venue_end_epoch (COALESCE, not MAX)!
+        conn_v3.execute(
+            "INSERT INTO sota_signals VALUES ('s-set-early','b_set_early','USDJPY',60,'UP','wall',0,?,0.57,0.60,'{}','bought',NULL,'c-set-early',NULL,?,?)",
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        conn_v3.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, signal_close_utc, status, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-set-early','s-set-early','b_set_early','cid_se','VRTC123456','demo','USDJPY',60,'UP','risefall',0,0,100,182,120,20,1,1796062082,1796063000,?,'sold',?,?,?)
+            """,
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_early", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796063000) == "venue_clock_cooldown_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_set_early", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796063001) is None
+
+        # (e) End-to-end reconcile_open_contracts settlement with NO date_start/date_expiry clocks MUST preserve recorded venue_start_epoch via COALESCE!
+        conn_v3.execute(
+            "INSERT INTO sota_signals VALUES ('s-rec-nc','b_rec_nc','USDJPY',60,'UP','wall',0,?,0.57,0.60,'{}','bought',NULL,'c-rec-nc',NULL,?,?)",
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+        conn_v3.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                venue_start_epoch, venue_end_epoch, signal_close_utc, status, opened_utc, closed_utc, updated_utc
+            ) VALUES ('c-rec-nc','s-rec-nc','b_rec_nc','cid_rn','VRTC123456','demo','USDJPY',60,'UP','risefall',0,0,100,182,NULL,NULL,1,1796062082,NULL,?,'open',?,NULL,?)
+            """,
+            (t_c.isoformat(), t_c.isoformat(), t_c.isoformat()),
+        )
+
+        class _ClocklessSettleClient:
+            async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                assert payload.get("proposal_open_contract") == 1
+                return {
+                    "proposal_open_contract": {
+                        "contract_id": "c-rec-nc",
+                        "status": "won",
+                        "is_sold": 1,
+                        "buy_price": "1.00",
+                        "sell_price": "1.82",
+                        "payout": "1.82",
+                        "profit": "0.82",
+                    }
+                }
+
+        ex_rec_nc = SotaTradeExecutor(
+            account_mode="demo",
+            stake_usd=1.0,
+            db_path=q_db,
+            log_dir=root / "rec_nc_logs",
+            risk_cfg=cfg_r,
+        )
+        ex_rec_nc.client = _ClocklessSettleClient()  # type: ignore[assignment]
+        ex_rec_nc._authorized = True
+        asyncio.run(ex_rec_nc.reconcile_open_contracts(conn_v3, now_utc=t_c + timedelta(hours=2)))
+        rec_row = conn_v3.execute(
+            "SELECT status, venue_start_epoch, venue_end_epoch FROM sota_contracts WHERE contract_id='c-rec-nc'"
+        ).fetchone()
+        assert (rec_row["status"], rec_row["venue_start_epoch"], rec_row["venue_end_epoch"]) == ("won", 1796062082, None), dict(rec_row)
+        assert check_risk_and_exposure(conn_v3, book_id="b_rec_nc", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065682) == "venue_clock_cooldown_active"
+        assert check_risk_and_exposure(conn_v3, book_id="b_rec_nc", pair="USDJPY", horizon_minutes=60, side="UP", stake_usd=1.0, cfg=cfg_r, now_utc=t_c + timedelta(hours=2), venue_time_epoch=1796065683) is None
 
         # Unbounded Python int risk sum (> 2**62 cents across two huge losses without SQLite 64-bit SUM overflow!)
         big_loss = -(2**62)

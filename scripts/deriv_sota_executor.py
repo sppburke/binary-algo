@@ -4712,17 +4712,40 @@ def check_risk_and_exposure(
     ).fetchall()
     if cfg.max_open_contracts > 0 and len(open_rows) >= cfg.max_open_contracts:
         return "max_open_contracts_reached"
+    if any(str(r["book_id"]) == book_id for r in open_rows):
+        return "same_book_open_contract_active"
 
     # Direct same-generation venue-time cooldown (spec §3.4: venue_epoch > venue_end_epoch) + bar-close nonoverlap
     con_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sota_contracts)").fetchall()}
     if venue_time_epoch is not None and "venue_end_epoch" in con_cols:
-        active_ve = conn.execute(
-            """
-            SELECT MAX(venue_end_epoch) FROM sota_contracts
-            WHERE book_id = ? AND venue_end_epoch IS NOT NULL
-            """,
-            (book_id,),
-        ).fetchone()[0]
+        if "venue_start_epoch" in con_cols and "horizon_minutes" in con_cols:
+            active_ve = conn.execute(
+                """
+                SELECT MAX(
+                    COALESCE(
+                        venue_end_epoch,
+                        CASE
+                            WHEN venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0
+                            THEN venue_start_epoch + horizon_minutes * 60
+                        END
+                    )
+                ) FROM sota_contracts
+                WHERE book_id = ?
+                  AND (
+                      venue_end_epoch IS NOT NULL
+                      OR (venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0)
+                  )
+                """,
+                (book_id,),
+            ).fetchone()[0]
+        else:
+            active_ve = conn.execute(
+                """
+                SELECT MAX(venue_end_epoch) FROM sota_contracts
+                WHERE book_id = ? AND venue_end_epoch IS NOT NULL
+                """,
+                (book_id,),
+            ).fetchone()[0]
         if active_ve is not None and int(venue_time_epoch) <= int(active_ve):
             return "venue_clock_cooldown_active"
 
@@ -5997,8 +6020,8 @@ class SotaTradeExecutor:
                                 """
                                 UPDATE sota_contracts
                                 SET status=?, buy_price_cents=?, payout_cents=?, cost_unknown=?, sell_price_cents=?, profit_cents=?, closed_utc=?, raw_hash=?,
-                                    venue_start_epoch=?,
-                                    venue_end_epoch=?,
+                                    venue_start_epoch=COALESCE(?, venue_start_epoch),
+                                    venue_end_epoch=COALESCE(?, venue_end_epoch),
                                     venue_terminal_status=?,
                                     venue_underlying_symbol=?,
                                     venue_contract_type=?,
