@@ -40,13 +40,14 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -865,7 +866,12 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         self._ws_opener = ws_opener
         self.app_ping_interval_s: float | None = float(app_ping_interval_s) if app_ping_interval_s is not None else None
         self._app_ping_task: asyncio.Task[Any] | None = None
-        self._last_outbound_json_at: float = time.monotonic()
+        self._opened_mono: float = time.monotonic()
+        self._last_outbound_json_at: float = self._opened_mono
+        self._retired_sub_ids: deque[str] = deque(maxlen=64)
+        self._in_flight_sub_req_ids: set[tuple[int, int]] = set()
+        self._abandoned_sub_req_ids: deque[tuple[int, int]] = deque(maxlen=64)
+        self._forget_tasks: set[asyncio.Task[Any]] = set()
         self._connect_lock = asyncio.Lock()
         self._identity_lock = asyncio.Lock()
         self._identity_epoch: int = 0
@@ -890,10 +896,24 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         self.stats["app_pings_sent"] = 0
         self.stats["app_ping_errors"] = 0
         self.stats["app_ping_skipped_busy"] = 0
+        self._frame_recv_ts: dict[int, tuple[float, float]] = {}
+        self._forget_scheduled_sub_ids: deque[str] = deque(maxlen=256)
+        self._sub_id_revisions: dict[str, int] = {}
+        self._pre_sub_overflow: dict[str, int] = {}
+        self._retired_pending_frames: dict[str, list[dict[str, Any]]] = {}
+        self._retired_pending_overflow: dict[str, int] = {}
+        self._in_flight_sub_objs: dict[tuple[int, int], Subscription] = {}
+        self._sub_lifecycle_lock = asyncio.Lock()
+        self._pending_sub_registrations: int = 0
+        self._resubscribing: bool = False
 
     @property
     def generation(self) -> int:
         return self._generation
+
+    @property
+    def opened_mono(self) -> float:
+        return self._opened_mono
 
     def _has_verified_account_on_gen(self) -> bool:
         return (
@@ -930,7 +950,19 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             if asyncio.iscoroutine(ws):
                 ws = await ws
             self._retired_ws = None
-            self._last_outbound_json_at = time.monotonic()
+            self._retired_sub_ids.clear()
+            self._forget_scheduled_sub_ids.clear()
+            self._sub_id_revisions.clear()
+            self._pre_sub_overflow.clear()
+            self._retired_pending_frames.clear()
+            self._retired_pending_overflow.clear()
+            self._in_flight_sub_req_ids.clear()
+            self._in_flight_sub_objs.clear()
+            self._abandoned_sub_req_ids.clear()
+            self._frame_recv_ts.clear()
+            now_op = time.monotonic()
+            self._opened_mono = now_op
+            self._last_outbound_json_at = now_op
             return ws
         conn = websockets.connect(
             self.url,
@@ -944,7 +976,19 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
         ws = await conn
         self._retired_ws = None
-        self._last_outbound_json_at = time.monotonic()
+        self._retired_sub_ids.clear()
+        self._forget_scheduled_sub_ids.clear()
+        self._sub_id_revisions.clear()
+        self._pre_sub_overflow.clear()
+        self._retired_pending_frames.clear()
+        self._retired_pending_overflow.clear()
+        self._in_flight_sub_req_ids.clear()
+        self._in_flight_sub_objs.clear()
+        self._abandoned_sub_req_ids.clear()
+        self._frame_recv_ts.clear()
+        now_op2 = time.monotonic()
+        self._opened_mono = now_op2
+        self._last_outbound_json_at = now_op2
         return ws
 
     async def connect(self) -> None:
@@ -1101,12 +1145,121 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             or any(not t.done() for _, t in self._ws_close_tasks)
             or any(not t.done() for t in self._active_opt_send_tasks)
             or any(not t.done() for t in self._retired_reap_tasks)
+            or any(not t.done() for t in self._forget_tasks)
         )
+
+    @staticmethod
+    def _as_strict_wire_sub_id(raw_id: Any) -> str | None:
+        """Return exact non-empty plain JSON string subscription ID without stripping/normalizing, rejecting _WireDecimal, padded IDs, ints, bools, and containers."""
+        if type(raw_id) is str and raw_id and raw_id == raw_id.strip():
+            return raw_id
+        return None
+
+    @staticmethod
+    def _extract_sub_id(frame: Any) -> str | None:
+        if not isinstance(frame, dict):
+            return None
+        sub_obj = frame.get("subscription")
+        raw_id = sub_obj.get("id") if isinstance(sub_obj, dict) else None
+        if raw_id is None:
+            mt_raw = frame.get("msg_type")
+            body = frame.get(mt_raw) if type(mt_raw) is str else None
+            if isinstance(body, dict):
+                raw_id = body.get("id")
+        return SotaDerivAsyncClient._as_strict_wire_sub_id(raw_id)
+
+    def schedule_retired_forget(self, expected_gen: int, sub_id: str) -> None:
+        """Retire a venue subscription ID locally, retry generation-bound forget, and recycle socket if un-forgettable."""
+        sid_s = self._as_strict_wire_sub_id(sub_id)
+        if sid_s is None:
+            return
+        if self._closing or self._generation != expected_gen:
+            return
+        if self._pending_sub_registrations == 0 and not self._resubscribing:
+            for dropped_fr in self._pre_sub.pop(sid_s, []):
+                self._frame_recv_ts.pop(id(dropped_fr), None)
+            self._pre_sub_overflow.pop(sid_s, None)
+            for ret_fr_d in self._retired_pending_frames.pop(sid_s, []):
+                self._frame_recv_ts.pop(id(ret_fr_d), None)
+            self._retired_pending_overflow.pop(sid_s, None)
+        else:
+            # Preserve active quarantine & mark collision if an abandoned ACK retired sid_s while another subscribe is pending!
+            self._retired_pending_overflow[sid_s] = self._retired_pending_overflow.get(sid_s, 0) + 1
+        if sid_s not in self._retired_sub_ids:
+            self._retired_sub_ids.append(sid_s)
+        if sid_s in self._forget_scheduled_sub_ids:
+            return
+        self._forget_scheduled_sub_ids.append(sid_s)
+        reg_rev = self._sub_id_revisions.get(sid_s, 0)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _do_forget() -> None:
+            def _still_owned_for_forget() -> bool:
+                return (
+                    not self._closing
+                    and self._generation == expected_gen
+                    and self._sub_id_revisions.get(sid_s, 0) == reg_rev
+                    and sid_s not in self._subs
+                )
+
+            for delay_s in (0.0, 0.05, 0.15):
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+                async with self._sub_lifecycle_lock:
+                    if not _still_owned_for_forget():
+                        return
+                    try:
+                        await self.request_public_read(
+                            {"forget": sid_s},
+                            timeout=2.0,
+                            expected_generation=expected_gen,
+                            opportunistic=False,
+                        )
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except DerivAPIError as exc_fg:
+                        if type(exc_fg.code) is str and exc_fg.code in {"InvalidRequest", "AlreadyExpired", "NotFound", "SubscriptionNotFound"}:
+                            return
+                        err_txt_fg = str(exc_fg)
+                        if (
+                            exc_fg.code is None
+                            and (err_txt_fg.startswith("timeout waiting for req_id=") or err_txt_fg.startswith("ws_send_timeout_uncertain"))
+                            and _still_owned_for_forget()
+                            and self._ws is not None
+                        ):
+                            ws_unc = self._ws
+                            self._emit("retired_sub_forget_uncertain", sub_id=sid_s, generation=expected_gen)
+                            try:
+                                await asyncio.shield(self._close_ws_once(ws_unc, code=1011, reason="uncertain_retired_sub_forget"))
+                            except Exception:
+                                pass
+                            return
+                    except (ExecutorError, Exception):
+                        if not _still_owned_for_forget():
+                            return
+            # All forget retries failed while socket remained on same generation & sub was NOT re-registered: recycle transport!
+            async with self._sub_lifecycle_lock:
+                if _still_owned_for_forget() and self._ws is not None:
+                    ws_rec = self._ws
+                    self._emit("retired_sub_forget_exhausted", sub_id=sid_s, generation=expected_gen)
+                    try:
+                        await asyncio.shield(self._close_ws_once(ws_rec, code=1011, reason="unforgettable_retired_sub"))
+                    except Exception:
+                        pass
+
+        t_fg = asyncio.create_task(_do_forget())
+        self._forget_tasks.add(t_fg)
+        t_fg.add_done_callback(self._forget_tasks.discard)
 
     async def _close_once(self) -> None:
         self._closing = True
         self._connected.clear()
         self._invalidate_identity()
+        self._frame_recv_ts.clear()
         opt_active = self._active_opportunistic_send
         if opt_active is not None:
             opt_task, opt_ev = opt_active
@@ -1149,6 +1302,13 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     raise
             except Exception:
                 pass
+        self._pre_sub.clear()
+        self._pre_sub_overflow.clear()
+        self._retired_pending_frames.clear()
+        self._retired_pending_overflow.clear()
+        self._sub_id_revisions.clear()
+        self._in_flight_sub_objs.clear()
+        self._frame_recv_ts.clear()
         ws_cur = self._ws
         self._ws = None
         ws_ret = self._retired_ws
@@ -1186,6 +1346,19 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 except Exception:
                     pass
         self._retired_reap_tasks = [t for t in self._retired_reap_tasks if not t.done()]
+        for ft in list(self._forget_tasks):
+            if not ft.done():
+                if ft.cancelling() == 0:
+                    ft.cancel()
+                try:
+                    await asyncio.shield(ft)
+                except asyncio.CancelledError:
+                    cur_ft = asyncio.current_task()
+                    if cur_ft is not None and cur_ft.cancelling() > 0:
+                        raise
+                except Exception:
+                    pass
+        self._forget_tasks = {t for t in self._forget_tasks if not t.done()}
         await super().close()
 
     async def close(self) -> None:
@@ -1204,6 +1377,7 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 return
 
     async def __aexit__(self, *exc: object) -> None:
+        active_exc = exc[1] if len(exc) >= 2 else None
         cancelled_during_exit: asyncio.CancelledError | None = None
         while True:
             try:
@@ -1211,9 +1385,13 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 break
             except asyncio.CancelledError as err:
                 if self._close_task is not None and self._close_task.cancelled():
-                    raise
+                    if active_exc is None or isinstance(active_exc, asyncio.CancelledError):
+                        raise
+                    return
                 cancelled_during_exit = err
-        if cancelled_during_exit is not None:
+        if cancelled_during_exit is not None and (
+            active_exc is None or isinstance(active_exc, asyncio.CancelledError)
+        ):
             raise cancelled_during_exit
 
     async def request(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
@@ -1283,6 +1461,7 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         extra_send_lock_ctx: Callable[[], Any] | None = None,
         send_timeout_fn: Callable[[], float] | None = None,
         opportunistic: bool = False,
+        sub_obj_for_reg: Subscription | None = None,
     ) -> dict[str, Any] | int:
         """Single gated outbound transport funnel enforcing capability class, generation, handoff & rolling transition lock."""
         payload = dict(payload)
@@ -1542,6 +1721,37 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                         await ws.send(raw_text)
                 self._last_outbound_json_at = time.monotonic()
 
+            send_gen_recorded = self._generation
+            is_sub_req = bool(expect_response and payload.get("subscribe") == 1)
+            sub_req_key = (send_gen_recorded, rid)
+            if is_sub_req:
+                self._in_flight_sub_req_ids.add(sub_req_key)
+                if sub_obj_for_reg is not None:
+                    self._in_flight_sub_objs[sub_req_key] = sub_obj_for_reg
+
+            def _rollback_early_registered_sub() -> bool:
+                if sub_obj_for_reg is None or sub_obj_for_reg.sub_id is None:
+                    return False
+                reg_sid = str(sub_obj_for_reg.sub_id)
+                sub_obj_for_reg.active = False
+                if sub_obj_for_reg in self._registry:
+                    self._registry.remove(sub_obj_for_reg)
+                if self._subs.get(reg_sid) is sub_obj_for_reg:
+                    self._subs.pop(reg_sid, None)
+                while not sub_obj_for_reg.queue.empty():
+                    try:
+                        dr_fr = sub_obj_for_reg.queue.get_nowait()
+                        self._frame_recv_ts.pop(id(dr_fr), None)
+                    except Exception:
+                        break
+                for meta_attr in ("_recv_monos", "_recv_walls", "_is_ack_flags"):
+                    meta_q = getattr(sub_obj_for_reg, meta_attr, None)
+                    if meta_q is not None:
+                        meta_q.clear()
+                if not self._closing and self._generation == send_gen_recorded:
+                    self.schedule_retired_forget(send_gen_recorded, reg_sid)
+                return True
+
             try:
                 if need_handoff_lock and extra_send_lock_ctx is not None:
                     assert self.handoff_lock_path is not None
@@ -1563,9 +1773,23 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     if popped is not None:
                         if popped.done():
                             if not popped.cancelled():
-                                popped.exception()
+                                exc_p0 = popped.exception()
+                                if exc_p0 is None:
+                                    self._frame_recv_ts.pop(id(popped.result()), None)
                         else:
                             popped.cancel()
+                    if is_sub_req:
+                        still_in_flight0 = sub_req_key in self._in_flight_sub_req_ids
+                        self._in_flight_sub_req_ids.discard(sub_req_key)
+                        self._in_flight_sub_objs.pop(sub_req_key, None)
+                        if not _rollback_early_registered_sub():
+                            if still_in_flight0 and ws_send_entered and not self._closing and self._generation == send_gen_recorded:
+                                if popped is not None and popped.done() and not popped.cancelled() and popped.exception() is None:
+                                    ab_sid0 = self._extract_sub_id(popped.result())
+                                    if ab_sid0 is not None and ab_sid0 not in self._subs:
+                                        self.schedule_retired_forget(send_gen_recorded, ab_sid0)
+                                elif popped is None or not popped.done() or popped.cancelled():
+                                    self._abandoned_sub_req_ids.append(sub_req_key)
                 if isinstance(exc, (ExecutorError, DerivAPIError)):
                     raise
                 if not isinstance(exc, Exception):
@@ -1582,11 +1806,16 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             return rid
 
         assert fut is not None
+        resp_returned = False
         try:
             rem_resp = req_deadline - time.monotonic()
             if rem_resp <= 0.0:
                 raise DerivAPIError(f"timeout waiting for req_id={rid} class={send_class}")
-            return await asyncio.wait_for(fut, rem_resp)
+            res_frame = await asyncio.wait_for(fut, rem_resp)
+            resp_returned = True
+            if not is_sub_req:
+                self._frame_recv_ts.pop(id(res_frame), None)
+            return res_frame
         except asyncio.TimeoutError:
             raise DerivAPIError(f"timeout waiting for req_id={rid} class={send_class}") from None
         except websockets.exceptions.ConnectionClosed as exc:
@@ -1594,7 +1823,22 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         finally:
             popped_f = self._pending.pop(rid, None)
             if popped_f is not None and popped_f.done() and not popped_f.cancelled():
-                popped_f.exception()
+                exc_pf = popped_f.exception()
+                if exc_pf is None and not resp_returned:
+                    self._frame_recv_ts.pop(id(popped_f.result()), None)
+            if is_sub_req:
+                still_in_flight = sub_req_key in self._in_flight_sub_req_ids
+                self._in_flight_sub_req_ids.discard(sub_req_key)
+                self._in_flight_sub_objs.pop(sub_req_key, None)
+                if not resp_returned:
+                    if not _rollback_early_registered_sub():
+                        if still_in_flight and not self._closing and self._generation == send_gen_recorded:
+                            if popped_f is not None and popped_f.done() and not popped_f.cancelled() and popped_f.exception() is None:
+                                ab_sid = self._extract_sub_id(popped_f.result())
+                                if ab_sid is not None and ab_sid not in self._subs:
+                                    self.schedule_retired_forget(send_gen_recorded, ab_sid)
+                            elif popped_f is None or not popped_f.done() or popped_f.cancelled():
+                                self._abandoned_sub_req_ids.append(sub_req_key)
 
     async def request_public_read(
         self,
@@ -1604,6 +1848,7 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         expected_generation: int | None = None,
         opportunistic: bool = False,
         send_timeout_fn: Callable[[], float] | None = None,
+        sub_obj_for_reg: Subscription | None = None,
     ) -> dict[str, Any]:
         res = await self._exclusive_send_text(
             "public_read",
@@ -1613,6 +1858,7 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             expect_response=True,
             opportunistic=opportunistic,
             send_timeout_fn=send_timeout_fn,
+            sub_obj_for_reg=sub_obj_for_reg,
         )
         assert isinstance(res, dict)
         return res
@@ -1851,7 +2097,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     self._in_flight_otp = None
 
     def _record_stream_error(self, sub: Subscription, err_obj: Any) -> str | None:
-        err_code = str(err_obj["code"]) if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), str) else None
+        raw_ec = err_obj.get("code") if isinstance(err_obj, dict) else None
+        err_code = raw_ec if type(raw_ec) is str else None
         setattr(sub, "error_code", err_code)
         if err_code != "MarketIsClosed":
             err_txt = str(err_obj)
@@ -1863,11 +2110,67 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             self._background_error_code = err_code
         return err_code
 
+    def _invalidate_collided_sub(self, sub_obj: Subscription, col_msg: str) -> None:
+        sub_obj.active = False
+        if sub_obj in self._registry:
+            self._registry.remove(sub_obj)
+        sub_obj.overflow += 1
+        sub_obj.error = col_msg
+        setattr(sub_obj, "error_code", None)
+        if getattr(sub_obj, "non_closed_error", None) is None:
+            setattr(sub_obj, "non_closed_error", col_msg)
+        if self._sticky_non_closed_error is None:
+            self._sticky_non_closed_error = col_msg
+        self._latch_background_failure("subscription", "AmbiguousSubIdCollision", col_msg)
+
     def _register_sub_and_replay_presub(self, sub: Subscription, sub_id: str, initial_frame: dict[str, Any]) -> None:
         """Register live subscription and replay any pre-registration buffered frames through error tracking."""
+        prev_owner = self._subs.get(sub_id)
+        if prev_owner is not None and prev_owner is not sub:
+            # Correlated ACK claimed an already-active subscription ID: fail closed on BOTH owners and retire the ID!
+            self._subs.pop(sub_id, None)
+            col_msg = f"ambiguous_duplicate_active_sub_id:{sub_id}"
+            self._invalidate_collided_sub(prev_owner, col_msg)
+            sub.sub_id = sub_id
+            setattr(sub, "_registered_gen", self._generation)
+            self._invalidate_collided_sub(sub, col_msg)
+            for drop_f in self._pre_sub.pop(sub_id, []):
+                self._frame_recv_ts.pop(id(drop_f), None)
+            self._pre_sub_overflow.pop(sub_id, None)
+            for drop_rf in self._retired_pending_frames.pop(sub_id, []):
+                self._frame_recv_ts.pop(id(drop_rf), None)
+            self._retired_pending_overflow.pop(sub_id, None)
+            self._frame_recv_ts.pop(id(initial_frame), None)
+            if sub_id not in self._retired_sub_ids:
+                self._retired_sub_ids.append(sub_id)
+            self.schedule_retired_forget(self._generation, sub_id)
+            return
+        self._sub_id_revisions[sub_id] = self._sub_id_revisions.get(sub_id, 0) + 1
+        while sub_id in self._forget_scheduled_sub_ids:
+            self._forget_scheduled_sub_ids.remove(sub_id)
+        while sub_id in self._retired_sub_ids:
+            self._retired_sub_ids.remove(sub_id)
         sub.sub_id = sub_id
+        setattr(sub, "_registered_gen", self._generation)
         self._subs[sub_id] = sub
-        self._offer(sub, initial_frame)
+        pre_ov = self._pre_sub_overflow.pop(sub_id, 0)
+        if pre_ov > 0:
+            sub.overflow += pre_ov
+        ret_frs = self._retired_pending_frames.pop(sub_id, [])
+        ret_ov = self._retired_pending_overflow.pop(sub_id, 0)
+        if ret_frs or ret_ov > 0:
+            for r_fr in ret_frs:
+                self._frame_recv_ts.pop(id(r_fr), None)
+            amb_cnt = len(ret_frs) + ret_ov
+            sub.overflow += amb_cnt
+            amb_msg = f"ambiguous_reused_sub_id_pre_ack_frames:{sub_id}:count={amb_cnt}"
+            sub.error = amb_msg
+            setattr(sub, "error_code", None)
+            if getattr(sub, "non_closed_error", None) is None:
+                setattr(sub, "non_closed_error", amb_msg)
+            if self._sticky_non_closed_error is None:
+                self._sticky_non_closed_error = amb_msg
+        # Preserve wire arrival order: replay pre-ACK buffered frames FIRST, then the correlated ACK frame!
         for frame in self._pre_sub.pop(sub_id, []):
             if "error" in frame:
                 self.stats["error_frames"] += 1
@@ -1875,30 +2178,122 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 self._record_stream_error(sub, frame["error"])
                 self._emit("stream_error", sub_id=sub_id, error=sub.error)
                 self._latch_background_failure("subscription", "StreamError", sub.error)
-            self._offer(sub, frame)
+            self._offer(sub, frame, is_ack=False)
+        self._offer(sub, initial_frame, is_ack=True)
 
-    async def subscribe(self, payload: dict[str, Any], queue_maxsize: int | None = None) -> Subscription:
+    async def subscribe(
+        self,
+        payload: dict[str, Any],
+        queue_maxsize: int | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> Subscription:
         sub_payload = dict(payload)
         sub_payload["subscribe"] = 1
         sub = Subscription(sub_payload, queue_maxsize or self.queue_maxsize)
-        send_gen = self._generation
-        resp = await self.request_public_read(sub_payload)
-        if self._generation != send_gen:
-            raise DerivAPIError("connection lost during subscribe: transport generation rotated before registration")
-        sub_id = (resp.get("subscription") or {}).get("id")
-        if not sub_id:
-            raise DerivAPIError(f"no subscription id in response keys={sorted(resp)}")
-        self._registry.append(sub)
-        self._register_sub_and_replay_presub(sub, sub_id, resp)
-        return sub
+        async with self._sub_lifecycle_lock:
+            send_gen = self._generation if expected_generation is None else int(expected_generation)
+            resp: dict[str, Any] | None = None
+            self._pending_sub_registrations += 1
+            try:
+                try:
+                    resp = await self.request_public_read(
+                        sub_payload,
+                        expected_generation=send_gen,
+                        sub_obj_for_reg=sub,
+                    )
+                except ExecutorError as exc_sg:
+                    if self._generation != send_gen:
+                        raise DerivAPIError(
+                            f"connection lost during subscribe: transport generation rotated before send ({exc_sg})"
+                        ) from exc_sg
+                    raise
+                if self._generation != send_gen:
+                    sub.active = False
+                    if sub in self._registry:
+                        self._registry.remove(sub)
+                    if sub.sub_id and self._subs.get(sub.sub_id) is sub:
+                        self._subs.pop(sub.sub_id, None)
+                    raise DerivAPIError("connection lost during subscribe: transport generation rotated before registration")
+                sub_obj = resp.get("subscription") if isinstance(resp, dict) else None
+                raw_sub_id = sub_obj.get("id") if isinstance(sub_obj, dict) else None
+                sub_id = self._as_strict_wire_sub_id(raw_sub_id)
+                if sub_id is None:
+                    raise DerivAPIError(
+                        f"invalid or missing string subscription id in response keys={sorted(resp) if isinstance(resp, dict) else type(resp).__name__}"
+                    )
+                if sub.sub_id is None:
+                    self._register_sub_and_replay_presub(sub, sub_id, resp)
+                # Reject if invalidated by an active-ID collision or late abandoned ACK arriving before subscribe() resumed!
+                if not sub.active or self._subs.get(sub_id) is not sub:
+                    if sub in self._registry:
+                        self._registry.remove(sub)
+                    raise DerivAPIError(sub.error or f"subscription {sub_id} invalidated before registration completed")
+                # Commit to reconnect registry ONLY after caller registration succeeds cleanly on send_gen!
+                if sub not in self._registry:
+                    self._registry.append(sub)
+                return sub
+            finally:
+                if resp is not None:
+                    self._frame_recv_ts.pop(id(resp), None)
+                self._pending_sub_registrations = max(0, self._pending_sub_registrations - 1)
+                if self._pending_sub_registrations == 0 and not self._resubscribing:
+                    for orphan_sid in list(self._pre_sub):
+                        for orphan_fr in self._pre_sub.pop(orphan_sid, []):
+                            self._frame_recv_ts.pop(id(orphan_fr), None)
+                    self._pre_sub_overflow.clear()
+                    for ret_sid in list(self._retired_pending_frames):
+                        for ret_fr in self._retired_pending_frames.pop(ret_sid, []):
+                            self._frame_recv_ts.pop(id(ret_fr), None)
+                    self._retired_pending_overflow.clear()
 
     async def unsubscribe(self, sub: Subscription) -> None:
-        sub.active = False
-        if sub in self._registry:
-            self._registry.remove(sub)
-        if sub.sub_id:
-            self._subs.pop(sub.sub_id, None)
-            await self.request_public_read({"forget": sub.sub_id})
+        async with self._sub_lifecycle_lock:
+            sub.active = False
+            if sub in self._registry:
+                self._registry.remove(sub)
+            sid_u = self._as_strict_wire_sub_id(sub.sub_id)
+            sub_gen = getattr(sub, "_registered_gen", None)
+            if sid_u is None or self._subs.get(sid_u) is not sub or (sub_gen is not None and sub_gen != self._generation):
+                return
+            cur_gen = self._generation
+            self._subs.pop(sid_u, None)
+            if sid_u not in self._retired_sub_ids:
+                self._retired_sub_ids.append(sid_u)
+            try:
+                await self.request_public_read({"forget": sid_u}, timeout=2.0, expected_generation=cur_gen)
+            except BaseException as exc_u:
+                is_uncertain_api = isinstance(exc_u, DerivAPIError) and (
+                    exc_u.code is None
+                    and (
+                        str(exc_u).startswith("timeout waiting for req_id=")
+                        or str(exc_u).startswith("ws_send_timeout_uncertain")
+                    )
+                )
+                is_cancelled = isinstance(exc_u, asyncio.CancelledError)
+                if (
+                    (is_uncertain_api or is_cancelled)
+                    and not self._closing
+                    and self._generation == cur_gen
+                    and self._ws is not None
+                ):
+                    ws_u = self._ws
+                    self._emit(
+                        "unsubscribe_forget_uncertain",
+                        sub_id=sid_u,
+                        generation=cur_gen,
+                        cancelled=is_cancelled,
+                    )
+                    # Synchronously mark generation unsendable BEFORE awaiting close so cancellation cannot leave cur_gen usable!
+                    self._retired_ws = ws_u
+                    self._connected.clear()
+                    self._invalidate_identity()
+                    close_t = self._close_ws_once(ws_u, code=1011, reason="uncertain_unsubscribe_forget")
+                    try:
+                        await asyncio.shield(close_t)
+                    except BaseException:
+                        pass
+                raise
 
     def clear_optional_market_closed_subscription(self, sub: Subscription | None) -> None:
         """Detach a MarketIsClosed optional-pair subscription and clear the background latch iff no other sub has errors."""
@@ -1907,7 +2302,15 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             if sub in self._registry:
                 self._registry.remove(sub)
             if sub.sub_id:
-                self._subs.pop(sub.sub_id, None)
+                sid_s = str(sub.sub_id)
+                if self._subs.get(sid_s) is sub:
+                    self._subs.pop(sid_s, None)
+                if self._pending_sub_registrations == 0 and not self._resubscribing:
+                    for dropped_fr in self._pre_sub.pop(sid_s, []):
+                        self._frame_recv_ts.pop(id(dropped_fr), None)
+                    self._pre_sub_overflow.pop(sid_s, None)
+                if sid_s not in self._retired_sub_ids:
+                    self._retired_sub_ids.append(sid_s)
         if (
             self._background_failed.is_set()
             and is_market_closed_error(self._background_error_code)
@@ -1918,16 +2321,60 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             self._background_error = None
             self._background_error_code = None
 
-    def _dispatch(self, frame: dict[str, Any]) -> None:
-        """Preserve structured Deriv wire error codes, isolate late ping replies, and keep silence_timeout_s stream-driven."""
-        rid = frame.get("req_id")
+    def _offer(self, sub: Subscription, frame: dict[str, Any], *, is_ack: bool = False) -> None:
+        ts_pair = self._frame_recv_ts.pop(id(frame), None)
+        prev_ov = sub.overflow
+        super()._offer(sub, frame)
+        if sub.overflow == prev_ov:
+            rm_val, rw_val = ts_pair if ts_pair is not None else (time.monotonic(), time.time())
+            arr = getattr(sub, "_recv_monos", None)
+            if arr is None:
+                arr = deque()
+                setattr(sub, "_recv_monos", arr)
+            arr.append(rm_val)
+            w_arr = getattr(sub, "_recv_walls", None)
+            if w_arr is None:
+                w_arr = deque()
+                setattr(sub, "_recv_walls", w_arr)
+            w_arr.append(rw_val)
+            a_arr = getattr(sub, "_is_ack_flags", None)
+            if a_arr is None:
+                a_arr = deque()
+                setattr(sub, "_is_ack_flags", a_arr)
+            a_arr.append(bool(is_ack))
+
+    def _dispatch(
+        self,
+        frame: dict[str, Any],
+        *,
+        recv_mono: float | None = None,
+        recv_wall: float | None = None,
+    ) -> None:
+        """Preserve structured Deriv wire error codes, isolate late ping/retired/abandoned/malformed frames, preserve receipt timestamps, and keep silence_timeout_s stream-driven."""
+        if self._closing:
+            return
+        rm_in = recv_mono if recv_mono is not None else time.monotonic()
+        rw_in = recv_wall if recv_wall is not None else time.time()
+        if not isinstance(frame, dict):
+            self.stats["frames"] += 1
+            self.stats["unmatched_frames"] += 1
+            return
+        rid_raw = frame.get("req_id")
+        if rid_raw is not None and type(rid_raw) is not int:
+            self.stats["frames"] += 1
+            if "error" in frame:
+                self.stats["error_frames"] += 1
+            self.stats["unmatched_frames"] += 1
+            self.unmatched_ring.append(frame)
+            return
+        rid = rid_raw
         fut = self._pending.get(rid) if rid is not None else None
         is_marked_ping = (
             frame.get("msg_type") == "ping"
             or "ping" in frame
             or (isinstance(frame.get("echo_req"), dict) and "ping" in frame["echo_req"])
         )
-        is_ping_req_id = isinstance(rid, int) and not isinstance(rid, bool) and rid >= _PING_REQ_ID_BASE
+        is_ping_req_id = type(rid) is int and rid >= _PING_REQ_ID_BASE
         if (fut is None or fut.done()) and (is_marked_ping or is_ping_req_id):
             self.stats["frames"] += 1
             if "error" in frame:
@@ -1936,19 +2383,143 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             self.unmatched_ring.append(frame)
             self._emit("late_ping_reply", req_id=rid, has_error=("error" in frame))
             return
-        if (fut is None or fut.done()) and "error" in frame:
-            sub_id = (frame.get("subscription") or {}).get("id")
-            if sub_id is None:
-                body = frame.get(str(frame.get("msg_type")))
-                if isinstance(body, dict):
-                    sub_id = body.get("id")
-            sub = self._subs.get(sub_id) if sub_id else None
-            if sub is not None:
-                self._record_stream_error(sub, frame["error"])
+        sub_id_early: str | None = None
+        if fut is None or fut.done():
+            raw_sub_obj = frame.get("subscription")
+            if raw_sub_obj is not None and not isinstance(raw_sub_obj, dict):
+                self.stats["frames"] += 1
+                if "error" in frame:
+                    self.stats["error_frames"] += 1
+                self.stats["unmatched_frames"] += 1
+                self.unmatched_ring.append(frame)
+                return
+            raw_sid_base = raw_sub_obj.get("id") if isinstance(raw_sub_obj, dict) else None
+            if raw_sid_base is None:
+                mt_raw = frame.get("msg_type")
+                raw_body = frame.get(str(mt_raw))
+                if isinstance(raw_body, dict):
+                    raw_sid_base = raw_body.get("id")
+            if raw_sid_base is not None and self._as_strict_wire_sub_id(raw_sid_base) is None:
+                self.stats["frames"] += 1
+                if "error" in frame:
+                    self.stats["error_frames"] += 1
+                self.stats["unmatched_frames"] += 1
+                self.unmatched_ring.append(frame)
+                return
+            sub_id_early = self._as_strict_wire_sub_id(raw_sid_base)
+            req_key_cur = (self._generation, rid) if type(rid) is int else None
+            is_abandoned_in_flight = bool(
+                req_key_cur is not None
+                and req_key_cur in self._in_flight_sub_req_ids
+                and (fut is None or fut.cancelled())
+            )
+            is_abandoned_recorded = bool(req_key_cur is not None and req_key_cur in self._abandoned_sub_req_ids)
+            if is_abandoned_in_flight or is_abandoned_recorded:
+                assert req_key_cur is not None
+                self._in_flight_sub_req_ids.discard(req_key_cur)
+                self._in_flight_sub_objs.pop(req_key_cur, None)
+                try:
+                    self._abandoned_sub_req_ids.remove(req_key_cur)
+                except ValueError:
+                    pass
+                if sub_id_early is not None:
+                    if sub_id_early in self._subs:
+                        # Late abandoned ACK collides with an already-bound active subscription on the same ID: fail closed!
+                        sub_col = self._subs.pop(sub_id_early, None)
+                        if sub_col is not None:
+                            self._invalidate_collided_sub(sub_col, f"ambiguous_abandoned_ack_sub_id_collision:{sub_id_early}")
+                        if sub_id_early not in self._retired_sub_ids:
+                            self._retired_sub_ids.append(sub_id_early)
+                    self.schedule_retired_forget(self._generation, sub_id_early)
+                self.stats["frames"] += 1
+                if "error" in frame:
+                    self.stats["error_frames"] += 1
+                self.stats["unmatched_frames"] += 1
+                self.unmatched_ring.append(frame)
+                self._emit("late_abandoned_sub_reply", req_id=rid, sub_id=sub_id_early, has_error=("error" in frame))
+                return
+            if sub_id_early is not None and sub_id_early not in self._subs and sub_id_early in self._retired_sub_ids:
+                if self._pending_sub_registrations > 0 or self._resubscribing:
+                    # Quarantine pre-ACK frames for potentially reused retired IDs with bounded loss accounting!
+                    q_ret = self._retired_pending_frames.setdefault(sub_id_early, [])
+                    if len(q_ret) < 256:
+                        q_ret.append(frame)
+                    else:
+                        self._retired_pending_overflow[sub_id_early] = self._retired_pending_overflow.get(sub_id_early, 0) + 1
+                self.stats["frames"] += 1
+                if "error" in frame:
+                    self.stats["error_frames"] += 1
+                self.stats["unmatched_frames"] += 1
+                self.unmatched_ring.append(frame)
+                return
+            if (
+                sub_id_early is not None
+                and sub_id_early not in self._subs
+                and self._pending_sub_registrations == 0
+                and not self._resubscribing
+            ):
+                self.stats["frames"] += 1
+                if "error" in frame:
+                    self.stats["error_frames"] += 1
+                self.stats["unmatched_frames"] += 1
+                self.unmatched_ring.append(frame)
+                return
+            if sub_id_early is not None and sub_id_early in self._subs and isinstance(frame.get("tick"), dict):
+                sub_active_sym = self._subs[sub_id_early]
+                exp_sym_d = sub_active_sym.payload.get("ticks")
+                if isinstance(exp_sym_d, str) and "symbol" in frame["tick"] and frame["tick"].get("symbol") != exp_sym_d:
+                    self._subs.pop(sub_id_early, None)
+                    self._invalidate_collided_sub(
+                        sub_active_sym,
+                        f"ambiguous_symbol_mismatch_on_sub_id:{sub_id_early}:got={frame['tick'].get('symbol')!r}:expected={exp_sym_d!r}",
+                    )
+                    if sub_id_early not in self._retired_sub_ids:
+                        self._retired_sub_ids.append(sub_id_early)
+                    self.schedule_retired_forget(self._generation, sub_id_early)
+                    self.stats["frames"] += 1
+                    self.stats["unmatched_frames"] += 1
+                    self.unmatched_ring.append(frame)
+                    return
+            if "error" in frame:
+                sub = self._subs.get(sub_id_early) if sub_id_early else None
+                if sub is not None:
+                    self._record_stream_error(sub, frame["error"])
         had_subs = bool(self._subs)
         prev_last_frame_at = self._last_frame_at
         prev_stream_frames = self.stats["stream_frames"]
+        prev_unmatched = self.stats["unmatched_frames"]
+        prev_pre_len = len(self._pre_sub.get(sub_id_early, ())) if sub_id_early is not None else 0
+        was_pending_live = bool(fut is not None and not fut.done())
+        self._frame_recv_ts[id(frame)] = (rm_in, rw_in)
         super()._dispatch(frame)
+        # Provisionally bind correlated subscribe ACK on the receive path for frame delivery (reconnect registry updated only after subscribe() succeeds)!
+        if was_pending_live and type(rid) is int:
+            sub_obj_ack = self._in_flight_sub_objs.pop((self._generation, rid), None)
+            if sub_obj_ack is not None and "error" not in frame:
+                raw_ack_sub = frame.get("subscription")
+                ack_sid = self._as_strict_wire_sub_id(
+                    raw_ack_sub.get("id") if isinstance(raw_ack_sub, dict) else None
+                )
+                if ack_sid is not None:
+                    self._register_sub_and_replay_presub(sub_obj_ack, ack_sid, frame)
+        # Keep receipt timestamp ONLY if frame was retained by a live pending future (no error, not yet offered) or appended into _pre_sub!
+        kept_in_pending = was_pending_live and ("error" not in frame) and (id(frame) in self._frame_recv_ts)
+        kept_in_presub = bool(
+            sub_id_early is not None
+            and not was_pending_live
+            and self.stats["stream_frames"] == prev_stream_frames
+            and len(self._pre_sub.get(sub_id_early, ())) > prev_pre_len
+        )
+        if (not kept_in_pending and not kept_in_presub) or self.stats["unmatched_frames"] != prev_unmatched:
+            self._frame_recv_ts.pop(id(frame), None)
+        if (
+            sub_id_early is not None
+            and not was_pending_live
+            and sub_id_early not in self._subs
+            and self.stats["stream_frames"] == prev_stream_frames
+            and self.stats["unmatched_frames"] != prev_unmatched
+        ):
+            self._pre_sub_overflow[sub_id_early] = self._pre_sub_overflow.get(sub_id_early, 0) + 1
         # When subscriptions are active, ONLY subscription stream frames refresh silence_timeout_s;
         # request replies (ping/pong, bare req_id errors) and unmatched frames cannot mask a dead tick stream.
         if had_subs and self.stats["stream_frames"] == prev_stream_frames:
@@ -1967,13 +2538,14 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 continue
             except asyncio.CancelledError:
                 return
+            rm_rd, rw_rd = time.monotonic(), time.time()
             try:
                 frame = strict_json_loads_wire(raw)
             except (json.JSONDecodeError, DerivAPIError, TypeError) as exc:
                 self.stats["decode_errors"] += 1
                 self._emit("decode_error", raw_prefix=str(raw)[:80], error=str(exc)[:120])
                 continue
-            self._dispatch(frame)
+            self._dispatch(frame, recv_mono=rm_rd, recv_wall=rw_rd)
 
     async def _reconnect_and_resubscribe(self, exc: Exception) -> bool:
         t0 = time.monotonic()
@@ -2002,10 +2574,16 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             return False
         self._subs.clear()
         self._pre_sub.clear()
+        self._pre_sub_overflow.clear()
+        self._retired_pending_frames.clear()
+        self._retired_pending_overflow.clear()
+        self._in_flight_sub_objs.clear()
+        self._frame_recv_ts.clear()
         active_subs = [s for s in list(self._registry) if s.active]
         resolved_ids: set[int] = set()
         pending_subs: dict[int, Subscription] = {}
         sub_transport_err: str | None = None
+        self._resubscribing = True
         try:
             for sub in active_subs:
                 rid = await self._exclusive_send_text(
@@ -2020,21 +2598,25 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     sub_transport_err = f"resubscribe timeout after {self.request_timeout}s"
                     break
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
+                rm_rc, rw_rc = time.monotonic(), time.time()
                 try:
                     frame = strict_json_loads_wire(raw)
                 except (json.JSONDecodeError, DerivAPIError, TypeError):
                     self.stats["decode_errors"] += 1
                     continue
+                if not isinstance(frame, dict):
+                    self.stats["frames"] += 1
+                    self.stats["unmatched_frames"] += 1
+                    continue
                 rid = frame.get("req_id")
-                if rid in pending_subs:
+                if type(rid) is int and rid in pending_subs:
                     sub = pending_subs.pop(rid)
                     resolved_ids.add(id(sub))
                     if "error" in frame:
                         err_obj = frame["error"]
                         sub.error = f"resubscribe failed: {err_obj}"
-                        err_code = (
-                            str(err_obj["code"]) if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), str) else None
-                        )
+                        raw_ec = err_obj.get("code") if isinstance(err_obj, dict) else None
+                        err_code = raw_ec if type(raw_ec) is str else None
                         setattr(sub, "error_code", err_code)
                         if err_code != "MarketIsClosed":
                             if getattr(sub, "non_closed_error", None) is None:
@@ -2042,9 +2624,11 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                             if self._sticky_non_closed_error is None:
                                 self._sticky_non_closed_error = sub.error
                         continue
-                    new_id = (frame.get("subscription") or {}).get("id")
-                    if not new_id:
-                        sub.error = "resubscribe returned no subscription id"
+                    raw_sub_obj = frame.get("subscription")
+                    raw_new_id = raw_sub_obj.get("id") if isinstance(raw_sub_obj, dict) else None
+                    new_id = self._as_strict_wire_sub_id(raw_new_id)
+                    if new_id is None:
+                        sub.error = f"resubscribe returned invalid subscription id: {raw_new_id!r}"
                         setattr(sub, "error_code", None)
                         if getattr(sub, "non_closed_error", None) is None:
                             setattr(sub, "non_closed_error", sub.error)
@@ -2054,12 +2638,27 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     sub.resubscribes += 1
                     sub.error = None
                     setattr(sub, "error_code", None)
-                    self._register_sub_and_replay_presub(sub, new_id, frame)
+                    self._frame_recv_ts[id(frame)] = (rm_rc, rw_rc)
+                    try:
+                        self._register_sub_and_replay_presub(sub, new_id, frame)
+                    finally:
+                        self._frame_recv_ts.pop(id(frame), None)
                 else:
-                    self._dispatch(frame)
+                    self._dispatch(frame, recv_mono=rm_rc, recv_wall=rw_rc)
         except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed, DerivAPIError) as sub_exc:
             sub_transport_err = str(sub_exc)[:200] or type(sub_exc).__name__
             self._emit("resubscribe_transport_failure", error=sub_transport_err)
+        finally:
+            self._resubscribing = False
+            if self._pending_sub_registrations == 0:
+                for orphan_sid in list(self._pre_sub):
+                    for orphan_fr in self._pre_sub.pop(orphan_sid, []):
+                        self._frame_recv_ts.pop(id(orphan_fr), None)
+                self._pre_sub_overflow.clear()
+                for ret_sid in list(self._retired_pending_frames):
+                    for ret_fr in self._retired_pending_frames.pop(ret_sid, []):
+                        self._frame_recv_ts.pop(id(ret_fr), None)
+                self._retired_pending_overflow.clear()
         for sub in active_subs:
             if id(sub) not in resolved_ids:
                 inc_msg = f"resubscribe incomplete: {sub_transport_err or 'timeout'}"
@@ -5470,9 +6069,35 @@ MARKET_CLOSED_LONG_PROBE_S = 1800.0
 MARKET_CLOSED_REOPEN_RETRY_S = 30.0
 RECONCILE_POLL_INTERVAL_S = 5.0
 APP_PING_INTERVAL_S = 30.0
+PUBLIC_TICK_REDUNDANT_SLOTS = 2
+PUBLIC_SLOT_MAX_LIFETIME_S = 2700.0
+PUBLIC_SLOT_HARD_MAX_LIFETIME_MULT = 2.5
+PUBLIC_SLOT_INITIAL_STAGGER_S = 1350.0
+PUBLIC_SHADOW_REDIAL_BACKOFF_S = 5.0
+PUBLIC_SHADOW_REDIAL_CAP_S = 60.0
 HISTORY_REQUEST_SPACING_S = 2.6
 LOOP_SLEEP_S = 0.15
+MAX_VALID_TICK_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z; strictly inside int64 & pandas nanosecond Timestamp bounds
+MAX_FUTURE_TICK_SKEW_S = 5  # Reject future-dated ticks >5s ahead of receipt wall clock so one peer cannot poison watermark
+MAX_PAIR_LIVE_TICK_AGE_S = 120  # Reject scoring or warmup if a required pair's live tick is >120s old
+MAX_SAME_SECOND_QUOTES = 4096  # Hard fail-closed cap per integer second (never evict prefixes)
+PUBLIC_SLOT_PAIR_STALE_GRACE_S = 15.0  # Grace before retiring a slot lagging behind live cur_max on one pair
 _MARKET_OPEN_AT_RE = re.compile(r"Market will open at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+@dataclass
+class _PublicTickSlot:
+    slot_id: int
+    reader_id: int
+    client: SotaDerivAsyncClient
+    subs: dict[str, Subscription]
+    gen: int
+    opened_mono: float
+    rollover_at_mono: float
+    subscribed_mono: dict[str, float] = field(default_factory=dict)
+    pair_last_epoch: dict[str, int] = field(default_factory=dict)
+    pair_max_seen_epoch: dict[str, int] = field(default_factory=dict)
+    pair_lag_since_mono: dict[str, float] = field(default_factory=dict)
 
 
 def is_market_closed_error(err: BaseException | str | None) -> bool:
@@ -5480,8 +6105,8 @@ def is_market_closed_error(err: BaseException | str | None) -> bool:
     if err is None:
         return False
     if isinstance(err, DerivAPIError):
-        return err.code == "MarketIsClosed"
-    if isinstance(err, str):
+        return type(err.code) is str and err.code == "MarketIsClosed"
+    if type(err) is str:
         return err == "MarketIsClosed"
     return False
 
@@ -5641,7 +6266,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     raise ExecutorError("production send refused under handoff lock: latch or KILL active")
 
             async with AsyncExitStack() as stack:
-                pub_client: SotaDerivAsyncClient | None = None
+                target_public_slots = int(getattr(args, "public_tick_slots", PUBLIC_TICK_REDUNDANT_SLOTS))
+                if target_public_slots not in (1, 2):
+                    raise ExecutorError(f"unsupported public_tick_slots={target_public_slots!r}; expected 1 or 2")
                 tick_buf: LiveTickBuffer | None = None
                 if not latched_recovery_only:
                     tick_buf = LiveTickBuffer(pairs=pairs_needed, store_dir=tick_store_dir)
@@ -5661,8 +6288,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 await executor.ensure_authenticated()
                 await executor.reconcile_open_contracts(conn)
 
-                subs: dict[str, Subscription] = {}
-                live_pub_gen: int | None = None
+                slots: dict[int, _PublicTickSlot] = {}
                 probe_task: (
                     asyncio.Task[
                         tuple[
@@ -5671,10 +6297,41 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             int | None,
                             BaseException | str | None,
                             list[str],
+                            dict[str, float],
+                            dict[str, float],
+                            dict[str, int],
+                            dict[str, tuple[list[int], list[float]]],
                         ]
                     ]
                     | None
                 ) = None
+                shadow_task: (
+                    asyncio.Task[
+                        tuple[
+                            str,
+                            int,
+                            SotaDerivAsyncClient | None,
+                            dict[str, Subscription],
+                            int | None,
+                            BaseException | str | None,
+                            list[str],
+                            dict[str, float],
+                            dict[str, int],
+                            dict[str, float],
+                        ]
+                    ]
+                    | None
+                ) = None
+                next_reader_id = 0
+
+                def _alloc_reader_id() -> int:
+                    nonlocal next_reader_id
+                    next_reader_id += 1
+                    return next_reader_id
+
+                shadow_next_dial_mono = 0.0
+                shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                shadow_fail_streak = 0
                 closing_tasks: set[asyncio.Task[Any]] = set()
                 market_closed_standby = False
                 market_closed_next_probe_wall = 0.0
@@ -5711,6 +6368,43 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     reaper = asyncio.create_task(_reap_cancelled(old_t))
                     closing_tasks.add(reaper)
                     reaper.add_done_callback(closing_tasks.discard)
+
+                def _retire_shadow_task_bg() -> None:
+                    nonlocal shadow_task
+                    if shadow_task is None:
+                        return
+                    old_s = shadow_task
+                    shadow_task = None
+                    if old_s.done():
+                        if not old_s.cancelled() and old_s.exception() is None:
+                            res_s = old_s.result()
+                            if isinstance(res_s, tuple) and len(res_s) >= 3 and res_s[2] is not None:
+                                _schedule_public_close(res_s[2])
+                        return
+                    old_s.cancel()
+
+                    async def _reap_shadow(t_ref: asyncio.Task[Any]) -> None:
+                        try:
+                            res_r = await t_ref
+                            if isinstance(res_r, tuple) and len(res_r) >= 3 and res_r[2] is not None:
+                                _schedule_public_close(res_r[2])
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            pass
+
+                    reaper_s = asyncio.create_task(_reap_shadow(old_s))
+                    closing_tasks.add(reaper_s)
+                    reaper_s.add_done_callback(closing_tasks.discard)
+
+                def _compute_slot_rollover_mono(now_m: float, peer: _PublicTickSlot | None) -> float:
+                    max_life = max(0.05, float(PUBLIC_SLOT_MAX_LIFETIME_S))
+                    half_life = min(max_life, max(0.025, float(PUBLIC_SLOT_INITIAL_STAGGER_S)))
+                    if peer is not None:
+                        peer_rem = max(0.0, peer.rollover_at_mono - now_m)
+                        if peer_rem > (max_life - half_life * 0.5):
+                            return now_m + half_life
+                    return now_m + max_life
 
                 def _inspect_public_health(
                     cli: SotaDerivAsyncClient, cur_subs: dict[str, Subscription]
@@ -5749,33 +6443,531 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             raise ExecutorError(f"public tick WS background failure: {cli._background_error}")
                     return closed_reason_h, closed_pairs_h
 
-                def _drain_valid_sub_ticks(
+                recent_second_state: dict[tuple[str, int], tuple[int, list[float], list[float]]] = {}
+                peer_second_pos: dict[tuple[int, str, int], int] = {}
+                pair_max_adv_mono: dict[str, float] = {}
+                pair_prev_max_before_adv: dict[str, int] = {}
+
+                def _record_pair_max_advance(pair_m: str, prev_max_m: int | None, new_max_m: int | None) -> None:
+                    if new_max_m is None:
+                        return
+                    if prev_max_m is None or new_max_m > prev_max_m:
+                        if prev_max_m is not None:
+                            pair_prev_max_before_adv[pair_m] = prev_max_m
+                        pair_max_adv_mono[pair_m] = time.monotonic()
+                        cutoff_ep = new_max_m - 65
+                        for k_rs in [k for k in recent_second_state if k[0] == pair_m and k[1] < cutoff_ep]:
+                            recent_second_state.pop(k_rs, None)
+                        for k_pp in [k for k in peer_second_pos if k[1] == pair_m and k[2] < cutoff_ep]:
+                            peer_second_pos.pop(k_pp, None)
+
+                def _seed_recent_second_state_from_staged(
+                    pair_s: str,
+                    rid_s: int,
+                    staged_le: list[int],
+                    staged_lp: list[float],
+                    now_m_s: float,
+                ) -> None:
+                    """Seed recent_second_state & peer_second_pos with exact staged live quotes (no prefix truncation)."""
+                    assert tick_buf is not None
+                    for k_rs in [k for k in recent_second_state if k[0] == pair_s]:
+                        recent_second_state.pop(k_rs, None)
+                    for k_pp in [k for k in peer_second_pos if k[1] == pair_s]:
+                        peer_second_pos.pop(k_pp, None)
+                    if not tick_buf._epochs[pair_s] or not tick_buf._prices[pair_s]:
+                        return
+                    new_max_s = int(tick_buf._epochs[pair_s][-1])
+                    cutoff_s = new_max_s - 65
+                    by_ep: dict[int, list[float]] = {}
+                    for ep_s, px_s in zip(staged_le, staged_lp):
+                        if cutoff_s <= ep_s <= new_max_s:
+                            by_ep.setdefault(ep_s, []).append(px_s)
+                    for ep_s, qs_s in by_ep.items():
+                        recent_second_state[(pair_s, ep_s)] = (rid_s, qs_s, [now_m_s] * len(qs_s))
+                        peer_second_pos[(rid_s, pair_s, ep_s)] = len(qs_s)
+
+                def _validate_tick_values(
+                    ep_i: int,
+                    px_f: float,
+                    pair_label: str,
+                    *,
+                    check_future: bool = True,
+                    ref_wall_epoch: float | None = None,
+                ) -> tuple[int, float]:
+                    max_allowed_ep = MAX_VALID_TICK_EPOCH
+                    if check_future:
+                        now_ref_ep = int(ref_wall_epoch if ref_wall_epoch is not None else time.time())
+                        max_allowed_ep = min(max_allowed_ep, now_ref_ep + int(MAX_FUTURE_TICK_SKEW_S))
+                    if ep_i <= 0 or ep_i > max_allowed_ep or not math.isfinite(px_f) or px_f <= 0.0:
+                        raise ExecutorError(f"invalid public tick values on {pair_label}: epoch={ep_i} quote={px_f!r}")
+                    return ep_i, px_f
+
+                def _validate_raw_history_response(resp: Any, pair_label: str) -> None:
+                    if not isinstance(resp, dict) or not isinstance(resp.get("history"), dict):
+                        raise ExecutorError(f"malformed ticks_history response on {pair_label}: {resp!r}")
+                    hist = resp["history"]
+                    raw_t = hist.get("times")
+                    raw_p = hist.get("prices")
+                    if not isinstance(raw_t, list) or not isinstance(raw_p, list) or len(raw_t) != len(raw_p):
+                        raise ExecutorError(
+                            f"malformed ticks_history arrays on {pair_label}: times={type(raw_t).__name__} prices={type(raw_p).__name__}"
+                        )
+                    for rt, rp in zip(raw_t, raw_p):
+                        if isinstance(rt, bool) or isinstance(rp, bool) or rt is None or rp is None:
+                            raise ExecutorError(f"malformed ticks_history element on {pair_label}: epoch={rt!r} price={rp!r}")
+                        if isinstance(rt, float) and (not math.isfinite(rt) or not rt.is_integer()):
+                            raise ExecutorError(f"non-integer ticks_history epoch on {pair_label}: {rt!r}")
+                        try:
+                            ep_h = int(rt)
+                            px_h = float(rp)
+                        except (TypeError, ValueError, OverflowError) as exc_h:
+                            raise ExecutorError(f"malformed ticks_history element on {pair_label}: {exc_h}") from exc_h
+                        _validate_tick_values(ep_h, px_h, pair_label, check_future=True)
+
+                def _parse_valid_tick(
+                    tk: Any,
+                    pair_label: str,
+                    *,
+                    ref_wall_epoch: float | None = None,
+                ) -> tuple[int, float]:
+                    if not isinstance(tk, dict) or "epoch" not in tk or "quote" not in tk:
+                        raise ExecutorError(f"malformed public tick payload on {pair_label}: {tk!r}")
+                    expected_sym = SOTA_DERIV_SYMBOLS.get(pair_label)
+                    if expected_sym is not None:
+                        raw_sym = tk.get("symbol")
+                        if type(raw_sym) is not str or raw_sym != expected_sym:
+                            raise ExecutorError(
+                                f"mismatched or missing public tick symbol on {pair_label}: got={raw_sym!r} expected={expected_sym!r}"
+                            )
+                    raw_ep = tk.get("epoch")
+                    raw_px = tk.get("quote")
+                    if isinstance(raw_ep, bool) or isinstance(raw_px, bool) or raw_ep is None or raw_px is None:
+                        raise ExecutorError(f"malformed public tick payload on {pair_label}: epoch={raw_ep!r} quote={raw_px!r}")
+                    if isinstance(raw_ep, float) and (not math.isfinite(raw_ep) or not raw_ep.is_integer()):
+                        raise ExecutorError(f"non-integer public tick epoch on {pair_label}: {raw_ep!r}")
+                    try:
+                        ep_i = int(raw_ep)
+                        px_f = float(raw_px)
+                    except (TypeError, ValueError, OverflowError) as exc_t:
+                        raise ExecutorError(f"malformed public tick payload on {pair_label}: {exc_t}") from exc_t
+                    return _validate_tick_values(ep_i, px_f, pair_label, check_future=True, ref_wall_epoch=ref_wall_epoch)
+
+                def _collect_valid_sub_ticks(
                     cur_subs: dict[str, Subscription],
                     *,
-                    target_lists: tuple[dict[str, list[int]], dict[str, list[float]]] | None = None,
-                    use_sorted_merge: bool = False,
-                ) -> None:
-                    assert tick_buf is not None
+                    pairs: set[str] | None = None,
+                ) -> dict[str, tuple[list[int], list[float], list[float], list[bool]]]:
+                    """Drain and strictly validate queued ticks against receipt wall time BEFORE mutating tick_buf."""
+                    parsed_by_pair: dict[str, tuple[list[int], list[float], list[float], list[bool]]] = {}
                     for p_d, sub_d in cur_subs.items():
+                        if pairs is not None and p_d not in pairs:
+                            continue
                         if sub_d.overflow > 0:
                             raise ExecutorError(f"public tick queue overflow on {p_d}: overflow={sub_d.overflow}")
                         es: list[int] = []
                         ps: list[float] = []
+                        rms: list[float] = []
+                        acks: list[bool] = []
+                        recv_arr = getattr(sub_d, "_recv_monos", None)
+                        wall_arr = getattr(sub_d, "_recv_walls", None)
+                        ack_arr = getattr(sub_d, "_is_ack_flags", None)
                         while not sub_d.queue.empty():
                             fr = sub_d.queue.get_nowait()
-                            tk = fr.get("tick")
-                            if isinstance(tk, dict) and "epoch" in tk and "quote" in tk:
-                                es.append(int(tk["epoch"]))
-                                ps.append(float(tk["quote"]))
-                        if not es:
-                            continue
-                        if target_lists is not None:
-                            target_lists[0][p_d].extend(es)
-                            target_lists[1][p_d].extend(ps)
-                        elif use_sorted_merge:
-                            tick_buf.merge_sorted_ticks(p_d, es, ps)  # type: ignore[arg-type]
+                            rm = recv_arr.popleft() if (recv_arr is not None and recv_arr) else time.monotonic()
+                            rw = wall_arr.popleft() if (wall_arr is not None and wall_arr) else time.time()
+                            is_a = bool(ack_arr.popleft()) if (ack_arr is not None and ack_arr) else False
+                            if "tick" in fr:
+                                ep_i, px_f = _parse_valid_tick(fr.get("tick"), p_d, ref_wall_epoch=rw)
+                                es.append(ep_i)
+                                ps.append(px_f)
+                                rms.append(rm)
+                                acks.append(is_a)
+                        if es:
+                            parsed_by_pair[p_d] = (es, ps, rms, acks)
+                    return parsed_by_pair
+
+                def _append_seen_quote(
+                    seen_qs: list[float],
+                    commit_ms: list[float],
+                    px_f: float,
+                    rm_f: float,
+                    pair_a: str,
+                    ep_a: int,
+                ) -> int:
+                    if len(seen_qs) >= MAX_SAME_SECOND_QUOTES:
+                        raise ExecutorError(f"excessive_same_second_ticks:{pair_a}:{ep_a}")
+                    seen_qs.append(px_f)
+                    commit_ms.append(rm_f)
+                    return len(seen_qs)
+
+                def _ingest_slot_ticks_ordered(
+                    slot_obj: _PublicTickSlot | None,
+                    pair: str,
+                    es: list[int],
+                    ps: list[float],
+                    rms: list[float] | None = None,
+                    *,
+                    ack_flags: list[bool] | None = None,
+                    ignore_initial_unmatched_ack: bool = False,
+                    dry_run: bool = False,
+                    sub_m_override: float | None = None,
+                    allow_single_slot_tail_correction: bool = False,
+                ) -> None:
+                    """Ingest (or dry-run validate) ticks using one unified set of cursor, order, and 4,096-cap rules."""
+                    assert tick_buf is not None
+                    if not es:
+                        return
+                    rid = slot_obj.reader_id if slot_obj is not None else -1
+                    sub_m = (
+                        slot_obj.subscribed_mono.get(pair, slot_obj.opened_mono)
+                        if slot_obj is not None
+                        else float(sub_m_override or 0.0)
+                    )
+                    live_rids = {s_l.reader_id for s_l in slots.values()}
+                    arr_rms = rms if (rms is not None and len(rms) == len(es)) else [time.monotonic()] * len(es)
+                    arr_acks = ack_flags if (ack_flags is not None and len(ack_flags) == len(es)) else [False] * len(es)
+                    pending_rescue: dict[int, float] = {}
+                    de = tick_buf._epochs[pair]
+                    cur_max: int | None = int(de[-1]) if de else None
+                    tail_len_init = min(len(de), 65)
+                    existing_tail_epochs: set[int] = {int(de[-1 - i]) for i in range(tail_len_init)}
+                    wire_max: int | None = slot_obj.pair_max_seen_epoch.get(pair) if slot_obj is not None else None
+                    local_rs: dict[int, tuple[int, list[float], list[float]]] = {}
+                    local_pos: dict[int, int] = {}
+
+                    def _get_rs(ep_k: int) -> tuple[int, list[float], list[float]] | None:
+                        if dry_run:
+                            if ep_k in local_rs:
+                                return local_rs[ep_k]
+                            base_rs = recent_second_state.get((pair, ep_k))
+                            if base_rs is None:
+                                return None
+                            copied = (base_rs[0], list(base_rs[1]), list(base_rs[2]))
+                            local_rs[ep_k] = copied
+                            return copied
+                        return recent_second_state.get((pair, ep_k))
+
+                    def _set_rs(ep_k: int, val_k: tuple[int, list[float], list[float]]) -> None:
+                        if dry_run:
+                            local_rs[ep_k] = val_k
                         else:
-                            tick_buf.ingest_ticks(p_d, es, ps)
+                            recent_second_state[(pair, ep_k)] = val_k
+
+                    def _get_pos(ep_k: int) -> int:
+                        if dry_run:
+                            if ep_k in local_pos:
+                                return local_pos[ep_k]
+                            return 0 if rid < 0 else peer_second_pos.get((rid, pair, ep_k), 0)
+                        return peer_second_pos.get((rid, pair, ep_k), 0)
+
+                    def _set_pos(ep_k: int, val_p: int) -> None:
+                        if dry_run:
+                            local_pos[ep_k] = val_p
+                        else:
+                            peer_second_pos[(rid, pair, ep_k)] = val_p
+
+                    def _flush_pending_rescue() -> None:
+                        nonlocal de, cur_max, existing_tail_epochs
+                        if not pending_rescue:
+                            return
+                        if dry_run:
+                            existing_tail_epochs.update(pending_rescue.keys())
+                            pending_rescue.clear()
+                            return
+                        prev_m_r = int(de[-1]) if de else None
+                        r_eps = list(pending_rescue.keys())
+                        r_pxs = list(pending_rescue.values())
+                        pending_rescue.clear()
+                        tick_buf.merge_sorted_ticks(pair, r_eps, r_pxs)  # type: ignore[arg-type]
+                        de = tick_buf._epochs[pair]
+                        new_m_r = int(de[-1]) if de else None
+                        cur_max = new_m_r
+                        _record_pair_max_advance(pair, prev_m_r, new_m_r)
+                        tail_len_f = min(len(de), 65)
+                        existing_tail_epochs = {int(de[-1 - i]) for i in range(tail_len_f)}
+
+                    for tick_idx, (ep_i, px_f, rm_f, is_ack_here) in enumerate(zip(es, ps, arr_rms, arr_acks)):
+                        prev_wire_ep = wire_max
+                        if wire_max is None or ep_i > wire_max:
+                            wire_max = ep_i
+                            if not dry_run and slot_obj is not None:
+                                slot_obj.pair_max_seen_epoch[pair] = wire_max
+                        if not dry_run:
+                            de = tick_buf._epochs[pair]
+                            cur_max = int(de[-1]) if de else None
+                        anchored = False
+                        if cur_max is not None and (cur_max - 60) <= ep_i < cur_max:
+                            # Never allow a reader whose wire already observed any tick > ep_i (even unmatched) to rewind ep_i
+                            # unless single-slot standby is applying an explicit closing-tail correction (still enforcing 4,096 cap)!
+                            if prev_wire_ep is not None and ep_i < prev_wire_ep and not allow_single_slot_tail_correction:
+                                continue
+                            own_late = _get_rs(ep_i)
+                            if (ep_i not in existing_tail_epochs or allow_single_slot_tail_correction) and own_late is None:
+                                _set_rs(ep_i, (rid, [px_f], [rm_f]))
+                                _set_pos(ep_i, 1)
+                                pending_rescue[ep_i] = px_f
+                                anchored = True
+                            elif own_late is not None:
+                                own_rid_l, seen_qs_l, commit_ms_l = own_late
+                                tot_l = len(seen_qs_l)
+                                if own_rid_l == rid:
+                                    if is_ack_here and tick_idx > 0:
+                                        if seen_qs_l and px_f == seen_qs_l[-1]:
+                                            anchored = True
+                                        else:
+                                            raise ExecutorError(f"ambiguous_pre_ack_quote:{pair}:{ep_i}")
+                                    else:
+                                        new_tot_l = _append_seen_quote(seen_qs_l, commit_ms_l, px_f, rm_f, pair, ep_i)
+                                        _set_rs(ep_i, (rid, seen_qs_l, commit_ms_l))
+                                        _set_pos(ep_i, new_tot_l)
+                                        pending_rescue[ep_i] = px_f
+                                        anchored = True
+                                else:
+                                    pos_l = _get_pos(ep_i)
+                                    if pos_l >= tot_l:
+                                        if is_ack_here and tick_idx > 0:
+                                            if seen_qs_l and px_f == seen_qs_l[-1]:
+                                                anchored = True
+                                            elif not dry_run and slot_obj is not None and slot_obj.pair_last_epoch.get(pair) == ep_i:
+                                                slot_obj.pair_last_epoch.pop(pair, None)
+                                        else:
+                                            new_tot_l = _append_seen_quote(seen_qs_l, commit_ms_l, px_f, rm_f, pair, ep_i)
+                                            _set_rs(ep_i, (rid, seen_qs_l, commit_ms_l))
+                                            _set_pos(ep_i, new_tot_l)
+                                            pending_rescue[ep_i] = px_f
+                                            anchored = True
+                                    else:
+                                        start_local_l = pos_l
+                                        if pos_l == 0:
+                                            earliest_l = 0
+                                            for k_cm, cm_val in enumerate(commit_ms_l):
+                                                if cm_val <= sub_m:
+                                                    earliest_l = k_cm
+                                                else:
+                                                    break
+                                            start_local_l = earliest_l
+                                        match_local_l: int | None = None
+                                        for k_q in range(start_local_l, len(seen_qs_l)):
+                                            if seen_qs_l[k_q] == px_f:
+                                                match_local_l = k_q
+                                                break
+                                        if match_local_l is not None:
+                                            new_pos_l = match_local_l + 1
+                                            _set_pos(ep_i, new_pos_l)
+                                            anchored = new_pos_l >= tot_l
+                            if anchored and not dry_run and slot_obj is not None:
+                                prev_slot_ep = slot_obj.pair_last_epoch.get(pair)
+                                if prev_slot_ep is None or ep_i > prev_slot_ep:
+                                    slot_obj.pair_last_epoch[pair] = ep_i
+                            continue
+                        if pending_rescue:
+                            _flush_pending_rescue()
+                            if not dry_run:
+                                de = tick_buf._epochs[pair]
+                                cur_max = int(de[-1]) if de else None
+                        if cur_max is None or ep_i > cur_max:
+                            if not dry_run:
+                                tick_buf.ingest_ticks(pair, [ep_i], [px_f])
+                                _record_pair_max_advance(pair, cur_max, ep_i)
+                            cur_max = ep_i
+                            existing_tail_epochs.add(ep_i)
+                            _set_rs(ep_i, (rid, [px_f], [rm_f]))
+                            _set_pos(ep_i, 1)
+                            anchored = True
+                        elif ep_i == cur_max:
+                            own = _get_rs(ep_i)
+                            if own is None:
+                                if not dry_run:
+                                    tick_buf.ingest_ticks(pair, [ep_i], [px_f])
+                                _set_rs(ep_i, (rid, [px_f], [rm_f]))
+                                _set_pos(ep_i, 1)
+                                anchored = True
+                            else:
+                                own_rid, seen_qs, commit_ms = own
+                                tot_c = len(seen_qs)
+                                if own_rid == rid:
+                                    if is_ack_here and tick_idx > 0:
+                                        if seen_qs and px_f == seen_qs[-1]:
+                                            anchored = True
+                                        else:
+                                            raise ExecutorError(f"ambiguous_pre_ack_quote:{pair}:{ep_i}")
+                                    else:
+                                        new_tot = _append_seen_quote(seen_qs, commit_ms, px_f, rm_f, pair, ep_i)
+                                        if not dry_run:
+                                            tick_buf.ingest_ticks(pair, [ep_i], [px_f])
+                                        _set_rs(ep_i, (rid, seen_qs, commit_ms))
+                                        _set_pos(ep_i, new_tot)
+                                        anchored = True
+                                else:
+                                    pos = _get_pos(ep_i)
+                                    if pos >= tot_c:
+                                        if is_ack_here and tick_idx > 0:
+                                            # Ambiguous late ACK snapshot arriving after pre-ACK streaming tick: never rewind close!
+                                            if seen_qs and px_f == seen_qs[-1]:
+                                                anchored = True
+                                            elif not dry_run and slot_obj is not None and slot_obj.pair_last_epoch.get(pair) == ep_i:
+                                                slot_obj.pair_last_epoch.pop(pair, None)
+                                        else:
+                                            new_tot = _append_seen_quote(seen_qs, commit_ms, px_f, rm_f, pair, ep_i)
+                                            if not dry_run:
+                                                tick_buf.ingest_ticks(pair, [ep_i], [px_f])
+                                            _set_rs(ep_i, (rid, seen_qs, commit_ms))
+                                            _set_pos(ep_i, new_tot)
+                                            anchored = True
+                                    else:
+                                        start_local = pos
+                                        if pos == 0:
+                                            earliest_idx = 0
+                                            for k_cm, cm_val in enumerate(commit_ms):
+                                                if cm_val <= sub_m:
+                                                    earliest_idx = k_cm
+                                                else:
+                                                    break
+                                            start_local = earliest_idx
+                                        match_local: int | None = None
+                                        for k_q in range(start_local, len(seen_qs)):
+                                            if seen_qs[k_q] == px_f:
+                                                match_local = k_q
+                                                break
+                                        if match_local is not None:
+                                            new_pos = match_local + 1
+                                            _set_pos(ep_i, new_pos)
+                                            anchored = new_pos >= tot_c
+                                        elif (ignore_initial_unmatched_ack and is_ack_here and own_rid in live_rids) or (is_ack_here and tick_idx > 0):
+                                            # Initial/late subscribe ACK snapshot MUST NOT overwrite live owner's committed quote!
+                                            pass
+                                        elif sub_m > commit_ms[-1]:
+                                            # Strictly post-commit subscription provides positive ordering evidence!
+                                            new_tot = _append_seen_quote(seen_qs, commit_ms, px_f, rm_f, pair, ep_i)
+                                            if not dry_run:
+                                                tick_buf.ingest_ticks(pair, [ep_i], [px_f])
+                                            _set_rs(ep_i, (rid, seen_qs, commit_ms))
+                                            _set_pos(ep_i, new_tot)
+                                            anchored = True
+                                        # Else: unmatched quote without positive overlap or post-commit proof -> never rewind, stay unverified!
+                        if anchored and not dry_run and slot_obj is not None:
+                            prev_slot_ep = slot_obj.pair_last_epoch.get(pair)
+                            if prev_slot_ep is None or ep_i > prev_slot_ep:
+                                slot_obj.pair_last_epoch[pair] = ep_i
+                    if pending_rescue:
+                        _flush_pending_rescue()
+
+                def _validate_slot_batch_for_ingest(
+                    slot_v: _PublicTickSlot | None,
+                    parsed_v: dict[str, tuple[list[int], list[float], list[float], list[bool]]],
+                    sub_monos_v: dict[str, float],
+                    *,
+                    ignore_initial_unmatched_ack: bool = False,
+                    allow_single_slot_tail_correction: bool = False,
+                ) -> None:
+                    """Pre-commit dry-run using the exact same cursor, order, and 4,096-cap rules as _ingest_slot_ticks_ordered."""
+                    for p_v, (es_v, ps_v, rms_v, acks_v) in parsed_v.items():
+                        _ingest_slot_ticks_ordered(
+                            slot_v,
+                            p_v,
+                            es_v,
+                            ps_v,
+                            rms_v,
+                            ack_flags=acks_v,
+                            ignore_initial_unmatched_ack=ignore_initial_unmatched_ack,
+                            dry_run=True,
+                            sub_m_override=float(sub_monos_v.get(p_v, 0.0)),
+                            allow_single_slot_tail_correction=allow_single_slot_tail_correction,
+                        )
+
+                def _append_ordered_live_tick(
+                    pair_l: str,
+                    dst_e: list[int],
+                    dst_p: list[float],
+                    ep_l: int,
+                    px_l: float,
+                    is_ack_l: bool,
+                ) -> None:
+                    """Append staged live tick preserving monotonic wire order, failing closed on ambiguous ACKs or >4096 same-second ticks."""
+                    if dst_e:
+                        if ep_l < dst_e[-1]:
+                            # Never allow retrograde ticks (pre-ACK or late ACK) to rewind an already-seen epoch!
+                            return
+                        if is_ack_l and ep_l == dst_e[-1]:
+                            if px_l == dst_p[-1]:
+                                return
+                            raise ExecutorError(f"ambiguous_pre_ack_quote:{pair_l}:{ep_l}")
+                        if len(dst_e) >= MAX_SAME_SECOND_QUOTES and dst_e[-MAX_SAME_SECOND_QUOTES] == ep_l:
+                            raise ExecutorError(f"excessive_same_second_ticks:{pair_l}:{ep_l}")
+                    dst_e.append(ep_l)
+                    dst_p.append(px_l)
+
+                def _drain_valid_sub_ticks(
+                    cur_subs: dict[str, Subscription],
+                    *,
+                    target_lists: tuple[dict[str, list[int]], dict[str, list[float]]],
+                ) -> None:
+                    parsed_by_pair = _collect_valid_sub_ticks(cur_subs)
+                    for p_d, (es, ps, _rms, acks) in parsed_by_pair.items():
+                        for ep_d, px_d, is_a_d in zip(es, ps, acks):
+                            _append_ordered_live_tick(p_d, target_lists[0][p_d], target_lists[1][p_d], ep_d, px_d, is_a_d)
+
+                def _drain_live_slots() -> bool:
+                    """Two-phase order-independent drain: validate ALL live slots before retiring or committing.
+                    Returns True if retiring failing slot(s) made the feed unready before surviving slots' queued ticks were ingested."""
+                    assert tick_buf is not None
+                    if not slots:
+                        return False
+                    parsed_slots: dict[int, dict[str, tuple[list[int], list[float], list[float], list[bool]]]] = {}
+                    drain_errs: list[tuple[int, ExecutorError]] = []
+                    for sid_d in sorted(slots):
+                        slot_d = slots[sid_d]
+                        try:
+                            p_batch = _collect_valid_sub_ticks(slot_d.subs)
+                            _validate_slot_batch_for_ingest(slot_d, p_batch, slot_d.subscribed_mono)
+                            parsed_slots[sid_d] = p_batch
+                        except ExecutorError as exc_dr:
+                            drain_errs.append((sid_d, exc_dr))
+                    if drain_errs and not parsed_slots:
+                        _retire_all_slots()
+                        raise drain_errs[0][1]
+                    if drain_errs:
+                        _retire_slots([sid_bad for sid_bad, _ in drain_errs])
+                        for sid_bad, exc_bad in drain_errs:
+                            executor._safe_log(
+                                "public_tick_slot_dropped",
+                                slot_id=sid_bad,
+                                reason=f"drain_error:{str(exc_bad)[:160]}",
+                                remaining_slots=len(slots),
+                            )
+                    had_unready_transition = False
+                    if drain_errs:
+                        _ensure_per_pair_continuity(check_stale=False)
+                        if slots and not _is_feed_ready_for_scoring():
+                            had_unready_transition = True
+                    for sid_ok in sorted(parsed_slots):
+                        slot_ok = slots.get(sid_ok)
+                        if slot_ok is None:
+                            continue
+                        if len(parsed_slots) > 1:
+                            try:
+                                _validate_slot_batch_for_ingest(slot_ok, parsed_slots[sid_ok], slot_ok.subscribed_mono)
+                            except ExecutorError as exc_p2:
+                                if len(slots) <= 1:
+                                    _retire_all_slots()
+                                    raise
+                                _retire_slot(sid_ok)
+                                executor._safe_log(
+                                    "public_tick_slot_dropped",
+                                    slot_id=sid_ok,
+                                    reason=f"drain_error:{str(exc_p2)[:160]}",
+                                    remaining_slots=len(slots),
+                                )
+                                _ensure_per_pair_continuity(check_stale=False)
+                                if slots and not _is_feed_ready_for_scoring():
+                                    had_unready_transition = True
+                                drain_errs.append((sid_ok, exc_p2))
+                                continue
+                        for p_d, (es, ps, rms, acks) in parsed_slots[sid_ok].items():
+                            _ingest_slot_ticks_ordered(slot_ok, p_d, es, ps, rms, ack_flags=acks)
+                    if drain_errs and slots:
+                        _ensure_per_pair_continuity(check_stale=True)
+                    return had_unready_transition
 
                 def _is_confirmed_transport_disconnect(exc: DerivAPIError) -> bool:
                     if exc.code is not None:
@@ -5790,16 +6982,49 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         or txt.startswith("websocket closed")
                     )
 
+                def _is_retryable_optional_reprobe_error(exc: BaseException) -> bool:
+                    if isinstance(exc, asyncio.TimeoutError):
+                        return True
+                    if isinstance(exc, DerivAPIError):
+                        if type(exc.code) is str and exc.code in {"RateLimit", "RequestTimeout", "Busy", "Timeout"}:
+                            return True
+                        low = str(exc).lower()
+                        if "timeout" in low or "ratelimit" in low or "rate limit" in low:
+                            return True
+                    return False
+
                 optional_pairs_set = {p for p in (tick_buf.pairs if tick_buf is not None else ()) if p not in MAJORS}
                 optional_closed_next_probe: dict[str, float] = {}
+                optional_pair_rev: dict[str, int] = {p: 0 for p in optional_pairs_set}
                 pending_optional_subs: dict[str, Subscription] = {}
+                pending_optional_owner: tuple[SotaDerivAsyncClient, int] | None = None
+                optional_reprobe_slot_id: int | None = None
                 optional_reprobe_task: asyncio.Task[
-                    tuple[str, str, SotaDerivAsyncClient, int, Subscription | None, list[int], list[float], list[int], list[float], float | None]
+                    tuple[
+                        str,
+                        str,
+                        SotaDerivAsyncClient,
+                        int,
+                        int,
+                        Subscription | None,
+                        list[int],
+                        list[float],
+                        list[int],
+                        list[float],
+                        float | None,
+                        str | None,
+                        float,
+                    ]
                 ] | None = None
 
+                def _schedule_forget_sub(cli: SotaDerivAsyncClient, expected_gen: int, sub_id: str) -> None:
+                    cli.schedule_retired_forget(expected_gen, sub_id)
+
                 def _retire_optional_reprobe_task_bg() -> None:
-                    nonlocal optional_reprobe_task
+                    nonlocal optional_reprobe_task, optional_reprobe_slot_id, pending_optional_owner
                     pending_optional_subs.clear()
+                    pending_optional_owner = None
+                    optional_reprobe_slot_id = None
                     if optional_reprobe_task is None:
                         return
                     old_opt = optional_reprobe_task
@@ -5807,16 +7032,24 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     if old_opt.done():
                         if not old_opt.cancelled() and old_opt.exception() is None:
                             res_o = old_opt.result()
-                            if isinstance(res_o, tuple) and len(res_o) >= 5 and res_o[4] is not None:
-                                res_o[2].clear_optional_market_closed_subscription(res_o[4])
+                            if isinstance(res_o, tuple) and len(res_o) >= 6 and res_o[5] is not None:
+                                sub_ro = res_o[5]
+                                fg_ro = str(sub_ro.sub_id) if sub_ro.sub_id else None
+                                res_o[2].clear_optional_market_closed_subscription(sub_ro)
+                                if fg_ro is not None:
+                                    _schedule_forget_sub(res_o[2], res_o[3], fg_ro)
                         return
                     old_opt.cancel()
 
                     async def _reap_opt(t_ref: asyncio.Task[Any]) -> None:
                         try:
                             res_r = await t_ref
-                            if isinstance(res_r, tuple) and len(res_r) >= 5 and res_r[4] is not None:
-                                res_r[2].clear_optional_market_closed_subscription(res_r[4])
+                            if isinstance(res_r, tuple) and len(res_r) >= 6 and res_r[5] is not None:
+                                sub_rr = res_r[5]
+                                fg_rr = str(sub_rr.sub_id) if sub_rr.sub_id else None
+                                res_r[2].clear_optional_market_closed_subscription(sub_rr)
+                                if fg_rr is not None:
+                                    _schedule_forget_sub(res_r[2], res_r[3], fg_rr)
                         except asyncio.CancelledError:
                             pass
                         except Exception:
@@ -5835,16 +7068,40 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     target_map: dict[str, float],
                     c_prs: list[str],
                     c_rsn: BaseException | str,
+                    *,
+                    clear_pending: bool = True,
+                    send_forget_if_healthy: bool = False,
+                    expected_gen: int | None = None,
                 ) -> None:
                     now_det = time.time()
                     open_ep = parse_market_open_epoch(c_rsn)
+                    owns_pending = (
+                        clear_pending
+                        and pending_optional_owner is not None
+                        and pending_optional_owner[0] is cli
+                        and (expected_gen is None or pending_optional_owner[1] == expected_gen)
+                    )
                     for cp in c_prs:
                         sub_pop = cur_subs.pop(cp, None)
-                        pend_pop = pending_optional_subs.pop(cp, None)
+                        pend_pop = pending_optional_subs.pop(cp, None) if owns_pending else None
                         if sub_pop is not None:
+                            forget_sub_id = (
+                                str(sub_pop.sub_id)
+                                if (send_forget_if_healthy and sub_pop.sub_id and expected_gen is not None)
+                                else None
+                            )
                             cli.clear_optional_market_closed_subscription(sub_pop)
+                            if forget_sub_id is not None and expected_gen is not None:
+                                _schedule_forget_sub(cli, expected_gen, forget_sub_id)
                         if pend_pop is not None and pend_pop is not sub_pop:
+                            pend_fg_id = (
+                                str(pend_pop.sub_id)
+                                if (send_forget_if_healthy and pend_pop.sub_id and expected_gen is not None)
+                                else None
+                            )
                             cli.clear_optional_market_closed_subscription(pend_pop)
+                            if pend_fg_id is not None and expected_gen is not None:
+                                _schedule_forget_sub(cli, expected_gen, pend_fg_id)
                         if sub_pop is None and pend_pop is None:
                             cli.clear_optional_market_closed_subscription(None)
                         target_map[cp] = compute_market_closed_next_probe_epoch(now_det, open_ep)
@@ -5854,29 +7111,66 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     gen_rp: int,
                     p_rp: str,
                     ex_ep_rp: list[int],
-                ) -> tuple[str, str, SotaDerivAsyncClient, int, Subscription | None, list[int], list[float], list[int], list[float], float | None]:
+                    launch_rev: int,
+                ) -> tuple[
+                    str,
+                    str,
+                    SotaDerivAsyncClient,
+                    int,
+                    int,
+                    Subscription | None,
+                    list[int],
+                    list[float],
+                    list[int],
+                    list[float],
+                    float | None,
+                    str | None,
+                    float,
+                ]:
                     """Background in-place re-probe & paced 5-day-clamped repair of one optional pair without stalling MAJORS."""
+                    nonlocal pending_optional_owner
                     assert tick_buf is not None
                     sym_rp = SOTA_DERIV_SYMBOLS[p_rp]
                     new_sub_rp: Subscription | None = None
                     transferred_rp = False
+                    sub_mono_rp = time.monotonic()
                     try:
                         if cli_rp.generation != gen_rp or not cli_rp.is_connected():
-                            return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                            return ("transport_lost", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], None, None, sub_mono_rp)
+                        sub_mono_rp = time.monotonic()
                         try:
-                            new_sub_rp = await cli_rp.subscribe({"ticks": sym_rp, "subscribe": 1})
-                        except DerivAPIError as sub_exc_rp:
+                            new_sub_rp = await cli_rp.subscribe(
+                                {"ticks": sym_rp, "subscribe": 1}, expected_generation=gen_rp
+                            )
+                        except (DerivAPIError, asyncio.TimeoutError) as sub_exc_rp:
                             if is_market_closed_error(sub_exc_rp):
                                 nxt_ep = compute_market_closed_next_probe_epoch(
                                     time.time(), parse_market_open_epoch(sub_exc_rp)
                                 )
-                                return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_ep)
-                            if _is_confirmed_transport_disconnect(sub_exc_rp):
-                                return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
-                            raise
+                                return ("still_closed", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_ep, None, sub_mono_rp)
+                            if isinstance(sub_exc_rp, DerivAPIError) and _is_confirmed_transport_disconnect(sub_exc_rp):
+                                return ("transport_lost", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], None, None, sub_mono_rp)
+                            if _is_retryable_optional_reprobe_error(sub_exc_rp):
+                                return (
+                                    "retry_later",
+                                    p_rp,
+                                    cli_rp,
+                                    gen_rp,
+                                    launch_rev,
+                                    None,
+                                    [],
+                                    [],
+                                    [],
+                                    [],
+                                    time.time() + float(MARKET_CLOSED_REOPEN_RETRY_S),
+                                    str(sub_exc_rp)[:180],
+                                    sub_mono_rp,
+                                )
+                            return ("slot_error", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], None, str(sub_exc_rp)[:180], sub_mono_rp)
                         if cli_rp.generation != gen_rp or not cli_rp.is_connected():
-                            return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
+                            return ("transport_lost", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], None, None, sub_mono_rp)
                         pending_optional_subs[p_rp] = new_sub_rp
+                        pending_optional_owner = (cli_rp, gen_rp)
                         ex_max_rp = int(ex_ep_rp[-1]) if ex_ep_rp else None
                         ex_min_rp = int(ex_ep_rp[0]) if ex_ep_rp else None
                         seen_m_rp: set[int] = {e // 60 for e in ex_ep_rp}
@@ -5888,57 +7182,82 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         live_e_rp: list[int] = []
                         live_p_rp: list[float] = []
 
-                        def _drain_rp_live() -> tuple[str | None, float | None]:
+                        def _drain_rp_live() -> tuple[str | None, float | None, str | None]:
                             assert new_sub_rp is not None
                             if new_sub_rp.overflow > 0:
-                                raise ExecutorError(f"public tick queue overflow on {p_rp}: overflow={new_sub_rp.overflow}")
+                                return ("slot_error", None, f"public tick queue overflow on {p_rp}: overflow={new_sub_rp.overflow}")
                             sticky_rp = getattr(new_sub_rp, "non_closed_error", None)
                             if sticky_rp is not None:
-                                raise ExecutorError(f"public tick subscription error on {p_rp}: {sticky_rp}")
+                                return ("slot_error", None, f"public tick subscription error on {p_rp}: {sticky_rp}")
                             if new_sub_rp.error is not None:
                                 code_rp = getattr(new_sub_rp, "error_code", None)
                                 if is_market_closed_error(code_rp):
                                     nxt_c = compute_market_closed_next_probe_epoch(
                                         time.time(), parse_market_open_epoch(new_sub_rp.error)
                                     )
-                                    return ("still_closed", nxt_c)
-                                raise ExecutorError(f"public tick subscription error on {p_rp}: {new_sub_rp.error}")
-                            while not new_sub_rp.queue.empty():
-                                fr = new_sub_rp.queue.get_nowait()
-                                tk = fr.get("tick")
-                                if isinstance(tk, dict) and "epoch" in tk and "quote" in tk:
-                                    live_e_rp.append(int(tk["epoch"]))
-                                    live_p_rp.append(float(tk["quote"]))
+                                    return ("still_closed", nxt_c, None)
+                                return ("slot_error", None, f"public tick subscription error on {p_rp}: {new_sub_rp.error}")
+                            try:
+                                _drain_valid_sub_ticks({p_rp: new_sub_rp}, target_lists=({p_rp: live_e_rp}, {p_rp: live_p_rp}))
+                            except ExecutorError as exc_tk:
+                                return ("slot_error", None, str(exc_tk)[:180])
                             if cli_rp.generation != gen_rp or not cli_rp.is_connected():
-                                return ("transport_lost", None)
-                            return (None, None)
+                                return ("transport_lost", None, None)
+                            return (None, None, None)
+
+                        async def _validated_rp_hist_req(payload_h: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+                            resp_h = await cli_rp.request_public_read(payload_h, timeout=timeout)
+                            _validate_raw_history_response(resp_h, p_rp)
+                            return resp_h
+
+                        async def _fetch_rp_hist_page(w_s_rp: int, w_e_rp: int) -> tuple[str | None, list[int], list[float], float | None, str | None]:
+                            try:
+                                tw_raw, pw_raw = await tick_buf._request_history_paced(
+                                    cli_rp,
+                                    sym_rp,
+                                    w_s_rp,
+                                    w_e_rp,
+                                    request_spacing_s=HISTORY_REQUEST_SPACING_S,
+                                    history_request_fn=_validated_rp_hist_req,
+                                )
+                                tw_v: list[int] = []
+                                pw_v: list[float] = []
+                                for t_h, p_h in zip(tw_raw, pw_raw):
+                                    et_h, px_h = _validate_tick_values(int(t_h), float(p_h), p_rp, check_future=True)
+                                    tw_v.append(et_h)
+                                    pw_v.append(px_h)
+                                return (None, tw_v, pw_v, None, None)
+                            except (DerivAPIError, asyncio.TimeoutError) as he_rp:
+                                if is_market_closed_error(he_rp):
+                                    nxt_h = compute_market_closed_next_probe_epoch(
+                                        time.time(), parse_market_open_epoch(he_rp)
+                                    )
+                                    return ("still_closed", [], [], nxt_h, None)
+                                if isinstance(he_rp, DerivAPIError) and _is_confirmed_transport_disconnect(he_rp):
+                                    return ("transport_lost", [], [], None, None)
+                                if _is_retryable_optional_reprobe_error(he_rp):
+                                    return (
+                                        "retry_later",
+                                        [],
+                                        [],
+                                        time.time() + float(MARKET_CLOSED_REOPEN_RETRY_S),
+                                        str(he_rp)[:180],
+                                    )
+                                return ("slot_error", [], [], None, str(he_rp)[:180])
+                            except Exception as he_mal:
+                                return ("slot_error", [], [], None, f"malformed_history:{he_mal!r}"[:180])
 
                         cur_rp = anc_rp
                         while cur_rp >= fwd_floor_rp:
                             if ex_max_rp is None and len(seen_m_rp) >= DEFAULT_WARMUP_MIN_BARS and cur_rp <= (anc_rp - 36 * 3600):
                                 break
                             ws_rp = max(fwd_floor_rp, cur_rp - 999)
-                            try:
-                                tw_rp, pw_rp = await tick_buf._request_history_paced(
-                                    cli_rp,
-                                    sym_rp,
-                                    ws_rp,
-                                    cur_rp,
-                                    request_spacing_s=HISTORY_REQUEST_SPACING_S,
-                                    history_request_fn=cli_rp.request_public_read,
-                                )
-                            except DerivAPIError as he_rp:
-                                if is_market_closed_error(he_rp):
-                                    nxt_h = compute_market_closed_next_probe_epoch(
-                                        time.time(), parse_market_open_epoch(he_rp)
-                                    )
-                                    return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_h)
-                                if _is_confirmed_transport_disconnect(he_rp):
-                                    return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
-                                raise
-                            st_chk, nxt_chk = _drain_rp_live()
+                            st_h1, tw_rp, pw_rp, nxt_h1, err_h1 = await _fetch_rp_hist_page(ws_rp, cur_rp)
+                            if st_h1 is not None:
+                                return (st_h1, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_h1, err_h1, sub_mono_rp)
+                            st_chk, nxt_chk, err_chk = _drain_rp_live()
                             if st_chk is not None:
-                                return (st_chk, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_chk)
+                                return (st_chk, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_chk, err_chk, sub_mono_rp)
                             if tw_rp:
                                 stg_e_rp.extend(tw_rp)
                                 stg_p_rp.extend(pw_rp)
@@ -5949,43 +7268,72 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             cur_old_rp = ex_min_rp - 1
                             while cur_old_rp > scan_floor_rp and len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS:
                                 ws_rp = max(scan_floor_rp, cur_old_rp - 999)
-                                try:
-                                    tw_rp, pw_rp = await tick_buf._request_history_paced(
-                                        cli_rp,
-                                        sym_rp,
-                                        ws_rp,
-                                        cur_old_rp,
-                                        request_spacing_s=HISTORY_REQUEST_SPACING_S,
-                                        history_request_fn=cli_rp.request_public_read,
-                                    )
-                                except DerivAPIError as he_rp:
-                                    if is_market_closed_error(he_rp):
-                                        nxt_h2 = compute_market_closed_next_probe_epoch(
-                                            time.time(), parse_market_open_epoch(he_rp)
-                                        )
-                                        return ("still_closed", p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_h2)
-                                    if _is_confirmed_transport_disconnect(he_rp):
-                                        return ("transport_lost", p_rp, cli_rp, gen_rp, None, [], [], [], [], None)
-                                    raise
-                                st_chk2, nxt_chk2 = _drain_rp_live()
+                                st_h2, tw_rp, pw_rp, nxt_h2, err_h2 = await _fetch_rp_hist_page(ws_rp, cur_old_rp)
+                                if st_h2 is not None:
+                                    return (st_h2, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_h2, err_h2, sub_mono_rp)
+                                st_chk2, nxt_chk2, err_chk2 = _drain_rp_live()
                                 if st_chk2 is not None:
-                                    return (st_chk2, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_chk2)
+                                    return (st_chk2, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_chk2, err_chk2, sub_mono_rp)
                                 if tw_rp:
                                     stg_e_rp.extend(tw_rp)
                                     stg_p_rp.extend(pw_rp)
                                     seen_m_rp.update(t // 60 for t in tw_rp)
                                 cur_old_rp = ws_rp - 1
 
-                        st_fin, nxt_fin = _drain_rp_live()
+                        st_fin, nxt_fin, err_fin = _drain_rp_live()
                         if st_fin is not None:
-                            return (st_fin, p_rp, cli_rp, gen_rp, None, [], [], [], [], nxt_fin)
+                            return (st_fin, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_fin, err_fin, sub_mono_rp)
+                        if not live_e_rp:
+                            return (
+                                "slot_error",
+                                p_rp,
+                                cli_rp,
+                                gen_rp,
+                                launch_rev,
+                                None,
+                                [],
+                                [],
+                                [],
+                                [],
+                                None,
+                                f"optional_reprobe_missing_initial_tick:{p_rp}",
+                                sub_mono_rp,
+                            )
+                        max_live_rp = max(live_e_rp)
+                        max_hist_rp = max(stg_e_rp) if stg_e_rp else None
+                        if (ex_max_rp is not None and max_live_rp < ex_max_rp) or (
+                            max_hist_rp is not None and max_live_rp < (max_hist_rp - int(MAX_FUTURE_TICK_SKEW_S))
+                        ):
+                            return (
+                                "slot_error",
+                                p_rp,
+                                cli_rp,
+                                gen_rp,
+                                launch_rev,
+                                None,
+                                [],
+                                [],
+                                [],
+                                [],
+                                None,
+                                f"optional_reprobe_stale_tick:{p_rp}:live={max_live_rp}<ref={max(x for x in (ex_max_rp, max_hist_rp) if x is not None)}",
+                                sub_mono_rp,
+                            )
                         transferred_rp = True
-                        return ("reopened", p_rp, cli_rp, gen_rp, new_sub_rp, stg_e_rp, stg_p_rp, live_e_rp, live_p_rp, None)
+                        return ("reopened", p_rp, cli_rp, gen_rp, launch_rev, new_sub_rp, stg_e_rp, stg_p_rp, live_e_rp, live_p_rp, None, None, sub_mono_rp)
+                    except Exception as exc_rp_unexp:
+                        return ("slot_error", p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], None, f"optional_reprobe_exception:{exc_rp_unexp!r}"[:180], sub_mono_rp)
                     finally:
                         if not transferred_rp:
-                            pending_optional_subs.pop(p_rp, None)
+                            if pending_optional_owner == (cli_rp, gen_rp):
+                                pending_optional_subs.pop(p_rp, None)
+                                if not pending_optional_subs:
+                                    pending_optional_owner = None
                             if new_sub_rp is not None:
+                                fg_rp = str(new_sub_rp.sub_id) if new_sub_rp.sub_id else None
                                 cli_rp.clear_optional_market_closed_subscription(new_sub_rp)
+                                if fg_rp is not None:
+                                    _schedule_forget_sub(cli_rp, gen_rp, fg_rp)
 
                 async def _open_public_tick_session() -> tuple[
                     SotaDerivAsyncClient | None,
@@ -5994,6 +7342,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     BaseException | str | None,
                     list[str],
                     dict[str, float],
+                    dict[str, float],
+                    dict[str, int],
+                    dict[str, tuple[list[int], list[float]]],
                 ]:
                     """Open a fresh single-generation public tick session and repair strictly from each pair's last committed tick."""
                     assert tick_buf is not None
@@ -6009,15 +7360,22 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         transferred = False
                         retry_fresh_socket = False
                         try:
+                            warm_start_wall = int(time.time())
                             await cand.connect()
                             sub_gen = cand.generation
                             cand_subs: dict[str, Subscription] = {}
+                            cand_sub_monos: dict[str, float] = {}
                             closed_core_pairs: list[str] = []
                             closed_opt_next: dict[str, float] = {}
                             first_closed_exc: DerivAPIError | None = None
                             for p in tick_buf.pairs:
                                 try:
-                                    cand_subs[p] = await cand.subscribe({"ticks": SOTA_DERIV_SYMBOLS[p], "subscribe": 1})
+                                    sub_m_p = time.monotonic()
+                                    cand_subs[p] = await cand.subscribe(
+                                        {"ticks": SOTA_DERIV_SYMBOLS[p], "subscribe": 1},
+                                        expected_generation=sub_gen,
+                                    )
+                                    cand_sub_monos[p] = sub_m_p
                                 except DerivAPIError as sub_exc:
                                     if is_market_closed_error(sub_exc):
                                         if p in optional_pairs_set:
@@ -6039,7 +7397,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             if closed_core_pairs:
                                 # Never allow MarketIsClosed on one lane to mask a non-closure error on another lane!
                                 _inspect_public_health(cand, cand_subs)
-                                return None, {}, None, first_closed_exc, closed_core_pairs + sorted(closed_opt_next), {}
+                                return None, {}, None, first_closed_exc, closed_core_pairs + sorted(closed_opt_next), {}, {}, {}, {}
 
                             active_pairs = [p for p in tick_buf.pairs if p in cand_subs]
                             live_e: dict[str, list[int]] = {p: [] for p in active_pairs}
@@ -6055,9 +7413,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             c_rsn, c_prs, rotated = _drain_and_check()
                             if c_rsn is not None:
                                 if _is_optional_only_closed(c_prs):
-                                    _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                    _detach_optional_closed_pairs(
+                                        cand,
+                                        cand_subs,
+                                        closed_opt_next,
+                                        c_prs,
+                                        c_rsn,
+                                        send_forget_if_healthy=True,
+                                        expected_gen=sub_gen,
+                                    )
                                 else:
-                                    return None, {}, None, c_rsn, c_prs, {}
+                                    return None, {}, None, c_rsn, c_prs, {}, {}, {}, {}
                             if rotated:
                                 if attempt == 0:
                                     continue
@@ -6069,6 +7435,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             async def _fetch_page(
                                 sym_f: str, w_s: int, w_e: int
                             ) -> tuple[list[int], list[float], DerivAPIError | None, bool]:
+                                async def _validated_pub_hist_req(payload_h: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+                                    resp_h = await cand.request_public_read(payload_h, timeout=timeout)
+                                    _validate_raw_history_response(resp_h, sym_f)
+                                    return resp_h
+
                                 try:
                                     tw, pw = await tick_buf._request_history_paced(
                                         cand,
@@ -6076,9 +7447,15 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         w_s,
                                         w_e,
                                         request_spacing_s=HISTORY_REQUEST_SPACING_S,
-                                        history_request_fn=cand.request_public_read,
+                                        history_request_fn=_validated_pub_hist_req,
                                     )
-                                    return tw, pw, None, False
+                                    tw_v: list[int] = []
+                                    pw_v: list[float] = []
+                                    for t_h, p_h in zip(tw, pw):
+                                        et_h, px_h = _validate_tick_values(int(t_h), float(p_h), sym_f, check_future=True)
+                                        tw_v.append(et_h)
+                                        pw_v.append(px_h)
+                                    return tw_v, pw_v, None, False
                                 except DerivAPIError as hist_exc:
                                     if is_market_closed_error(hist_exc):
                                         _inspect_public_health(cand, cand_subs)
@@ -6115,10 +7492,18 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor)
                                     if h_closed is not None:
                                         if p in optional_pairs_set:
-                                            _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, [p], h_closed)
+                                            _detach_optional_closed_pairs(
+                                                cand,
+                                                cand_subs,
+                                                closed_opt_next,
+                                                [p],
+                                                h_closed,
+                                                send_forget_if_healthy=True,
+                                                expected_gen=sub_gen,
+                                            )
                                             opt_closed_here = True
                                             break
-                                        return None, {}, None, h_closed, [p], {}
+                                        return None, {}, None, h_closed, [p], {}, {}, {}, {}
                                     if h_rot:
                                         retry_fresh_socket = True
                                         break
@@ -6129,12 +7514,20 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     c_rsn, c_prs, rotated = _drain_and_check()
                                     if c_rsn is not None:
                                         if _is_optional_only_closed(c_prs):
-                                            _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                            _detach_optional_closed_pairs(
+                                                cand,
+                                                cand_subs,
+                                                closed_opt_next,
+                                                c_prs,
+                                                c_rsn,
+                                                send_forget_if_healthy=True,
+                                                expected_gen=sub_gen,
+                                            )
                                             if p in c_prs:
                                                 opt_closed_here = True
                                                 break
                                         else:
-                                            return None, {}, None, c_rsn, c_prs, {}
+                                            return None, {}, None, c_rsn, c_prs, {}, {}, {}, {}
                                     if rotated:
                                         retry_fresh_socket = True
                                         break
@@ -6147,9 +7540,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor_old)
                                         if h_closed is not None:
                                             if p in optional_pairs_set:
-                                                _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, [p], h_closed)
+                                                _detach_optional_closed_pairs(
+                                                    cand,
+                                                    cand_subs,
+                                                    closed_opt_next,
+                                                    [p],
+                                                    h_closed,
+                                                    send_forget_if_healthy=True,
+                                                    expected_gen=sub_gen,
+                                                )
                                                 break
-                                            return None, {}, None, h_closed, [p], {}
+                                            return None, {}, None, h_closed, [p], {}, {}, {}, {}
                                         if h_rot:
                                             retry_fresh_socket = True
                                             break
@@ -6160,11 +7561,19 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         c_rsn, c_prs, rotated = _drain_and_check()
                                         if c_rsn is not None:
                                             if _is_optional_only_closed(c_prs):
-                                                _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                                _detach_optional_closed_pairs(
+                                                    cand,
+                                                    cand_subs,
+                                                    closed_opt_next,
+                                                    c_prs,
+                                                    c_rsn,
+                                                    send_forget_if_healthy=True,
+                                                    expected_gen=sub_gen,
+                                                )
                                                 if p in c_prs:
                                                     break
                                             else:
-                                                return None, {}, None, c_rsn, c_prs, {}
+                                                return None, {}, None, c_rsn, c_prs, {}, {}, {}, {}
                                         if rotated:
                                             retry_fresh_socket = True
                                             break
@@ -6182,25 +7591,58 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             c_rsn, c_prs, rotated = _drain_and_check()
                             if c_rsn is not None:
                                 if _is_optional_only_closed(c_prs):
-                                    _detach_optional_closed_pairs(cand, cand_subs, closed_opt_next, c_prs, c_rsn)
+                                    _detach_optional_closed_pairs(
+                                        cand,
+                                        cand_subs,
+                                        closed_opt_next,
+                                        c_prs,
+                                        c_rsn,
+                                        send_forget_if_healthy=True,
+                                        expected_gen=sub_gen,
+                                    )
                                 else:
-                                    return None, {}, None, c_rsn, c_prs, {}
+                                    return None, {}, None, c_rsn, c_prs, {}, {}, {}, {}
                             if rotated:
                                 if attempt == 0:
                                     continue
                                 raise ExecutorError("public tick transport rotated before warmup commit")
 
+                            # Verify every active pair received at least one fresh live tick!
+                            live_max_by_pair: dict[str, int] = {}
+                            for p in list(cand_subs):
+                                if not live_e.get(p):
+                                    raise ExecutorError(f"warmup_missing_initial_live_tick:{p}")
+                                p_live_max = max(live_e[p])
+                                p_ex_max = int(tick_buf._epochs[p][-1]) if tick_buf._epochs[p] else None
+                                p_hist_max = max(staged_hist_e[p]) if staged_hist_e.get(p) else None
+                                if (
+                                    (p_ex_max is not None and p_live_max < p_ex_max)
+                                    or (p_hist_max is not None and p_live_max < (p_hist_max - int(MAX_FUTURE_TICK_SKEW_S)))
+                                    or (p_live_max < (warm_start_wall - int(MAX_PAIR_LIVE_TICK_AGE_S)))
+                                ):
+                                    raise ExecutorError(
+                                        f"warmup_stale_initial_live_tick:{p}:live={p_live_max}"
+                                    )
+                                live_max_by_pair[p] = p_live_max
+
                             # Transactional commit: only now mutate tick_buf — history FIRST, live SECOND!
+                            staged_live_tail: dict[str, tuple[list[int], list[float]]] = {}
                             for p in list(cand_subs):
                                 if staged_hist_e.get(p):
                                     tick_buf.merge_sorted_ticks(p, staged_hist_e[p], staged_hist_p[p])  # type: ignore[arg-type]
                                 if live_e.get(p):
                                     tick_buf.merge_sorted_ticks(p, live_e[p], live_p[p])  # type: ignore[arg-type]
+                                    new_p_max = int(tick_buf._epochs[p][-1]) if tick_buf._epochs[p] else live_max_by_pair[p]
+                                    cut_tail = new_p_max - 65
+                                    tail_pairs = [(ep_l, px_l) for ep_l, px_l in zip(live_e[p], live_p[p]) if ep_l >= cut_tail]
+                                    if tail_pairs:
+                                        te_l, tp_l = zip(*tail_pairs)
+                                        staged_live_tail[p] = (list(te_l), list(tp_l))
                                     live_e[p].clear()
                                     live_p[p].clear()
                             tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
                             transferred = True
-                            return cand, cand_subs, sub_gen, None, [], closed_opt_next
+                            return cand, cand_subs, sub_gen, None, [], closed_opt_next, cand_sub_monos, live_max_by_pair, staged_live_tail
                         finally:
                             if not transferred:
                                 # Hand close to tracked teardown task so cancelling probe_task can NEVER cancel cand.close()!
@@ -6208,21 +7650,346 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
 
                     raise ExecutorError("public tick warmup failed to stabilize on a single transport generation")
 
+                async def _open_shadow_public_tick_session(
+                    slot_id: int,
+                    target_pairs: list[str],
+                    launch_opt_revs: dict[str, int],
+                ) -> tuple[
+                    str,
+                    int,
+                    SotaDerivAsyncClient | None,
+                    dict[str, Subscription],
+                    int | None,
+                    BaseException | str | None,
+                    list[str],
+                    dict[str, float],
+                    dict[str, int],
+                    dict[str, float],
+                ]:
+                    """Open a lightweight hot redundant public tick reader (subscribe only, ZERO ticks_history)."""
+                    assert tick_buf is not None
+                    assert_non_us_deriv_host()
+                    cand = SotaDerivAsyncClient(
+                        PUBLIC_WS_URL,
+                        allow_buy=False,
+                        silence_timeout_s=45.0,
+                        url_factory=_async_public_ws_url,
+                        app_ping_interval_s=APP_PING_INTERVAL_S,
+                    )
+                    transferred = False
+                    try:
+                        await cand.connect()
+                        sub_gen = cand.generation
+                        cand_subs: dict[str, Subscription] = {}
+                        cand_sub_monos: dict[str, float] = {}
+                        closed_core_pairs: list[str] = []
+                        closed_opt_next: dict[str, float] = {}
+                        first_closed_exc: DerivAPIError | None = None
+                        for p in target_pairs:
+                            try:
+                                sub_m_sh = time.monotonic()
+                                cand_subs[p] = await cand.subscribe(
+                                    {"ticks": SOTA_DERIV_SYMBOLS[p], "subscribe": 1},
+                                    expected_generation=sub_gen,
+                                )
+                                cand_sub_monos[p] = sub_m_sh
+                            except DerivAPIError as sub_exc:
+                                if is_market_closed_error(sub_exc):
+                                    if p in optional_pairs_set:
+                                        now_c = time.time()
+                                        closed_opt_next[p] = compute_market_closed_next_probe_epoch(
+                                            now_c, parse_market_open_epoch(sub_exc)
+                                        )
+                                    else:
+                                        closed_core_pairs.append(p)
+                                        if first_closed_exc is None:
+                                            first_closed_exc = sub_exc
+                                else:
+                                    return ("dial_failed", slot_id, None, {}, None, str(sub_exc)[:200], [], {}, launch_opt_revs, {})
+                        if closed_core_pairs:
+                            try:
+                                _inspect_public_health(cand, cand_subs)
+                            except ExecutorError as exc_h:
+                                return ("dial_failed", slot_id, None, {}, None, str(exc_h)[:200], [], {}, launch_opt_revs, {})
+                            return (
+                                "market_closed",
+                                slot_id,
+                                None,
+                                {},
+                                None,
+                                first_closed_exc,
+                                closed_core_pairs + sorted(closed_opt_next),
+                                {},
+                                launch_opt_revs,
+                                {},
+                            )
+                        c_rsn, c_prs = _inspect_public_health(cand, cand_subs)
+                        if c_rsn is not None:
+                            if _is_optional_only_closed(c_prs):
+                                _detach_optional_closed_pairs(
+                                    cand,
+                                    cand_subs,
+                                    closed_opt_next,
+                                    c_prs,
+                                    c_rsn,
+                                    clear_pending=False,
+                                    send_forget_if_healthy=True,
+                                    expected_gen=sub_gen,
+                                )
+                            else:
+                                return ("market_closed", slot_id, None, {}, None, c_rsn, c_prs, {}, launch_opt_revs, {})
+                        if cand.generation != sub_gen or not cand.is_connected():
+                            return ("dial_failed", slot_id, None, {}, None, "shadow_transport_rotated_during_dial", [], {}, launch_opt_revs, {})
+                        transferred = True
+                        return ("ready", slot_id, cand, cand_subs, sub_gen, None, [], closed_opt_next, launch_opt_revs, cand_sub_monos)
+                    except Exception as exc:
+                        return ("dial_failed", slot_id, None, {}, None, str(exc)[:200], [], {}, launch_opt_revs, {})
+                    finally:
+                        if not transferred:
+                            _schedule_public_close(cand)
+
+                def _expected_active_pairs() -> set[str]:
+                    assert tick_buf is not None
+                    return {p for p in tick_buf.pairs if p not in optional_closed_next_probe}
+
+                def _is_slot_ready_for_scoring(slot: _PublicTickSlot) -> bool:
+                    if not slot.client.is_connected() or slot.client.generation != slot.gen:
+                        return False
+                    exp_p = _expected_active_pairs()
+                    if not (set(slot.subs) >= exp_p):
+                        return False
+                    return all(_is_slot_pair_fresh(slot, p_r, allow_grace_s=0.0) for p_r in exp_p)
+
+                def _is_feed_ready_for_scoring() -> bool:
+                    """Verify every active pair has at least one connected, unbroken, strictly fresh live reader."""
+                    if not slots:
+                        return False
+                    conn_slots = [
+                        s_r for s_r in slots.values() if s_r.client.is_connected() and s_r.client.generation == s_r.gen
+                    ]
+                    if not conn_slots:
+                        return False
+                    exp_p = _expected_active_pairs()
+                    return all(
+                        any(_is_slot_pair_fresh(s_r, p_r, allow_grace_s=0.0) for s_r in conn_slots) for p_r in exp_p
+                    )
+
+                def _is_slot_pair_fresh(
+                    slot: _PublicTickSlot,
+                    pair: str,
+                    *,
+                    allow_grace_s: float = 0.0,
+                ) -> bool:
+                    """Verify slot holds a live subscription AND verified cursor/epoch on `pair` relative to committed cur_max."""
+                    assert tick_buf is not None
+                    if pair not in slot.subs:
+                        slot.pair_lag_since_mono.pop(pair, None)
+                        return False
+                    de_f = tick_buf._epochs[pair]
+                    if not de_f:
+                        slot.pair_lag_since_mono.pop(pair, None)
+                        return True
+                    cur_max_f = int(de_f[-1])
+                    s_ep_f = slot.pair_last_epoch.get(pair)
+                    if s_ep_f is not None and s_ep_f >= cur_max_f:
+                        cursor_ok = True
+                        if s_ep_f == cur_max_f and target_public_slots > 1:
+                            own_f = recent_second_state.get((pair, cur_max_f))
+                            if own_f is not None and own_f[0] != slot.reader_id:
+                                cursor_ok = peer_second_pos.get((slot.reader_id, pair, cur_max_f), 0) >= len(own_f[1])
+                        if cursor_ok:
+                            slot.pair_lag_since_mono.pop(pair, None)
+                            return True
+                    now_m_f = time.monotonic()
+                    lag_since = slot.pair_lag_since_mono.setdefault(pair, now_m_f)
+                    if allow_grace_s > 0.0 and (now_m_f - lag_since) <= allow_grace_s:
+                        return True
+                    return False
+
+                def _ensure_per_pair_continuity(*, check_stale: bool = True) -> None:
+                    """Require paced gap-repair if no live reader covers (or, after draining, stays fresh on) an active pair."""
+                    if not slots:
+                        return
+                    for p_opt in sorted(optional_pairs_set):
+                        if p_opt in optional_closed_next_probe:
+                            continue
+                        has_sub = any(p_opt in s_c.subs for s_c in slots.values())
+                        has_fresh = (
+                            True
+                            if not check_stale
+                            else any(
+                                _is_slot_pair_fresh(s_c, p_opt, allow_grace_s=PUBLIC_SLOT_PAIR_STALE_GRACE_S)
+                                for s_c in slots.values()
+                            )
+                        )
+                        if not has_sub or not has_fresh:
+                            if has_sub:
+                                _detach_optional_closed_all_slots([p_opt], "optional_pair_stale_gap_repair")
+                            else:
+                                optional_pair_rev[p_opt] = optional_pair_rev.get(p_opt, 0) + 1
+                            optional_closed_next_probe[p_opt] = 0.0
+                            executor._safe_log(
+                                "optional_pair_gap_repair_required",
+                                pair=p_opt,
+                                live_slots=sorted(slots),
+                            )
+                    if not check_stale:
+                        return
+                    # Core continuity: if EVERY surviving reader lags past grace on any core pair, retire all slots for full history repair!
+                    for p_core in sorted(MAJORS):
+                        if p_core not in (tick_buf.pairs if tick_buf is not None else ()):
+                            continue
+                        if not any(
+                            _is_slot_pair_fresh(s_c, p_core, allow_grace_s=PUBLIC_SLOT_PAIR_STALE_GRACE_S)
+                            for s_c in slots.values()
+                        ):
+                            executor._safe_log(
+                                "public_tick_core_gap_repair_required",
+                                pair=p_core,
+                                live_slots=sorted(slots),
+                            )
+                            _retire_all_slots()
+                            return
+
+                def _retire_slots(slot_ids: list[int]) -> None:
+                    """Retire one or more live slots, clearing per-reader cursors and scheduling non-blocking close."""
+                    for sid_r in [sid for sid in sorted(set(slot_ids)) if sid in slots]:
+                        slot_old = slots.pop(sid_r, None)
+                        if slot_old is None:
+                            continue
+                        for k_sc in [k for k in peer_second_pos if k[0] == slot_old.reader_id]:
+                            peer_second_pos.pop(k_sc, None)
+                        if optional_reprobe_slot_id == sid_r:
+                            _retire_optional_reprobe_task_bg()
+                        _schedule_public_close(slot_old.client)
+
+                def _retire_slot(slot_id: int) -> None:
+                    _retire_slots([slot_id])
+
+                def _retire_all_slots() -> None:
+                    _retire_shadow_task_bg()
+                    _retire_optional_reprobe_task_bg()
+                    _retire_slots(list(slots))
+
+                def _detach_optional_closed_all_slots(
+                    c_prs: list[str],
+                    c_rsn: BaseException | str,
+                ) -> None:
+                    had_pending = any(cp in pending_optional_subs for cp in c_prs)
+                    c_prs_set = set(c_prs)
+                    for k_rs in [k for k in recent_second_state if k[0] in c_prs_set]:
+                        recent_second_state.pop(k_rs, None)
+                    for k_pp in [k for k in peer_second_pos if k[1] in c_prs_set]:
+                        peer_second_pos.pop(k_pp, None)
+                    for cp_r in c_prs:
+                        optional_pair_rev[cp_r] = optional_pair_rev.get(cp_r, 0) + 1
+                    for slot_d in slots.values():
+                        for cp_e in c_prs:
+                            slot_d.pair_last_epoch.pop(cp_e, None)
+                            slot_d.pair_max_seen_epoch.pop(cp_e, None)
+                            slot_d.pair_lag_since_mono.pop(cp_e, None)
+                        _detach_optional_closed_pairs(
+                            slot_d.client,
+                            slot_d.subs,
+                            optional_closed_next_probe,
+                            c_prs,
+                            c_rsn,
+                            clear_pending=True,
+                            send_forget_if_healthy=True,
+                            expected_gen=slot_d.gen,
+                        )
+                    if had_pending:
+                        _retire_optional_reprobe_task_bg()
+
+                def _preserve_verified_tails_and_standby(
+                    reason_err: BaseException | str,
+                    *,
+                    source: str,
+                    closed_pairs: list[str] | None = None,
+                    pair: str | None = None,
+                    verified_tail_sids: set[int] | None = None,
+                ) -> None:
+                    assert tick_buf is not None
+                    _retire_optional_reprobe_task_bg()
+                    # Phase 1: Validate ALL connected verified candidate queues BEFORE retiring owners, promoting tails, or persisting!
+                    valid_parsed: dict[int, dict[str, tuple[list[int], list[float], list[float], list[bool]]]] = {}
+                    invalid_errs: list[ExecutorError] = []
+                    for sid_c in sorted(slots):
+                        slot_c = slots[sid_c]
+                        if (
+                            (verified_tail_sids is not None and sid_c not in verified_tail_sids)
+                            or slot_c.client.generation != slot_c.gen
+                            or not slot_c.client.is_connected()
+                        ):
+                            continue
+                        try:
+                            p_cand = _collect_valid_sub_ticks(slot_c.subs)
+                            _validate_slot_batch_for_ingest(
+                                slot_c,
+                                p_cand,
+                                slot_c.subscribed_mono,
+                                allow_single_slot_tail_correction=(target_public_slots == 1),
+                            )
+                            valid_parsed[sid_c] = p_cand
+                        except ExecutorError as exc_sv:
+                            invalid_errs.append(exc_sv)
+                    if invalid_errs and not valid_parsed:
+                        _retire_all_slots()
+                        raise invalid_errs[0]
+                    # Phase 2: Retire ALL unverified, disconnected, rotated, AND validation-failed slots BEFORE ingesting!
+                    _retire_slots([sid_x for sid_x in sorted(slots) if sid_x not in valid_parsed])
+                    verified_any = False
+                    # Phase 3: Commit validated queues from surviving connected verified slots!
+                    for sid_t in sorted(valid_parsed):
+                        slot_t = slots.get(sid_t)
+                        if slot_t is None:
+                            continue
+                        if len(valid_parsed) > 1:
+                            try:
+                                _validate_slot_batch_for_ingest(
+                                    slot_t,
+                                    valid_parsed[sid_t],
+                                    slot_t.subscribed_mono,
+                                    allow_single_slot_tail_correction=(target_public_slots == 1),
+                                )
+                            except ExecutorError:
+                                _retire_slot(sid_t)
+                                continue
+                        verified_any = True
+                        for p_t, (es_t, ps_t, rms_t, acks_t) in valid_parsed[sid_t].items():
+                            _ingest_slot_ticks_ordered(
+                                slot_t,
+                                p_t,
+                                es_t,
+                                ps_t,
+                                rms_t,
+                                ack_flags=acks_t,
+                                allow_single_slot_tail_correction=(target_public_slots == 1),
+                            )
+                    optional_closed_next_probe.clear()
+                    _enter_market_closed_standby(
+                        reason_err,
+                        source=source,
+                        closed_pairs=closed_pairs,
+                        pair=pair,
+                        persist_verified=verified_any,
+                    )
+
                 def _enter_market_closed_standby(
                     reason_err: BaseException | str,
                     *,
                     source: str,
                     closed_pairs: list[str] | None = None,
                     pair: str | None = None,
+                    persist_verified: bool = False,
                 ) -> None:
-                    nonlocal pub_client, subs, live_pub_gen, market_closed_standby, market_closed_next_probe_wall
-                    _retire_optional_reprobe_task_bg()
-                    if pub_client is not None:
-                        cli_old = pub_client
-                        pub_client = None
-                        subs = {}
-                        live_pub_gen = None
-                        _schedule_public_close(cli_old)
+                    nonlocal market_closed_standby, market_closed_next_probe_wall, shadow_next_dial_mono, shadow_backoff_s, shadow_fail_streak
+                    _retire_all_slots()
+                    if tick_buf is not None and persist_verified:
+                        tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
+                    shadow_next_dial_mono = 0.0
+                    shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                    shadow_fail_streak = 0
                     now_f = time.time()
                     parsed_open = parse_market_open_epoch(reason_err)
                     next_probe = compute_market_closed_next_probe_epoch(now_f, parsed_open)
@@ -6243,11 +8010,603 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         probe_delay_s=round(max(0.0, next_probe - now_f), 1),
                     )
 
+                def _classify_live_slots() -> dict[int, tuple[Any, ...]]:
+                    """Inspect EVERY live slot (including completed optional reprobe results) before mutating state."""
+                    results: dict[int, tuple[Any, ...]] = {}
+                    for sid_i in sorted(slots):
+                        slot_i = slots[sid_i]
+                        owns_pend = (
+                            optional_reprobe_slot_id == sid_i
+                            and pending_optional_owner == (slot_i.client, slot_i.gen)
+                        )
+                        all_i_subs = {**slot_i.subs, **pending_optional_subs} if owns_pend else dict(slot_i.subs)
+                        try:
+                            c_rsn_i, c_prs_i = _inspect_public_health(slot_i.client, all_i_subs)
+                        except ExecutorError as exc_i:
+                            results[sid_i] = ("fatal_err", exc_i)
+                            continue
+                        opt_transport_lost = False
+                        if (
+                            optional_reprobe_task is not None
+                            and optional_reprobe_task.done()
+                            and optional_reprobe_slot_id == sid_i
+                        ):
+                            if not optional_reprobe_task.cancelled():
+                                opt_exc_p = optional_reprobe_task.exception()
+                                if opt_exc_p is not None:
+                                    results[sid_i] = (
+                                        "fatal_err",
+                                        ExecutorError(f"optional reprobe task failed: {opt_exc_p!r}"),
+                                    )
+                                    continue
+                                res_peek = optional_reprobe_task.result()
+                                opt_st_p, opt_pr_p, opt_cli_p, opt_gen_p = res_peek[0], res_peek[1], res_peek[2], res_peek[3]
+                                opt_sub_p, opt_err_p = res_peek[5], res_peek[11]
+                                if opt_cli_p is slot_i.client and opt_gen_p == slot_i.gen:
+                                    if opt_st_p == "slot_error":
+                                        results[sid_i] = (
+                                            "fatal_err",
+                                            ExecutorError(f"optional pair {opt_pr_p} reprobe failed: {opt_err_p}"),
+                                        )
+                                        continue
+                                    if opt_st_p == "reopened" and opt_sub_p is not None and (
+                                        opt_sub_p.overflow > 0
+                                        or getattr(opt_sub_p, "non_closed_error", None) is not None
+                                        or (
+                                            opt_sub_p.error is not None
+                                            and not is_market_closed_error(getattr(opt_sub_p, "error_code", None))
+                                        )
+                                    ):
+                                        results[sid_i] = (
+                                            "fatal_err",
+                                            ExecutorError(f"optional pair {opt_pr_p} reopened with unhealthy sub"),
+                                        )
+                                        continue
+                                    if opt_st_p == "transport_lost":
+                                        opt_transport_lost = True
+                        rot_i = slot_i.client.generation != slot_i.gen
+                        lost_i = rot_i or not slot_i.client.is_connected() or opt_transport_lost
+                        if c_rsn_i is not None and _is_optional_only_closed(c_prs_i):
+                            if lost_i:
+                                results[sid_i] = ("optional_closed_transport_lost", c_rsn_i, c_prs_i)
+                            else:
+                                results[sid_i] = ("optional_closed", c_rsn_i, c_prs_i)
+                        elif c_rsn_i is not None:
+                            results[sid_i] = ("core_closed", c_rsn_i, c_prs_i, rot_i, lost_i)
+                        elif lost_i:
+                            results[sid_i] = (
+                                "transport_lost",
+                                "optional_reprobe_transport_lost" if opt_transport_lost else "transport_rotated_or_disconnected",
+                            )
+                        else:
+                            results[sid_i] = ("healthy",)
+                    return results
+
+                def _apply_slot_classifications(
+                    cls_map: dict[int, tuple[Any, ...]],
+                    *,
+                    source_prefix: str,
+                ) -> tuple[bool, bool]:
+                    """Apply order-independent policy to classified slots. Returns (entered_standby, had_any_core_closed)."""
+                    # 1. Core closure on ANY live slot -> preserve ONLY verified connected non-fatal tails & enter standby!
+                    core_hits = [(sid, c) for sid, c in cls_map.items() if c[0] == "core_closed"]
+                    if core_hits:
+                        _, (_, c_rsn_0, c_prs_0, rot_0, _lost_0) = core_hits[0]
+                        all_cprs: list[str] = []
+                        for _, c_info in core_hits:
+                            all_cprs.extend(c_info[2])
+                        fatal_hits_core = [(sid, c[1]) for sid, c in cls_map.items() if c[0] == "fatal_err"]
+                        verified_sids = {
+                            sid
+                            for sid, c_info in cls_map.items()
+                            if c_info[0] in ("healthy", "optional_closed")
+                            or (c_info[0] == "core_closed" and not c_info[4])
+                        }
+                        # Never let a disconnected/rotated reader's closure mask a peer's fatal non-closure error when zero verified connected peers remain!
+                        if fatal_hits_core and not verified_sids:
+                            _retire_all_slots()
+                            raise fatal_hits_core[0][1]
+                        _preserve_verified_tails_and_standby(
+                            c_rsn_0,
+                            source=(f"{source_prefix}_closed_rotated" if rot_0 else f"{source_prefix}_closed"),
+                            closed_pairs=sorted(set(all_cprs)),
+                            pair=sorted(set(all_cprs))[0] if all_cprs else None,
+                            verified_tail_sids=verified_sids,
+                        )
+                        return True, True
+
+                    # 2. Identify verified healthy survivors (healthy or optional-only closed on unbroken transport) BEFORE mutating slots!
+                    healthy_sids = [sid for sid, c in cls_map.items() if c[0] in ("healthy", "optional_closed")]
+                    fatal_hits = [(sid, c[1]) for sid, c in cls_map.items() if c[0] == "fatal_err"]
+                    trans_hits = [
+                        (sid, c[1] if c[0] == "transport_lost" else "transport_rotated_or_disconnected")
+                        for sid, c in cls_map.items()
+                        if c[0] in ("transport_lost", "optional_closed_transport_lost")
+                    ]
+
+                    # Order-independent fail-closed: NEVER suppress a fatal non-closure error if ZERO healthy peers survived!
+                    if fatal_hits and not healthy_sids:
+                        _retire_all_slots()
+                        raise fatal_hits[0][1]
+
+                    # 3. Retire ALL faulted / transport-lost slots as one order-independent batch!
+                    drop_records: list[tuple[int, str]] = [
+                        (
+                            sid_f,
+                            (f"{source_prefix}:{str(exc_f)[:140]}" if source_prefix != "public_tick" else str(exc_f)[:180]),
+                        )
+                        for sid_f, exc_f in fatal_hits
+                    ] + [
+                        (
+                            sid_t,
+                            (f"{source_prefix}_{rsn_t}" if source_prefix != "public_tick" else rsn_t),
+                        )
+                        for sid_t, rsn_t in trans_hits
+                    ]
+                    if drop_records:
+                        _retire_slots([sid_d for sid_d, _ in drop_records])
+                        for sid_d, rsn_d in drop_records:
+                            executor._safe_log(
+                                "public_tick_slot_dropped",
+                                slot_id=sid_d,
+                                reason=rsn_d,
+                                remaining_slots=len(slots),
+                            )
+
+                    # 4. Detach optional-only closures coherently across remaining live slots, then verify per-pair continuity!
+                    opt_hits = [
+                        (sid, c[1], c[2])
+                        for sid, c in cls_map.items()
+                        if c[0] in ("optional_closed", "optional_closed_transport_lost")
+                    ]
+                    if opt_hits and slots:
+                        seen_opt_prs: list[str] = []
+                        first_opt_rsn = opt_hits[0][1]
+                        for _, _, prs_o in opt_hits:
+                            for p_o in prs_o:
+                                if p_o not in seen_opt_prs:
+                                    seen_opt_prs.append(p_o)
+                        _detach_optional_closed_all_slots(seen_opt_prs, first_opt_rsn)
+                        active_u = sorted({p for s_a in slots.values() for p in s_a.subs})
+                        executor._safe_log(
+                            "optional_pair_market_closed",
+                            source=(f"{source_prefix}_closed" if source_prefix == "public_tick" else source_prefix),
+                            closed_optional_pairs=sorted(seen_opt_prs),
+                            active_pairs=active_u,
+                        )
+                    if fatal_hits or trans_hits:
+                        _ensure_per_pair_continuity(check_stale=False)
+                    return False, False
+
+                def _consume_completed_optional_reprobe_task() -> None:
+                    """Synchronously consume a finished optional_reprobe_task through peer-survival policy."""
+                    nonlocal optional_reprobe_task, optional_reprobe_slot_id, pending_optional_owner
+                    assert tick_buf is not None
+                    if optional_reprobe_task is None or not optional_reprobe_task.done():
+                        return
+                    done_opt = optional_reprobe_task
+                    opt_sid_done = optional_reprobe_slot_id
+                    optional_reprobe_task = None
+                    optional_reprobe_slot_id = None
+                    if done_opt.cancelled():
+                        return
+                    opt_exc_d = done_opt.exception()
+                    if opt_exc_d is not None:
+                        if len(slots) > 1 and opt_sid_done is not None and opt_sid_done in slots:
+                            _retire_slot(opt_sid_done)
+                            _ensure_per_pair_continuity(check_stale=False)
+                            executor._safe_log(
+                                "public_tick_slot_dropped",
+                                slot_id=opt_sid_done,
+                                reason=f"optional_reprobe_exc:{str(opt_exc_d)[:140]}",
+                                remaining_slots=len(slots),
+                            )
+                            return
+                        raise ExecutorError(f"optional pair reprobe task failed: {opt_exc_d!r}") from opt_exc_d
+                    (
+                        opt_st,
+                        opt_pair,
+                        opt_cli,
+                        opt_gen,
+                        opt_launch_rev,
+                        opt_sub,
+                        opt_he,
+                        opt_hp,
+                        opt_le,
+                        opt_lp,
+                        opt_nxt,
+                        opt_err_msg,
+                        opt_sub_mono,
+                    ) = done_opt.result()
+                    if pending_optional_owner == (opt_cli, opt_gen):
+                        pending_optional_subs.pop(opt_pair, None)
+                        if not pending_optional_subs:
+                            pending_optional_owner = None
+                    slot_opt = slots.get(opt_sid_done) if opt_sid_done is not None else None
+                    same_live = (
+                        slot_opt is not None
+                        and slot_opt.client is opt_cli
+                        and slot_opt.gen == opt_gen
+                        and opt_cli.is_connected()
+                        and opt_cli.generation == slot_opt.gen
+                    )
+                    rev_current = optional_pair_rev.get(opt_pair, 0) == opt_launch_rev
+                    if not same_live or not rev_current:
+                        if opt_sub is not None:
+                            fg_stale = str(opt_sub.sub_id) if opt_sub.sub_id else None
+                            opt_cli.clear_optional_market_closed_subscription(opt_sub)
+                            if fg_stale is not None and same_live:
+                                _schedule_forget_sub(opt_cli, opt_gen, fg_stale)
+                        return
+                    if opt_st == "transport_lost":
+                        assert opt_sid_done is not None
+                        _retire_slot(opt_sid_done)
+                        _ensure_per_pair_continuity(check_stale=False)
+                        executor._safe_log(
+                            "public_tick_slot_dropped",
+                            slot_id=opt_sid_done,
+                            reason="optional_reprobe_transport_lost",
+                            remaining_slots=len(slots),
+                        )
+                        return
+                    if opt_st == "retry_later":
+                        if opt_sub is not None:
+                            fg_rl = str(opt_sub.sub_id) if opt_sub.sub_id else None
+                            opt_cli.clear_optional_market_closed_subscription(opt_sub)
+                            if fg_rl is not None:
+                                _schedule_forget_sub(opt_cli, opt_gen, fg_rl)
+                        optional_closed_next_probe[opt_pair] = (
+                            float(opt_nxt)
+                            if opt_nxt is not None
+                            else (time.time() + float(MARKET_CLOSED_REOPEN_RETRY_S))
+                        )
+                        executor._safe_log(
+                            "optional_pair_reprobe_deferred",
+                            pair=opt_pair,
+                            reason=str(opt_err_msg or "retryable_error")[:180],
+                        )
+                        return
+                    def _fail_optional_reprobe_slot(reason_log: str, fatal_exc: ExecutorError) -> None:
+                        if opt_sub is not None:
+                            fg_id_f = str(opt_sub.sub_id) if opt_sub.sub_id else None
+                            opt_cli.clear_optional_market_closed_subscription(opt_sub)
+                            if fg_id_f is not None:
+                                _schedule_forget_sub(opt_cli, opt_gen, fg_id_f)
+                        if len(slots) > 1 and opt_sid_done is not None:
+                            _retire_slot(opt_sid_done)
+                            _ensure_per_pair_continuity(check_stale=False)
+                            executor._safe_log(
+                                "public_tick_slot_dropped",
+                                slot_id=opt_sid_done,
+                                reason=reason_log,
+                                remaining_slots=len(slots),
+                            )
+                        else:
+                            _retire_all_slots()
+                            raise fatal_exc
+
+                    if opt_st == "slot_error":
+                        _fail_optional_reprobe_slot(
+                            f"optional_reprobe_error:{str(opt_err_msg or 'slot_error')[:140]}",
+                            ExecutorError(f"optional pair {opt_pair} reprobe failed on sole live slot: {opt_err_msg}"),
+                        )
+                        return
+                    if opt_st == "still_closed":
+                        if opt_sub is not None:
+                            fg_sc = str(opt_sub.sub_id) if opt_sub.sub_id else None
+                            opt_cli.clear_optional_market_closed_subscription(opt_sub)
+                            if fg_sc is not None:
+                                _schedule_forget_sub(opt_cli, opt_gen, fg_sc)
+                        optional_closed_next_probe[opt_pair] = (
+                            float(opt_nxt)
+                            if opt_nxt is not None
+                            else compute_market_closed_next_probe_epoch(time.time(), None)
+                        )
+                        return
+                    if opt_st == "reopened" and opt_sub is not None:
+                        assert slot_opt is not None
+                        if opt_sub.error is not None or opt_sub.overflow > 0 or getattr(opt_sub, "non_closed_error", None) is not None:
+                            if (
+                                opt_sub.error is not None
+                                and is_market_closed_error(getattr(opt_sub, "error_code", None))
+                                and opt_sub.overflow == 0
+                                and getattr(opt_sub, "non_closed_error", None) is None
+                            ):
+                                _detach_optional_closed_pairs(
+                                    opt_cli,
+                                    {opt_pair: opt_sub},
+                                    optional_closed_next_probe,
+                                    [opt_pair],
+                                    opt_sub.error,
+                                    send_forget_if_healthy=True,
+                                    expected_gen=opt_gen,
+                                )
+                            else:
+                                _fail_optional_reprobe_slot(
+                                    f"optional_reopened_unhealthy:{opt_pair}",
+                                    ExecutorError(f"optional pair {opt_pair} reopened with unhealthy sub"),
+                                )
+                            return
+                        try:
+                            _drain_valid_sub_ticks({opt_pair: opt_sub}, target_lists=({opt_pair: opt_le}, {opt_pair: opt_lp}))
+                        except ExecutorError as exc_opt_dr:
+                            _fail_optional_reprobe_slot(
+                                f"optional_reopen_drain:{str(exc_opt_dr)[:140]}",
+                                exc_opt_dr,
+                            )
+                            return
+                        prev_opt_ep = int(tick_buf._epochs[opt_pair][-1]) if tick_buf._epochs[opt_pair] else None
+                        max_opt_le = max(opt_le) if opt_le else None
+                        if max_opt_le is None or (prev_opt_ep is not None and max_opt_le < prev_opt_ep):
+                            _fail_optional_reprobe_slot(
+                                f"optional_reopen_stale_tick:{opt_pair}:{max_opt_le}<{prev_opt_ep}",
+                                ExecutorError(
+                                    f"optional pair {opt_pair} reopened with stale tick: {max_opt_le}<{prev_opt_ep}"
+                                ),
+                            )
+                            return
+                        if opt_he:
+                            tick_buf.merge_sorted_ticks(opt_pair, opt_he, opt_hp)  # type: ignore[arg-type]
+                        if opt_le:
+                            tick_buf.merge_sorted_ticks(opt_pair, opt_le, opt_lp)  # type: ignore[arg-type]
+                        new_opt_ep = int(tick_buf._epochs[opt_pair][-1]) if tick_buf._epochs[opt_pair] else None
+                        _record_pair_max_advance(opt_pair, prev_opt_ep, new_opt_ep)
+                        _seed_recent_second_state_from_staged(
+                            opt_pair, slot_opt.reader_id, opt_le, opt_lp, time.monotonic()
+                        )
+                        slot_opt.subs[opt_pair] = opt_sub
+                        slot_opt.subscribed_mono[opt_pair] = opt_sub_mono
+                        slot_opt.pair_last_epoch[opt_pair] = max_opt_le
+                        slot_opt.pair_max_seen_epoch[opt_pair] = max_opt_le
+                        slot_opt.pair_lag_since_mono.pop(opt_pair, None)
+                        optional_closed_next_probe.pop(opt_pair, None)
+                        optional_pair_rev[opt_pair] = optional_pair_rev.get(opt_pair, 0) + 1
+                        executor._safe_log(
+                            "optional_pair_reopened",
+                            pair=opt_pair,
+                            distinct_minutes=tick_buf.distinct_minute_count(opt_pair),
+                            active_pairs=sorted(slot_opt.subs),
+                        )
+
+                def _consume_completed_shadow_task(*, verified_tail_sids: set[int] | None = None) -> bool:
+                    """Synchronously consume a finished shadow_task (validates candidate BEFORE mutating live slots)."""
+                    nonlocal shadow_task, shadow_next_dial_mono, shadow_backoff_s, shadow_fail_streak
+                    assert tick_buf is not None
+                    if shadow_task is None or not shadow_task.done():
+                        return False
+                    done_sh = shadow_task
+                    shadow_task = None
+                    if done_sh.cancelled():
+                        return False
+                    sh_exc_raw = done_sh.exception()
+                    if sh_exc_raw is not None:
+                        if slots:
+                            executor._safe_log(
+                                "public_tick_shadow_dial_failed",
+                                slot_id=-1,
+                                error=str(sh_exc_raw)[:180],
+                                backoff_s=round(shadow_backoff_s, 1),
+                            )
+                            shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                            shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                            shadow_fail_streak += 1
+                        return False
+                    sh_st, sh_sid, sh_cli, sh_subs, sh_gen, sh_err, sh_cprs, sh_opt, sh_launch_revs, sh_sub_monos = done_sh.result()
+                    sh_adopted = False
+                    try:
+                        if sh_st == "market_closed":
+                            _preserve_verified_tails_and_standby(
+                                sh_err or "MarketIsClosed",
+                                source="shadow_subscribe_closed",
+                                closed_pairs=sh_cprs,
+                                pair=sorted(sh_cprs)[0] if sh_cprs else None,
+                                verified_tail_sids=verified_tail_sids,
+                            )
+                            return True
+                        if sh_st == "dial_failed" or sh_cli is None or sh_gen is None:
+                            if slots:
+                                executor._safe_log(
+                                    "public_tick_shadow_dial_failed",
+                                    slot_id=sh_sid,
+                                    error=str(sh_err or "dial_failed")[:180],
+                                    backoff_s=round(shadow_backoff_s, 1),
+                                )
+                                shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                                shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                shadow_fail_streak += 1
+                            return False
+                        # Always check shadow health BEFORE discarding (even if slots==0, never miss a core MarketIsClosed!).
+                        try:
+                            sh_crsn, sh_cprs_ad = _inspect_public_health(sh_cli, sh_subs)
+                        except ExecutorError as exc_sh_h:
+                            if slots:
+                                executor._safe_log(
+                                    "public_tick_shadow_dial_failed",
+                                    slot_id=sh_sid,
+                                    error=str(exc_sh_h)[:180],
+                                    backoff_s=round(shadow_backoff_s, 1),
+                                )
+                                shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                                shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                shadow_fail_streak += 1
+                            return False
+                        if sh_crsn is not None and not _is_optional_only_closed(sh_cprs_ad):
+                            _preserve_verified_tails_and_standby(
+                                sh_crsn,
+                                source="shadow_adopt_closed",
+                                closed_pairs=sh_cprs_ad,
+                                pair=sorted(sh_cprs_ad)[0] if sh_cprs_ad else None,
+                                verified_tail_sids=verified_tail_sids,
+                            )
+                            return True
+                        # Never adopt an unrepaired shadow as sole reader if all live peers died mid-dial!
+                        if not slots or sh_sid in slots or market_closed_standby or latched_recovery_only:
+                            return False
+                        _ensure_per_pair_continuity()
+                        if not slots:
+                            return False
+                        if sh_cli.generation != sh_gen or not sh_cli.is_connected():
+                            executor._safe_log(
+                                "public_tick_shadow_dial_failed",
+                                slot_id=sh_sid,
+                                error="shadow_transport_rotated_before_adopt",
+                                backoff_s=round(shadow_backoff_s, 1),
+                            )
+                            shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                            shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                            shadow_fail_streak += 1
+                            return False
+                        try:
+                            # 1. Validate candidate COMPLETELY before mutating any live slot or optional_closed_next_probe!
+                            if sh_crsn is not None:
+                                _detach_optional_closed_pairs(
+                                    sh_cli,
+                                    sh_subs,
+                                    sh_opt,
+                                    sh_cprs_ad,
+                                    sh_crsn,
+                                    clear_pending=False,
+                                    send_forget_if_healthy=True,
+                                    expected_gen=sh_gen,
+                                )
+                            fresh_sh_opt = {
+                                p_o: nxt_o
+                                for p_o, nxt_o in sh_opt.items()
+                                if optional_pair_rev.get(p_o, 0) == sh_launch_revs.get(p_o, 0)
+                            }
+                            effective_closed_opt = set(optional_closed_next_probe) | set(fresh_sh_opt)
+                            expected_after = {p for p in tick_buf.pairs if p not in effective_closed_opt}
+                            # Reject shadow if ANY expected active optional pair changed revision (closed/reopened/repaired) mid-dial!
+                            stale_opt_pairs = [
+                                p_opt
+                                for p_opt in sorted(expected_after & optional_pairs_set)
+                                if optional_pair_rev.get(p_opt, 0) != sh_launch_revs.get(p_opt, -1)
+                            ]
+                            if stale_opt_pairs:
+                                shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                                shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                shadow_fail_streak += 1
+                                return False
+                            if not (set(sh_subs) >= expected_after):
+                                shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                                shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                shadow_fail_streak += 1
+                                return False
+                            sh_parsed = _collect_valid_sub_ticks(sh_subs, pairs=expected_after)
+                            _validate_slot_batch_for_ingest(
+                                None,
+                                sh_parsed,
+                                sh_sub_monos,
+                                ignore_initial_unmatched_ack=True,
+                            )
+                            missing_init_ticks = sorted(expected_after - set(sh_parsed))
+                            if missing_init_ticks:
+                                raise ExecutorError(f"shadow_missing_initial_ticks:{missing_init_ticks}")
+                            sh_max_by_pair: dict[str, int] = {}
+                            for p_sh in sorted(expected_after):
+                                sh_max = max(sh_parsed[p_sh][0])
+                                sh_max_by_pair[p_sh] = sh_max
+                                de_cur_sh = tick_buf._epochs[p_sh]
+                                cur_max_sh = int(de_cur_sh[-1]) if de_cur_sh else None
+                                if cur_max_sh is not None and sh_max < cur_max_sh:
+                                    sub_m_p = float(sh_sub_monos.get(p_sh, 0.0))
+                                    adv_m_p = float(pair_max_adv_mono.get(p_sh, 0.0))
+                                    prev_m_p = pair_prev_max_before_adv.get(p_sh)
+                                    in_sub_rtt_race = (
+                                        sub_m_p <= adv_m_p
+                                        and prev_m_p is not None
+                                        and sh_max >= prev_m_p
+                                        and sh_max >= (cur_max_sh - int(MAX_FUTURE_TICK_SKEW_S))
+                                    )
+                                    if not in_sub_rtt_race:
+                                        raise ExecutorError(f"shadow_stale_initial_tick:{p_sh}:{sh_max}<{cur_max_sh}")
+                            if sh_cli.generation != sh_gen or not sh_cli.is_connected():
+                                executor._safe_log(
+                                    "public_tick_shadow_dial_failed",
+                                    slot_id=sh_sid,
+                                    error="shadow_transport_rotated_before_adopt",
+                                    backoff_s=round(shadow_backoff_s, 1),
+                                )
+                                shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                                shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                shadow_fail_streak += 1
+                                return False
+
+                            # 2. Atomic commit: shadow passed all health, coverage, and tick validation checks!
+                            if fresh_sh_opt:
+                                _detach_optional_closed_all_slots(sorted(fresh_sh_opt), "MarketIsClosed")
+                                optional_closed_next_probe.update(fresh_sh_opt)
+                                executor._safe_log(
+                                    "optional_pair_market_closed",
+                                    source="shadow_subscribe_closed",
+                                    closed_optional_pairs=sorted(fresh_sh_opt),
+                                    active_pairs=sorted(expected_after),
+                                )
+                            for opt_closed_p in list(optional_closed_next_probe):
+                                sub_drop = sh_subs.pop(opt_closed_p, None)
+                                if sub_drop is not None:
+                                    sub_drop_id = str(sub_drop.sub_id) if sub_drop.sub_id else None
+                                    sh_cli.clear_optional_market_closed_subscription(sub_drop)
+                                    if sub_drop_id is not None:
+                                        _schedule_forget_sub(sh_cli, sh_gen, sub_drop_id)
+                            now_m_sh = time.monotonic()
+                            open_m_sh = min(now_m_sh, float(sh_cli.opened_mono))
+                            peer_slot = next(iter(slots.values()))
+                            new_slot = _PublicTickSlot(
+                                slot_id=sh_sid,
+                                reader_id=_alloc_reader_id(),
+                                client=sh_cli,
+                                subs=sh_subs,
+                                gen=sh_gen,
+                                opened_mono=open_m_sh,
+                                rollover_at_mono=_compute_slot_rollover_mono(open_m_sh, peer_slot),
+                                subscribed_mono=dict(sh_sub_monos),
+                                pair_last_epoch={},
+                            )
+                            slots[sh_sid] = new_slot
+                            sh_adopted = True
+                            for p_sh, (es_sh, ps_sh, rms_sh, acks_sh) in sh_parsed.items():
+                                _ingest_slot_ticks_ordered(
+                                    new_slot,
+                                    p_sh,
+                                    es_sh,
+                                    ps_sh,
+                                    rms_sh,
+                                    ack_flags=acks_sh,
+                                    ignore_initial_unmatched_ack=True,
+                                )
+                            shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                            shadow_next_dial_mono = 0.0
+                            shadow_fail_streak = 0
+                            executor._safe_log(
+                                "public_tick_slot_ready",
+                                slot_id=sh_sid,
+                                live_slots=sorted(slots),
+                                active_pairs=sorted(sh_subs),
+                                rollover_in_s=round(max(0.0, new_slot.rollover_at_mono - now_m_sh), 1),
+                            )
+                        except ExecutorError as exc_sh_ad:
+                            executor._safe_log(
+                                "public_tick_shadow_dial_failed",
+                                slot_id=sh_sid,
+                                error=str(exc_sh_ad)[:180],
+                                backoff_s=round(shadow_backoff_s, 1),
+                            )
+                            shadow_next_dial_mono = time.monotonic() + shadow_backoff_s
+                            shadow_backoff_s = min(shadow_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                            shadow_fail_streak += 1
+                        return False
+                    finally:
+                        if sh_cli is not None and not sh_adopted:
+                            _schedule_public_close(sh_cli)
+
                 try:
                     if not latched_recovery_only and not external_ticks:
                         probe_task = asyncio.create_task(_open_public_tick_session())
 
                     last_scored_minute = int(time.time() // 60) * 60
+                    last_reconciled_minute = 0
+                    deferred_catchup_minute = 0
                     last_reconcile = time.monotonic()
                     deadline = (time.monotonic() + args.duration_seconds) if args.duration_seconds else None
                     rolling_last_state: dict[str, tuple[str | None, str | None]] = {}
@@ -6261,19 +8620,13 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             latched_recovery_only = True
                             market_closed_standby = False
                             _retire_probe_task_bg()
-                            _retire_optional_reprobe_task_bg()
-                            if pub_client is not None:
-                                cli_halt = pub_client
-                                pub_client = None
-                                subs = {}
-                                live_pub_gen = None
-                                _schedule_public_close(cli_halt)
+                            _retire_all_slots()
 
                         if not latched_recovery_only and not external_ticks and tick_buf is not None:
                             if probe_task is not None and probe_task.done():
                                 done_t = probe_task
                                 probe_task = None
-                                new_pub, new_subs, verified_gen, closed_err, closed_prs, closed_opt_map = await done_t
+                                new_pub, new_subs, verified_gen, closed_err, closed_prs, closed_opt_map, new_sub_monos, new_live_max, new_staged_tail = await done_t
                                 if closed_err is not None:
                                     optional_closed_next_probe.clear()
                                     _enter_market_closed_standby(
@@ -6299,13 +8652,55 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         probe_task = asyncio.create_task(_open_public_tick_session())
                                     else:
                                         if c_rsn_adopt is not None:
-                                            _detach_optional_closed_pairs(new_pub, new_subs, closed_opt_map, c_prs_adopt, c_rsn_adopt)
+                                            _detach_optional_closed_pairs(
+                                                new_pub,
+                                                new_subs,
+                                                closed_opt_map,
+                                                c_prs_adopt,
+                                                c_rsn_adopt,
+                                                clear_pending=False,
+                                                send_forget_if_healthy=True,
+                                                expected_gen=verified_gen,
+                                            )
                                         was_standby = market_closed_standby
-                                        pub_client = new_pub
-                                        subs = new_subs
-                                        live_pub_gen = verified_gen
+                                        now_m_ad = time.monotonic()
+                                        open_m_ad = min(now_m_ad, float(new_pub.opened_mono))
+                                        recent_second_state.clear()
+                                        peer_second_pos.clear()
+                                        # Seed reader epochs STRICTLY from verified live ticks (never history-only)!
+                                        init_pair_epochs = {
+                                            p_w: int(new_live_max[p_w])
+                                            for p_w in new_subs
+                                            if p_w in new_live_max
+                                        }
+                                        new_rid_0 = _alloc_reader_id()
+                                        for p_w in new_subs:
+                                            if tick_buf._epochs[p_w]:
+                                                pair_max_adv_mono[p_w] = now_m_ad
+                                                pair_prev_max_before_adv.pop(p_w, None)
+                                                stg_e_w, stg_p_w = new_staged_tail.get(p_w, ([], []))
+                                                _seed_recent_second_state_from_staged(
+                                                    p_w, new_rid_0, stg_e_w, stg_p_w, now_m_ad
+                                                )
+                                        slots[0] = _PublicTickSlot(
+                                            slot_id=0,
+                                            reader_id=new_rid_0,
+                                            client=new_pub,
+                                            subs=new_subs,
+                                            gen=verified_gen,
+                                            opened_mono=open_m_ad,
+                                            rollover_at_mono=_compute_slot_rollover_mono(open_m_ad, None),
+                                            subscribed_mono=dict(new_sub_monos),
+                                            pair_last_epoch=init_pair_epochs,
+                                            pair_max_seen_epoch=dict(init_pair_epochs),
+                                        )
                                         market_closed_standby = False
                                         optional_closed_next_probe = dict(closed_opt_map)
+                                        for p_rev_k in optional_pairs_set:
+                                            optional_pair_rev[p_rev_k] = optional_pair_rev.get(p_rev_k, 0) + 1
+                                        shadow_next_dial_mono = 0.0
+                                        shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                                        shadow_fail_streak = 0
                                         last_scored_minute = (int(time.time()) // 60) * 60
                                         if closed_opt_map:
                                             executor._safe_log(
@@ -6322,125 +8717,229 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             elif market_closed_standby and probe_task is None:
                                 if time.time() >= market_closed_next_probe_wall:
                                     probe_task = asyncio.create_task(_open_public_tick_session())
-                            elif pub_client is not None:
-                                all_live_subs = {**subs, **pending_optional_subs}
-                                closed_reason_live, closed_pairs_live = _inspect_public_health(pub_client, all_live_subs)
-                                rotated_live = live_pub_gen is not None and pub_client.generation != live_pub_gen
-                                if closed_reason_live is not None and _is_optional_only_closed(closed_pairs_live) and not rotated_live:
-                                    # Target-only non-major outage (e.g. AUDNZD) — detach sub & clear latch FIRST, then retire bg task!
-                                    had_pending_opt = any(cp in pending_optional_subs for cp in closed_pairs_live)
-                                    _detach_optional_closed_pairs(pub_client, subs, optional_closed_next_probe, closed_pairs_live, closed_reason_live)
-                                    if had_pending_opt:
-                                        _retire_optional_reprobe_task_bg()
-                                    executor._safe_log(
-                                        "optional_pair_market_closed",
-                                        source="public_tick_closed",
-                                        closed_optional_pairs=sorted(closed_pairs_live),
-                                        active_pairs=sorted(subs),
-                                    )
-                                    _drain_valid_sub_ticks(subs, use_sorted_merge=False)
-                                elif closed_reason_live is not None:
-                                    _retire_optional_reprobe_task_bg()
-                                    if not rotated_live:
-                                        # Verified single-generation closing tail -> preserve BEFORE off-loop teardown!
-                                        _drain_valid_sub_ticks(subs, use_sorted_merge=True)
-                                        tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
-                                    optional_closed_next_probe.clear()
-                                    _enter_market_closed_standby(
-                                        closed_reason_live,
-                                        source="public_tick_closed_rotated" if rotated_live else "public_tick_closed",
-                                        closed_pairs=closed_pairs_live,
-                                        pair=sorted(closed_pairs_live)[0] if closed_pairs_live else None,
-                                    )
-                                elif rotated_live or not pub_client.is_connected():
-                                    # Transport reconnected or dropped live -> DO NOT ingest post-reconnect ticks!
-                                    _retire_optional_reprobe_task_bg()
-                                    cli_rot = pub_client
-                                    pub_client = None
-                                    subs = {}
-                                    live_pub_gen = None
-                                    _schedule_public_close(cli_rot)
-                                    probe_task = asyncio.create_task(_open_public_tick_session())
-                                else:
-                                    # Always drain MAJORS / active subs immediately so optional repair NEVER stalls or overflows them!
-                                    _drain_valid_sub_ticks(subs, use_sorted_merge=False)
-                                    if optional_reprobe_task is not None and optional_reprobe_task.done():
-                                        done_opt = optional_reprobe_task
-                                        optional_reprobe_task = None
-                                        opt_st, opt_pair, opt_cli, opt_gen, opt_sub, opt_he, opt_hp, opt_le, opt_lp, opt_nxt = await done_opt
-                                        pending_optional_subs.pop(opt_pair, None)
-                                        same_live = (
-                                            pub_client is opt_cli
-                                            and live_pub_gen == opt_gen
-                                            and pub_client.is_connected()
-                                            and pub_client.generation == live_pub_gen
-                                        )
-                                        if not same_live:
-                                            if opt_sub is not None:
-                                                opt_cli.clear_optional_market_closed_subscription(opt_sub)
-                                        elif opt_st == "transport_lost":
-                                            cli_re = pub_client
-                                            pub_client = None
-                                            subs = {}
-                                            live_pub_gen = None
-                                            _schedule_public_close(cli_re)
-                                            probe_task = asyncio.create_task(_open_public_tick_session())
-                                        elif opt_st == "still_closed":
-                                            if opt_sub is not None:
-                                                pub_client.clear_optional_market_closed_subscription(opt_sub)
-                                            optional_closed_next_probe[opt_pair] = (
-                                                float(opt_nxt)
-                                                if opt_nxt is not None
-                                                else compute_market_closed_next_probe_epoch(time.time(), None)
-                                            )
-                                        elif opt_st == "reopened" and opt_sub is not None:
-                                            if opt_sub.error is not None or opt_sub.overflow > 0 or getattr(opt_sub, "non_closed_error", None) is not None:
-                                                if opt_sub.error is not None and is_market_closed_error(getattr(opt_sub, "error_code", None)) and opt_sub.overflow == 0 and getattr(opt_sub, "non_closed_error", None) is None:
-                                                    _detach_optional_closed_pairs(pub_client, {opt_pair: opt_sub}, optional_closed_next_probe, [opt_pair], opt_sub.error)
-                                                else:
-                                                    pub_client.clear_optional_market_closed_subscription(opt_sub)
-                                                    raise ExecutorError(f"optional pair {opt_pair} reopened with unhealthy sub")
-                                            else:
-                                                if opt_he:
-                                                    tick_buf.merge_sorted_ticks(opt_pair, opt_he, opt_hp)  # type: ignore[arg-type]
-                                                if opt_le:
-                                                    tick_buf.merge_sorted_ticks(opt_pair, opt_le, opt_lp)  # type: ignore[arg-type]
-                                                _drain_valid_sub_ticks({opt_pair: opt_sub}, use_sorted_merge=True)
-                                                subs[opt_pair] = opt_sub
-                                                optional_closed_next_probe.pop(opt_pair, None)
-                                                executor._safe_log(
-                                                    "optional_pair_reopened",
-                                                    pair=opt_pair,
-                                                    distinct_minutes=tick_buf.distinct_minute_count(opt_pair),
-                                                    active_pairs=sorted(subs),
-                                                )
+                            elif slots:
+                                # 1. Two-phase order-independent inspection of EVERY live slot (incl. completed optional reprobe)!
+                                cls_live = _classify_live_slots()
+                                entered_standby_now, _ = _apply_slot_classifications(cls_live, source_prefix="public_tick")
+
+                                # 2. Consume completed optional-pair reprobe through peer-survival policy!
+                                if not entered_standby_now:
+                                    _consume_completed_optional_reprobe_task()
+
+                                # 3. Drain and validate ALL surviving live slots BEFORE shadow adoption!
+                                if not entered_standby_now and slots:
+                                    if not _is_feed_ready_for_scoring():
+                                        mc_pre_dr = (int(time.time()) // 60) * 60
+                                        if mc_pre_dr > last_scored_minute:
+                                            deferred_catchup_minute = mc_pre_dr
+                                    if _drain_live_slots():
+                                        mc_dr = (int(time.time()) // 60) * 60
+                                        if mc_dr > last_scored_minute:
+                                            deferred_catchup_minute = mc_dr
+                                    if slots:
+                                        _ensure_per_pair_continuity()
+
+                                # 4. Consume completed shadow AFTER live slots are validated/drained (catches shadow core closures even if slots==0)!
+                                if not entered_standby_now and shadow_task is not None and shadow_task.done():
+                                    healthy_tail_sids = {
+                                        sid for sid, c in cls_live.items() if sid in slots and c[0] in ("healthy", "optional_closed")
+                                    }
+                                    entered_standby_now = _consume_completed_shadow_task(verified_tail_sids=healthy_tail_sids)
+
+                                if not entered_standby_now and not slots:
+                                    # All slots lost (and no shadow core closure) -> single-generation gap repair!
+                                    _retire_shadow_task_bg()
+                                    if probe_task is None:
+                                        probe_task = asyncio.create_task(_open_public_tick_session())
+                                elif not entered_standby_now and slots:
+                                    # 5. Launch due optional-pair (e.g. AUDNZD) background reprobe if idle.
                                     if (
-                                        pub_client is not None
-                                        and live_pub_gen is not None
-                                        and optional_reprobe_task is None
+                                        optional_reprobe_task is None
                                         and optional_closed_next_probe
                                     ):
                                         now_rp = time.time()
                                         due_opt = [p_k for p_k, nxt_k in sorted(optional_closed_next_probe.items()) if now_rp >= nxt_k]
                                         if due_opt:
-                                            p_next = due_opt[0]
-                                            optional_reprobe_task = asyncio.create_task(
-                                                _reprobe_optional_pair_bg(
-                                                    pub_client, live_pub_gen, p_next, list(tick_buf._epochs[p_next])
+                                            now_m_opt_chk = time.monotonic()
+                                            hard_max_opt_s = float(PUBLIC_SLOT_MAX_LIFETIME_S) * float(PUBLIC_SLOT_HARD_MAX_LIFETIME_MULT)
+                                            eligible_anchors = [
+                                                sid_a
+                                                for sid_a in sorted(slots)
+                                                if target_public_slots == 1
+                                                or (now_m_opt_chk - slots[sid_a].opened_mono) < hard_max_opt_s
+                                            ]
+                                            if eligible_anchors:
+                                                anchor_sid = eligible_anchors[0]
+                                                anchor_slot = slots[anchor_sid]
+                                                p_next = due_opt[0]
+                                                optional_reprobe_slot_id = anchor_sid
+                                                optional_reprobe_task = asyncio.create_task(
+                                                    _reprobe_optional_pair_bg(
+                                                        anchor_slot.client,
+                                                        anchor_slot.gen,
+                                                        p_next,
+                                                        list(tick_buf._epochs[p_next]),
+                                                        optional_pair_rev.get(p_next, 0),
+                                                    )
+                                                )
+
+                                    # 6. Dual-slot pair-coverage sync, staggered proactive rollover, hard max-age recycle, and hot shadow dial.
+                                    if not entered_standby_now and target_public_slots == 2 and slots and probe_task is None:
+                                        now_m_rot = time.monotonic()
+                                        exp_active_rot = _expected_active_pairs()
+                                        hard_max_life_s = float(PUBLIC_SLOT_MAX_LIFETIME_S) * float(PUBLIC_SLOT_HARD_MAX_LIFETIME_MULT)
+                                        rolled_over_this_tick = False
+                                        if len(slots) == 2 and shadow_task is None:
+                                            s0 = slots[0]
+                                            s1 = slots[1]
+                                            # Survivor qualification is STRICT (allow_grace_s=0.0 on EVERY active pair);
+                                            # grace period applies ONLY to deciding when a lagging peer becomes eligible for retirement!
+                                            s0_ready_strict = _is_slot_ready_for_scoring(s0)
+                                            s1_ready_strict = _is_slot_ready_for_scoring(s1)
+                                            s0_conn_cov = (
+                                                s0.client.is_connected()
+                                                and s0.client.generation == s0.gen
+                                                and set(s0.subs) >= exp_active_rot
+                                            )
+                                            s1_conn_cov = (
+                                                s1.client.is_connected()
+                                                and s1.client.generation == s1.gen
+                                                and set(s1.subs) >= exp_active_rot
+                                            )
+                                            s0_stale = not (
+                                                s0_conn_cov
+                                                and all(
+                                                    _is_slot_pair_fresh(s0, p_f, allow_grace_s=PUBLIC_SLOT_PAIR_STALE_GRACE_S)
+                                                    for p_f in exp_active_rot
+                                                )
+                                            )
+                                            s1_stale = not (
+                                                s1_conn_cov
+                                                and all(
+                                                    _is_slot_pair_fresh(s1, p_f, allow_grace_s=PUBLIC_SLOT_PAIR_STALE_GRACE_S)
+                                                    for p_f in exp_active_rot
+                                                )
+                                            )
+                                            if s0_ready_strict and s1_stale and optional_reprobe_slot_id != 1:
+                                                _retire_slot(1)
+                                                rolled_over_this_tick = True
+                                                shadow_next_dial_mono = 0.0
+                                                executor._safe_log(
+                                                    "public_tick_slot_rolled_over",
+                                                    slot_id=1,
+                                                    reason="pair_coverage_sync",
+                                                    surviving_slot_id=0,
+                                                )
+                                            elif s1_ready_strict and s0_stale and optional_reprobe_slot_id != 0:
+                                                _retire_slot(0)
+                                                rolled_over_this_tick = True
+                                                shadow_next_dial_mono = 0.0
+                                                executor._safe_log(
+                                                    "public_tick_slot_rolled_over",
+                                                    slot_id=0,
+                                                    reason="pair_coverage_sync",
+                                                    surviving_slot_id=1,
+                                                )
+                                            elif s0_ready_strict and s1_ready_strict:
+                                                due_sids = [
+                                                    sid_r
+                                                    for sid_r in (0, 1)
+                                                    if now_m_rot >= slots[sid_r].rollover_at_mono
+                                                    and optional_reprobe_slot_id != sid_r
+                                                ]
+                                                if due_sids:
+                                                    # Retire strictly ONE oldest due slot while its healthy peer stays live!
+                                                    roll_sid = min(due_sids, key=lambda i: slots[i].opened_mono)
+                                                    peer_sid = 1 - roll_sid
+                                                    age_roll = round(max(0.0, now_m_rot - slots[roll_sid].opened_mono), 1)
+                                                    _retire_slot(roll_sid)
+                                                    rolled_over_this_tick = True
+                                                    shadow_next_dial_mono = 0.0
+                                                    executor._safe_log(
+                                                        "public_tick_slot_rolled_over",
+                                                        slot_id=roll_sid,
+                                                        reason="proactive_staggered_rollover",
+                                                        age_s=age_roll,
+                                                        surviving_slot_id=peer_sid,
+                                                    )
+                                        abs_hard_max_life_s = hard_max_life_s + min(
+                                            120.0,
+                                            2.0 * float(PUBLIC_SLOT_MAX_LIFETIME_S),
+                                        )
+                                        sole_slot_hard_eligible = (
+                                            len(slots) >= 2
+                                            or shadow_fail_streak >= 2
+                                            or not _is_slot_ready_for_scoring(next(iter(slots.values())))
+                                        )
+                                        if not rolled_over_this_tick and probe_task is None:
+                                            over_hard_sids = [
+                                                sid_h
+                                                for sid_h in sorted(slots)
+                                                if (
+                                                    (
+                                                        shadow_task is None
+                                                        and sole_slot_hard_eligible
+                                                        and (now_m_rot - slots[sid_h].opened_mono) >= hard_max_life_s
+                                                    )
+                                                    or (now_m_rot - slots[sid_h].opened_mono) >= abs_hard_max_life_s
+                                                )
+                                            ]
+                                            if over_hard_sids:
+                                                hard_sid = min(over_hard_sids, key=lambda i: slots[i].opened_mono)
+                                                age_hard = round(max(0.0, now_m_rot - slots[hard_sid].opened_mono), 1)
+                                                _retire_slot(hard_sid)
+                                                rolled_over_this_tick = True
+                                                shadow_next_dial_mono = 0.0
+                                                executor._safe_log(
+                                                    "public_tick_slot_rolled_over",
+                                                    slot_id=hard_sid,
+                                                    reason="hard_max_lifetime_exceeded",
+                                                    age_s=age_hard,
+                                                    surviving_slot_id=(next(iter(slots)) if slots else None),
+                                                )
+                                                if not slots:
+                                                    _retire_shadow_task_bg()
+                                                    probe_task = asyncio.create_task(_open_public_tick_session())
+                                        if (
+                                            len(slots) == 1
+                                            and shadow_task is None
+                                            and probe_task is None
+                                            and now_m_rot >= shadow_next_dial_mono
+                                            and _is_slot_ready_for_scoring(next(iter(slots.values())))
+                                        ):
+                                            missing_sid = 0 if 0 not in slots else 1
+                                            shadow_task = asyncio.create_task(
+                                                _open_shadow_public_tick_session(
+                                                    missing_sid,
+                                                    sorted(exp_active_rot),
+                                                    dict(optional_pair_rev),
                                                 )
                                             )
 
                         now_wall = time.time()
                         minute_close = (int(now_wall) // 60) * 60
                         public_feed_ready = external_ticks or (
-                            pub_client is not None
-                            and live_pub_gen is not None
-                            and pub_client.is_connected()
-                            and pub_client.generation == live_pub_gen
+                            _is_feed_ready_for_scoring()
                             and probe_task is None
                             and not market_closed_standby
                         )
                         if not public_feed_ready and minute_close > last_scored_minute:
+                            can_catch_up = (
+                                not external_ticks
+                                and bool(slots)
+                                and probe_task is None
+                                and not market_closed_standby
+                                and (now_wall - minute_close) < 4.5
+                            )
+                            if can_catch_up:
+                                deferred_catchup_minute = minute_close
+                            else:
+                                last_scored_minute = minute_close
+                        elif (
+                            deferred_catchup_minute == minute_close
+                            and minute_close > last_scored_minute
+                            and (now_wall - minute_close) >= 4.5
+                        ):
                             last_scored_minute = minute_close
                         if (
                             not latched_recovery_only
@@ -6464,35 +8963,58 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     tick_buf.load_persisted()
 
                             if ready_to_score:
-                                last_scored_minute = minute_close
-                                await executor.reconcile_open_contracts(conn)
-                                last_reconcile = time.monotonic()
-                                # R3 Finding #2: re-check halt, public connection, generation, and health AFTER reconcile await!
+                                pre_rec_wall = now_wall
+                                if last_reconciled_minute < minute_close:
+                                    last_reconciled_minute = minute_close
+                                    await executor.reconcile_open_contracts(conn)
+                                    last_reconcile = time.monotonic()
+                                # R3 Finding #2: re-check halt, public connections, shadow closures, generations & health AFTER reconcile await!
                                 if is_safety_latch_set(conn) is not None or executor.kill_path.exists():
+                                    last_scored_minute = minute_close
                                     continue
                                 if not external_ticks:
-                                    if (
-                                        pub_client is None
-                                        or live_pub_gen is None
-                                        or not pub_client.is_connected()
-                                        or pub_client.generation != live_pub_gen
-                                    ):
+                                    cls_post = _classify_live_slots()
+                                    entered_post, had_core_post = _apply_slot_classifications(
+                                        cls_post, source_prefix="post_reconcile"
+                                    )
+                                    if entered_post or had_core_post:
+                                        last_scored_minute = minute_close
                                         continue
-                                    c_rsn_post, c_prs_post = _inspect_public_health(pub_client, {**subs, **pending_optional_subs})
-                                    if c_rsn_post is not None:
-                                        if _is_optional_only_closed(c_prs_post):
-                                            had_pending_post = any(cp in pending_optional_subs for cp in c_prs_post)
-                                            _detach_optional_closed_pairs(pub_client, subs, optional_closed_next_probe, c_prs_post, c_rsn_post)
-                                            if had_pending_post:
-                                                _retire_optional_reprobe_task_bg()
-                                            executor._safe_log(
-                                                "optional_pair_market_closed",
-                                                source="post_reconcile",
-                                                closed_optional_pairs=sorted(c_prs_post),
-                                                active_pairs=sorted(subs),
-                                            )
-                                        else:
+                                    _consume_completed_optional_reprobe_task()
+                                    if slots and not _is_feed_ready_for_scoring():
+                                        deferred_catchup_minute = minute_close
+                                    if slots:
+                                        if _drain_live_slots():
+                                            deferred_catchup_minute = minute_close
+                                        if slots:
+                                            _ensure_per_pair_continuity(check_stale=True)
+                                    if shadow_task is not None and shadow_task.done():
+                                        post_tail_sids = {
+                                            sid for sid, c in cls_post.items() if sid in slots and c[0] in ("healthy", "optional_closed")
+                                        }
+                                        if _consume_completed_shadow_task(verified_tail_sids=post_tail_sids):
+                                            last_scored_minute = minute_close
                                             continue
+                                    if not slots:
+                                        _retire_shadow_task_bg()
+                                        if probe_task is None:
+                                            probe_task = asyncio.create_task(_open_public_tick_session())
+                                        last_scored_minute = minute_close
+                                        continue
+                                    if not _is_feed_ready_for_scoring():
+                                        if (time.time() - minute_close) < 4.5:
+                                            deferred_catchup_minute = minute_close
+                                        else:
+                                            last_scored_minute = minute_close
+                                        continue
+                                    post_rec_wall = time.time()
+                                    if (
+                                        deferred_catchup_minute == minute_close
+                                        or (pre_rec_wall - minute_close) < 4.5
+                                    ) and (post_rec_wall - minute_close) >= 4.5:
+                                        last_scored_minute = minute_close
+                                        continue
+                                last_scored_minute = minute_close
                                 snap = tick_buf.snapshot_ticks()
                                 # Cache ONE causal snapshot-or-error per (pair, minute_close) across books in priority order!
                                 pair_cache: dict[tuple[str, int], tuple[Any | None, Exception | None]] = {}
@@ -6509,6 +9031,28 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     if cache_key not in pair_cache:
                                         union_cols = sorted({c for b in books if b.pair == book.pair for c in b.feature_cols})
                                         try:
+                                            # Enforce per-pair live tick freshness on EVERY required major & target pair so a silently frozen cross-pair can never feed stale bars!
+                                            req_pairs_sc = (
+                                                list(MAJORS)
+                                                if book.pair.upper() in MAJORS
+                                                else list(MAJORS) + [book.pair.upper()]
+                                            )
+                                            for p_req_sc in req_pairs_sc:
+                                                ts_req_sc = snap.get(p_req_sc, (None, None))[0]
+                                                cut_req_sc = (
+                                                    int(ts_req_sc.searchsorted(minute_close, side="left"))
+                                                    if (ts_req_sc is not None and len(ts_req_sc) > 0)
+                                                    else 0
+                                                )
+                                                if cut_req_sc == 0:
+                                                    raise SotaFeatureError(
+                                                        f"{book.pair}: required pair {p_req_sc} has no ticks strictly before {minute_close}"
+                                                    )
+                                                req_age_sc = float(minute_close - int(ts_req_sc[cut_req_sc - 1]))
+                                                if req_age_sc > float(MAX_PAIR_LIVE_TICK_AGE_S):
+                                                    raise SotaFeatureError(
+                                                        f"{book.pair}: required pair {p_req_sc} tick feed stale at decision {minute_close} (age={req_age_sc:.1f}s > {float(MAX_PAIR_LIVE_TICK_AGE_S):.1f}s)"
+                                                    )
                                             frow_c = build_pair_decision_snapshot(
                                                 book.pair,
                                                 snap,
@@ -6638,11 +9182,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             last_reconcile = time.monotonic()
                         await asyncio.sleep(LOOP_SLEEP_S)
                 finally:
+                    active_exc_fin = sys.exc_info()[1]
                     _retire_probe_task_bg()
-                    _retire_optional_reprobe_task_bg()
-                    if pub_client is not None:
-                        _schedule_public_close(pub_client)
-                        pub_client = None
+                    _retire_all_slots()
                     pending_cancel: asyncio.CancelledError | None = None
                     while closing_tasks:
                         batch_cls = list(closing_tasks)
@@ -6653,7 +9195,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             except asyncio.CancelledError as c_exc:
                                 pending_cancel = c_exc
                         closing_tasks.difference_update(batch_cls)
-                    if pending_cancel is not None:
+                    if pending_cancel is not None and (
+                        active_exc_fin is None or isinstance(active_exc_fin, asyncio.CancelledError)
+                    ):
                         raise pending_cancel
         finally:
             conn.close()
@@ -6684,6 +9228,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
     ap.add_argument("--book-id", default="")
     ap.add_argument("--tick-feed-mode", choices=("integrated", "external"), default=os.environ.get("DERIV_SOTA_TICK_FEED_MODE", "integrated"))
+    ap.add_argument(
+        "--public-tick-slots",
+        type=int,
+        choices=(1, 2),
+        default=int(os.environ.get("DERIV_SOTA_PUBLIC_TICK_SLOTS", str(PUBLIC_TICK_REDUNDANT_SLOTS))),
+    )
     ap.add_argument("--stake", default=os.environ.get("DERIV_SOTA_STAKE", "1.0"))
     ap.add_argument("--max-stake-usd", type=float, default=float(os.environ.get("DERIV_SOTA_MAX_STAKE_USD", "5.0")))
     ap.add_argument("--max-daily-loss-usd", type=float, default=float(os.environ.get("DERIV_SOTA_MAX_DAILY_LOSS_USD", "25.0")))

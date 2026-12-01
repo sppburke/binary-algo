@@ -7756,6 +7756,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             "--account-mode", "demo",
             "--book-ids", ",".join(_ex_w.PHASE1_ORDERED_BOOK_IDS),
             "--tick-feed-mode", "integrated",
+            "--public-tick-slots", "1",
             "--tick-store-dir", str(tick_d),
             "--stake", "1.0",
             "--queue-db", str(q_db),
@@ -7944,7 +7945,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
     with tempfile.TemporaryDirectory() as td_a:
         fri_end = int(datetime(2026, 11, 27, 20, 55, 0, tzinfo=timezone.utc).timestamp())
         mon_open = expected_open  # 2026-11-30 00:00:00 UTC
-        clock_a = [float(fri_end)]
+        clock_a = [float(fri_end + 12)]
         settle_gate_a = {"ready": False}
         pub_opens_a = 0
         opened_ws_a: list[_ScriptedWS] = []
@@ -8106,6 +8107,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                 await asyncio.sleep(0.02)
             # R2 Row 8: push fresh minute-bar ticks across mon_open+120 and verify resumed book_scored runs!
             if opened_ws_a:
+                clk[0] = float(mon_open + 122)
                 live_ws = opened_ws_a[-1]
                 for p_s in _ts_w.MAJORS:
                     sym_s = SOTA_DERIV_SYMBOLS[p_s]
@@ -8118,7 +8120,6 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                         "tick": {"epoch": mon_open + 121, "quote": 150.58, "symbol": sym_s},
                     }))
                 await asyncio.sleep(0.04)
-                clk[0] = float(mon_open + 122)
                 for _ in range(60):
                     if "book_scored" in _read_ev():
                         break
@@ -8285,7 +8286,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
     # Case 4e (Finding #7): CancelledError mid-warmup closes candidate WS AND closes SQLite conn cleanly!
     with tempfile.TemporaryDirectory() as td_e:
         t_e = int(datetime(2026, 11, 27, 20, 55, 0, tzinfo=timezone.utc).timestamp())
-        clock_e = [float(t_e)]
+        clock_e = [float(t_e + 10)]
         cand_ws_e: list[_ScriptedWS] = []
         hist_hit_e: list[bool] = [False]
 
@@ -8399,6 +8400,8 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         def _pub_reconnect_mid_warmup(_u: str) -> _ScriptedWS:
             open_g[0] += 1
             c_n = open_g[0]
+            if c_n >= 2:
+                clock_g[0] = max(clock_g[0], float(t_seed_g + 50))
             hist_calls = [0]
 
             async def _h(ws_self: _ScriptedWS, req: dict[str, Any]) -> Any:
@@ -8449,6 +8452,8 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         def _pub_reconnect_live(_u: str) -> _ScriptedWS:
             open_g2[0] += 1
             c_n = open_g2[0]
+            if c_n >= 2:
+                clock_g2[0] = max(clock_g2[0], float(t_seed_g2 + 50))
 
             def _h(ws_self: _ScriptedWS, req: dict[str, Any]) -> Any:
                 rid = req["req_id"]
@@ -8590,7 +8595,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         eps_i = set(df_aud_i["epoch"].tolist())
         assert (t_seed_i + 25) in eps_i and (t_seed_i + 40) in eps_i, "In-flight history disconnect failed to repair T+25!"
 
-    # Case 4j (R3 Finding #4b): MarketIsClosed followed by terminal reader death (JSON array) MUST raise ExecutorError!
+    # Case 4j (R3 Finding #4b): MarketIsClosed followed by terminal reader death (transport exception) MUST raise ExecutorError!
     with tempfile.TemporaryDirectory() as td_j:
         t_j = int(datetime(2026, 11, 27, 20, 55, 0, tzinfo=timezone.utc).timestamp())
         clock_j = [float(t_j)]
@@ -8608,8 +8613,8 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                             ws_self.inbox.put_nowait,
                             json.dumps({"subscription": {"id": sid_j}, "error": {"code": "MarketIsClosed", "message": "closed"}}),
                         )
-                        # Valid JSON array crashes _dispatch (AttributeError on list.get) -> marks client _dead!
-                        loop.call_later(0.025, ws_self.inbox.put_nowait, "[]")
+                        # Unhandled transport exception crashes _read_loop -> marks client _dead!
+                        loop.call_later(0.025, ws_self.inbox.put_nowait, RuntimeError("simulated terminal reader death"))
                     return {"req_id": rid, "subscription": {"id": sid_j}, "tick": {"epoch": t_j, "quote": 150.0, "symbol": sym}}
                 if "ticks_history" in req:
                     return {"req_id": rid, "history": {"times": [], "prices": []}}
@@ -8638,6 +8643,10 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         def _pub_rot_then_close(_u: str) -> _ScriptedWS:
             open_k[0] += 1
             c_n = open_k[0]
+            if c_n == 2:
+                clock_k[0] = max(clock_k[0], float(t_seed_k + 50))
+            elif c_n >= 3:
+                clock_k[0] = max(clock_k[0], float(t_seed_k + 90))
 
             def _h(ws_self: _ScriptedWS, req: dict[str, Any]) -> Any:
                 rid = req["req_id"]
@@ -8677,7 +8686,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                     break
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.08)
-            clk[0] = float(t_now_k + 50)
+            clk[0] = float(t_seed_k + 90)
 
         res_k = _run_patched_loop(
             Path(td_k),
@@ -8756,7 +8765,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                 lambda _ws, req: {
                     "req_id": req["req_id"],
                     "subscription": {"id": f"m-{req.get('ticks')}"},
-                    "tick": {"epoch": t_now_m, "quote": 150.0},
+                    "tick": {"epoch": t_now_m, "quote": 150.0, "symbol": req.get("ticks")},
                 }
             )
 
@@ -10358,14 +10367,18 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                 close_audnzd: bool,
                 midstream_close_audnzd: bool = False,
                 flood_eurusd_on_reopen: bool = False,
+                clock_ref: list[float] | None = None,
             ) -> None:
                 self.close_audnzd = close_audnzd
                 self.midstream_close_audnzd = midstream_close_audnzd
                 self.flood_eurusd_on_reopen = flood_eurusd_on_reopen
+                self.clock_ref = clock_ref
                 self.eurusd_ticks_pushed = 0
                 self.inbox: asyncio.Queue[str] = asyncio.Queue()
                 self.sub_syms: set[str] = set()
                 self.midstream_sent = False
+                self.open_wall_ep: int = int(clock_ref[0]) if clock_ref is not None else t_now3
+                self.last_live_ep: dict[str, int] = {}
 
             async def send(self, text: str) -> None:
                 req = json.loads(text)
@@ -10381,17 +10394,23 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                         return
                     self.sub_syms.add(sym)
                     sub_id = f"sub-{sym}-{sub_counts[sym]}"
+                    tick_ep_m3 = int(self.clock_ref[0]) if (self.clock_ref is not None and sym == "frxAUDNZD" and sub_counts[sym] >= 2) else self.open_wall_ep
+                    self.last_live_ep[sym] = tick_ep_m3
                     await self.inbox.put(json.dumps({
                         "req_id": rid, "subscription": {"id": sub_id},
-                        "tick": {"epoch": t_now3, "quote": 150.0 if sym == "frxUSDJPY" else 1.10},
+                        "tick": {"epoch": tick_ep_m3, "quote": 150.0 if sym == "frxUSDJPY" else 1.10, "symbol": sym},
                     }))
+                elif "forget" in req:
+                    await self.inbox.put(json.dumps({"req_id": rid, "forget": 1}))
                 elif "ticks_history" in req:
                     sym = req["ticks_history"]
                     st_q = int(req["start"])
                     en_q = int(req["end"])
                     hist_starts.append((sym, st_q))
+                    last_ep_sym = self.last_live_ep.get(sym)
+                    hist_en_q = min(en_q, last_ep_sym) if last_ep_sym is not None else en_q
                     if sym == "frxAUDNZD":
-                        ts_ret = list(range(max(st_q, en_q - 999), en_q + 1, 60))
+                        ts_ret = list(range(max(st_q, hist_en_q - 999), hist_en_q + 1, 60)) if hist_en_q >= st_q else []
                         # During background AUDNZD reopen (2nd sub), flood 900 EURUSD live ticks per page (>4096 across 6 pages!)
                         # to prove background repair NEVER blocks draining MAJORS or overflows EURUSD's 4096-tick queue!
                         if self.flood_eurusd_on_reopen and sub_counts.get("frxAUDNZD", 0) >= 2:
@@ -10400,10 +10419,10 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                                 self.eurusd_ticks_pushed += 1
                                 await self.inbox.put(json.dumps({
                                     "subscription": {"id": eur_sub_id},
-                                    "tick": {"epoch": t_now3 + (self.eurusd_ticks_pushed % 50), "quote": 1.10 + 1e-5 * (fi % 10)},
+                                    "tick": {"epoch": t_now3 + (self.eurusd_ticks_pushed % 50), "quote": 1.10 + 1e-5 * (fi % 10), "symbol": "frxEURUSD"},
                                 }))
                     else:
-                        ts_ret = [en_q]
+                        ts_ret = [hist_en_q] if hist_en_q >= st_q else []
                     await self.inbox.put(json.dumps({
                         "req_id": rid, "history": {"times": ts_ret, "prices": [1.10] * len(ts_ret)},
                     }))
@@ -10451,6 +10470,13 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             async def close(self) -> None:
                 return None
 
+        def _reseed_majors_m3() -> None:
+            for idx_m2, p_m2 in enumerate(_ex_a.MAJORS):
+                _pq_a.write_table(
+                    _pa_a.table({"epoch": fresh_ep, "price": np.full(len(fresh_ep), 1.1 + 0.01 * idx_m2, dtype=np.float64)}),
+                    tick3 / f"{p_m2}_ticks.parquet",
+                )
+
         def _run_m3_case(
             close_audnzd: bool,
             *,
@@ -10459,6 +10485,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             hist_spacing_s: float = 0.0,
             dur_s: float = 0.4,
         ) -> tuple[list[dict[str, Any]], int]:
+            _reseed_majors_m3()
             hist_starts.clear()
             pub_opens[0] = 0
             sub_counts.clear()
@@ -10467,6 +10494,8 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             if log_sub3.exists():
                 _sh_a.rmtree(log_sub3)
             orig_cls3 = _ex_a.SotaDerivAsyncClient
+
+            clock3 = [float(t_now3)]
 
             class _InjM3(orig_cls3):
                 def __init__(self, url: str = _ex_a.PUBLIC_WS_URL, **kw: Any) -> None:
@@ -10481,6 +10510,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                                 close_audnzd,
                                 midstream_close_audnzd=midstream_close_audnzd,
                                 flood_eurusd_on_reopen=flood_eurusd_on_reopen,
+                                clock_ref=clock3,
                             )
                             active_pub_ws.append(ws_p)
                             return ws_p
@@ -10494,11 +10524,10 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                 "--account-mode", "demo", "--book-ids", ",".join(_ex_a.PHASE1_5BOOK_ORDERED_BOOK_IDS),
                 "--rolling-vintage-dir", str(v_root3),
                 "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
-                "--tick-feed-mode", "integrated", "--tick-store-dir", str(tick3),
+                "--tick-feed-mode", "integrated", "--public-tick-slots", "1", "--tick-store-dir", str(tick3),
                 "--stake", "1.0", "--queue-db", str(q_db3), "--log-dir", str(log3),
                 "--credential-isolation-receipt", str(rcpt3), "--duration-seconds", str(dur_s),
             ])
-            clock3 = [float(t_now3)]
 
             def _tick_clock3() -> float:
                 clock3[0] += 15.0
@@ -10518,7 +10547,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                             "error": {"code": "MarketIsClosed", "message": "This market is presently closed."},
                         }))
 
-                    asyncio.get_running_loop().call_later(0.45 if hist_spacing_s > 0 else 0.15, _inject_midstream)
+                    asyncio.get_running_loop().call_later(0.75 if hist_spacing_s > 0 else 0.15, _inject_midstream)
                 return clock3[0]
 
             orig_t3 = _tm_a.time
@@ -10624,7 +10653,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
         gap_ep = np.arange(t_now3 - 1700 * 60 - 6000, t_now3 - 6000, 60, dtype=np.int64)
         _pq_a.write_table(_pa_a.table({"epoch": gap_ep, "price": np.full(len(gap_ep), 1.09, dtype=np.float64)}), tick3 / "AUDNZD_ticks.parquet")
         ev_mid, eur_pushed = _run_m3_case(
-            close_audnzd=False, midstream_close_audnzd=True, flood_eurusd_on_reopen=True, hist_spacing_s=0.04, dur_s=1.8
+            close_audnzd=False, midstream_close_audnzd=True, flood_eurusd_on_reopen=True, hist_spacing_s=0.04, dur_s=2.2
         )
         ev_names_m = [e.get("event") for e in ev_mid]
         assert eur_pushed >= 4500, f"expected >=4500 EURUSD live ticks flooded during AUDNZD background reopen, got {eur_pushed}"
@@ -12338,6 +12367,5355 @@ def test_app_ping_keepalive_and_bounded_outbound_log() -> None:
     assert _ex_k.APP_PING_INTERVAL_S == 30.0, f"unexpected APP_PING_INTERVAL_S={_ex_k.APP_PING_INTERVAL_S}"
 
 
+def test_dual_redundant_public_tick_slots() -> None:
+    """Verify dual staggered redundant public tick readers: zero-gap rollover, single-drop survival, tick rescue, dual-loss repair, and MarketIsClosed coherence."""
+    import asyncio
+    import json as _json_d
+    import os as _os_d
+    import shutil as _shutil_d
+    import sqlite3 as _sq_d
+    import time as _tm_d
+    import websockets.exceptions as _wse_d
+    import pyarrow as _pa_d
+    import pyarrow.parquet as _pq_d
+    import deriv_sota_executor as _ex_d
+    import sota_rolling_runtime as _srr_d
+
+    # 0. Production default MUST be 2 staggered redundant slots so systemd units pick it up automatically.
+    parsed_def = _ex_d.build_parser().parse_args([])
+    assert parsed_def.public_tick_slots == 2 and _ex_d.PUBLIC_TICK_REDUNDANT_SLOTS == 2
+    assert _ex_d.PUBLIC_SLOT_MAX_LIFETIME_S == 2700.0
+    assert _ex_d.PUBLIC_SLOT_INITIAL_STAGGER_S == 1350.0
+
+    def _build_5book_dual_fixture(root: Path, base_ep: int) -> tuple[Any, Path, Path, Path, Path, Path, Path, str]:
+        f_home = root / "home"
+        f_home.mkdir()
+        f_repo = root / "repo"
+        src_root = Path(__file__).resolve().parent.parent
+        _shutil_d.copytree(src_root / "books", f_repo / "books")
+        (f_repo / "deriv_data" / "runtime").mkdir(parents=True)
+        v_root = f_repo / "deriv_data" / "runtime" / "rolling_vintages"
+        log_d = f_repo / "logs" / "sota_runtime"
+        log_d.mkdir(parents=True)
+        tick_d = f_repo / "deriv_data" / "sota_ticks_1s"
+        tick_d.mkdir(parents=True)
+        acct = "DMO77889900"
+        rcpt = f_home / "cred_receipt.json"
+        rcpt.write_text(
+            _json_d.dumps(
+                {
+                    "schema": "sota-credential-isolation-receipt/v1",
+                    "account_id": acct,
+                    "account_mode": "demo",
+                    "legacy_credentials_revoked": True,
+                    "attested_by": "test",
+                    "attested_utc": "2026-11-20T00:00:00Z",
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        bid4 = "USDJPY.sota_roll14d_m60_up.v1"
+        bid5 = _ex_d.AUDNZD_5BOOK_ID
+        t_c3 = base_ep - 7200
+        t_c4 = base_ep - 3600
+        pol = _srr_d.load_rolling_policy(bid4, repo_root=f_repo, allow_demo_canary=True)
+        tr = _stage_test_rolling_vintage(v_root / bid4, pol, sched_ep=t_c3, pub_ep=t_c3 + 30, seed=11, trusted_root=f_repo)
+        q_db = f_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        c_q = _create_bound_v3_test_db(q_db, acct)
+        _srr_d.verify_and_update_rolling_watermark(c_q, book_id=bid4, policy_content_id=pol.content_id, transitions=[tr], now_epoch=t_c3 + 60, persist=True)
+        c_q.commit()
+        c_q.close()
+        orig_unow = _ex_d.utc_now
+        orig_tm_s = _tm_d.time
+        try:
+            _ex_d.utc_now = lambda: datetime.fromtimestamp(base_ep - 60, tz=timezone.utc)  # type: ignore[assignment]
+            _tm_d.time = lambda: float(base_ep - 60)  # type: ignore[assignment]
+            c3_iso = datetime.fromtimestamp(t_c3, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            c4_iso = datetime.fromtimestamp(t_c4, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            anc_iso = datetime.fromtimestamp(t_c4 + 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            smk_iso = datetime.fromtimestamp(base_ep - 1800, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _ex_d.seal_3book_cohort_cutoff(queue_db=q_db, account_id=acct, account_mode="demo", cutoff_utc=c3_iso, reason="dual_c3", receipt_path=rcpt, pw_home=f_home)
+            _ex_d.seal_4book_cohort_cutoff(queue_db=q_db, account_id=acct, account_mode="demo", cutoff_utc=c4_iso, reason="dual_c4", receipt_path=rcpt, pw_home=f_home)
+            _ex_d.register_cohort_anchor(queue_db=q_db, account_id=acct, account_mode="demo", book_id=bid5, cohort_start_utc=anc_iso, venue_time_epoch=t_c4, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home)
+            sm_path = root / "sm_dual.json"
+            sm_props = [
+                {
+                    "book_id": b_i,
+                    "pair": "AUDNZD" if b_i == bid5 else "USDJPY",
+                    "horizon_minutes": 15 if "m15" in b_i else (30 if "m30" in b_i else 60),
+                    "side": "UP",
+                    "ask": 1.0,
+                    "payout": 1.82,
+                    "payout_whole_cents_ok": True,
+                    "gate_passed_at_floor": True,
+                    "smoke_passed": True,
+                }
+                for b_i in _ex_d.PHASE1_5BOOK_ORDERED_BOOK_IDS
+            ]
+            sm_path.write_text(
+                _json_d.dumps(
+                    {
+                        "schema": "deriv-sota-vps-preflight/v1",
+                        "captured_utc": smk_iso,
+                        "account_mode": "demo",
+                        "reconciliation_only": False,
+                        "passed": True,
+                        "checks": [
+                            {
+                                "check": "phase1_runtime_config",
+                                "passed": True,
+                                "account_id_sha256": _ex_d.redact_account_id(acct),
+                                "book_ids": list(_ex_d.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+                            },
+                            {"check": "network_proposal_smoke", "passed": True, "proposals": sm_props},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _ex_d.record_5book_activation(queue_db=q_db, account_id=acct, account_mode="demo", smoke_receipt_path=sm_path, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home, now_epoch=base_ep - 30)
+        finally:
+            _ex_d.utc_now = orig_unow  # type: ignore[assignment]
+            _tm_d.time = orig_tm_s  # type: ignore[assignment]
+        seed_ep = np.arange(base_ep - 1650 * 60, base_ep - 5, 60, dtype=np.int64)
+        for p in sorted(set(list(_ex_d.MAJORS) + ["AUDNZD"])):
+            px0 = 155.0 if p == "USDJPY" else 1.10
+            _pq_d.write_table(
+                _pa_d.table({"epoch": seed_ep, "price": np.full(len(seed_ep), px0, dtype=np.float64)}),
+                tick_d / f"{p}_ticks.parquet",
+            )
+        args = _ex_d.build_parser().parse_args([
+            "--run", "--phase1-policy", "--require-explicit-book-ids", "--enforce-5book-cutover",
+            "--account-mode", "demo", "--book-ids", ",".join(_ex_d.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+            "--rolling-vintage-dir", str(v_root),
+            "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+            "--tick-feed-mode", "integrated", "--tick-store-dir", str(tick_d),
+            "--stake", "1.0", "--queue-db", str(q_db), "--log-dir", str(log_d),
+            "--credential-isolation-receipt", str(rcpt), "--duration-seconds", "1.0",
+        ])
+        assert args.public_tick_slots == 2
+        return args, f_home, f_repo, q_db, log_d, tick_d, v_root, acct
+
+    class _DualAuthWS:
+        def __init__(self, acct: str, wall_ref: list[float]) -> None:
+            self.acct = acct
+            self.wall_ref = wall_ref
+            self.inbox: asyncio.Queue[str] = asyncio.Queue()
+            self.closed = False
+
+        async def send(self, text: str) -> None:
+            req = _json_d.loads(text)
+            rid = req["req_id"]
+            if "balance" in req:
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "balance": {"loginid": self.acct, "currency": "USD", "is_virtual": 1, "balance": 1000.0}}))
+            elif "time" in req:
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "time": int(self.wall_ref[0])}))
+            elif "ping" in req:
+                await self.inbox.put(_json_d.dumps({"msg_type": "ping", "ping": "pong", "req_id": rid}))
+            elif "portfolio" in req:
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "portfolio": {"contracts": []}}))
+            elif "proposal" in req:
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "proposal": {"id": "p-dual", "ask_price": 1.0, "payout": 1.82}}))
+            elif "buy" in req:
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "buy": {"contract_id": 555001, "buy_price": 1.0, "payout": 1.82}}))
+
+        async def recv(self) -> str:
+            if self.closed:
+                raise _wse_d.ConnectionClosedError(None, None)
+            item = await self.inbox.get()
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        async def close(self, *a: Any, **kw: Any) -> None:
+            self.closed = True
+            self.inbox.put_nowait(_wse_d.ConnectionClosedError(None, None))  # type: ignore[arg-type]
+
+    class _DualPubWS:
+        def __init__(
+            self,
+            conn_id: int,
+            wall_ref: list[float],
+            hist_log: list[tuple[int, str, int, int]],
+            *,
+            fail_connect: bool = False,
+            close_core_on_sub: bool = False,
+            close_audnzd_on_sub: bool = False,
+            omit_first_live_tick: bool = False,
+            malformed_initial_tick: bool = False,
+            hold_sub_sym: str | None = None,
+            hold_sub_ev: asyncio.Event | None = None,
+            sub_held_ev: asyncio.Event | None = None,
+            hold_hist_ev: asyncio.Event | None = None,
+            hist_entered_ev: asyncio.Event | None = None,
+            rate_limit_audnzd_once: bool = False,
+            malformed_audnzd_hist: bool = False,
+            bool_unequal_audnzd_hist: bool = False,
+            malformed_sub_shape: bool = False,
+            omit_initial_tick_field: bool = False,
+            omit_audnzd_reprobe_tick: bool = False,
+            stale_audnzd_reprobe_offset_s: int = 0,
+            close_audnzd_on_hist: bool = False,
+            fail_audnzd_reprobe_code: str | None = None,
+            initial_quote_override: dict[str, tuple[int, float]] | None = None,
+            history_cap_epoch: int | None = None,
+            pre_ack_ticks: dict[str, list[tuple[int, float]]] | None = None,
+            omit_hist_epochs: set[int] | None = None,
+            empty_hist_syms: set[str] | None = None,
+            reprobe_pre_ack_ticks: dict[str, list[tuple[int, float]]] | None = None,
+            reprobe_ack_override: dict[str, tuple[int, float]] | None = None,
+        ) -> None:
+            self.conn_id = conn_id
+            self.wall_ref = wall_ref
+            self.hist_log = hist_log
+            self.fail_connect = fail_connect
+            self.close_core_on_sub = close_core_on_sub
+            self.close_audnzd_on_sub = close_audnzd_on_sub
+            self.omit_first_live_tick = omit_first_live_tick
+            self.malformed_initial_tick = malformed_initial_tick
+            self.hold_sub_sym = hold_sub_sym
+            self.hold_sub_ev = hold_sub_ev
+            self.sub_held_ev = sub_held_ev
+            self.hold_hist_ev = hold_hist_ev
+            self.hist_entered_ev = hist_entered_ev
+            self.rate_limit_audnzd_once = rate_limit_audnzd_once
+            self.malformed_audnzd_hist = malformed_audnzd_hist
+            self.bool_unequal_audnzd_hist = bool_unequal_audnzd_hist
+            self.malformed_sub_shape = malformed_sub_shape
+            self.omit_initial_tick_field = omit_initial_tick_field
+            self.omit_audnzd_reprobe_tick = omit_audnzd_reprobe_tick
+            self.stale_audnzd_reprobe_offset_s = stale_audnzd_reprobe_offset_s
+            self.close_audnzd_on_hist = close_audnzd_on_hist
+            self.fail_audnzd_reprobe_code = fail_audnzd_reprobe_code
+            self.initial_quote_override = initial_quote_override or {}
+            self.history_cap_epoch = history_cap_epoch
+            self.pre_ack_ticks = pre_ack_ticks or {}
+            self.omit_hist_epochs = omit_hist_epochs or set()
+            self.empty_hist_syms = empty_hist_syms or set()
+            self.reprobe_pre_ack_ticks = reprobe_pre_ack_ticks or {}
+            self.reprobe_ack_override = reprobe_ack_override or {}
+            self._audnzd_rl_fired = False
+            self._audnzd_sub_count = 0
+            self.inbox: asyncio.Queue[Any] = asyncio.Queue()
+            self.sub_ids: dict[str, str] = {}
+            self.forgets: list[str] = []
+            self.closed = False
+            self.close_calls = 0
+
+        async def push_tick(self, sym: str, epoch: Any, quote: Any, *, advance_wall: bool = True) -> None:
+            if advance_wall and isinstance(epoch, int) and not isinstance(epoch, bool) and epoch < (1 << 40):
+                self.wall_ref[0] = max(self.wall_ref[0], float(epoch))
+            sid = self.sub_ids.get(sym)
+            if sid and not self.closed:
+                await self.inbox.put(_json_d.dumps({"subscription": {"id": sid}, "tick": {"epoch": epoch, "quote": quote, "symbol": sym}}))
+
+        async def push_error(self, sym: str, code: str, message: str) -> None:
+            sid = self.sub_ids.get(sym)
+            if sid and not self.closed:
+                await self.inbox.put(_json_d.dumps({"subscription": {"id": sid}, "error": {"code": code, "message": message}}))
+
+        def force_drop(self) -> None:
+            self.closed = True
+            self.inbox.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+        def queue_drop(self) -> None:
+            """Deliver already-queued frames first, then drop the socket immediately on the next recv()."""
+            self.inbox.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+        async def send(self, text: str) -> None:
+            if self.closed:
+                raise _wse_d.ConnectionClosedError(None, None)
+            req = _json_d.loads(text)
+            rid = req["req_id"]
+            if "ping" in req:
+                await self.inbox.put(_json_d.dumps({"msg_type": "ping", "ping": "pong", "req_id": rid}))
+                return
+            if "forget" in req:
+                self.forgets.append(str(req["forget"]))
+                await self.inbox.put(_json_d.dumps({"msg_type": "forget", "forget": 1, "req_id": rid}))
+                return
+            if "ticks" in req:
+                sym = str(req["ticks"])
+                if self.hold_sub_sym == sym and self.hold_sub_ev is not None:
+                    if self.sub_held_ev is not None:
+                        self.sub_held_ev.set()
+                    await self.hold_sub_ev.wait()
+                    if self.closed:
+                        raise _wse_d.ConnectionClosedError(None, None)
+                if self.close_core_on_sub and sym == "frxUSDJPY":
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "error": {"code": "MarketIsClosed", "message": "This market is presently closed."}}))
+                    return
+                if self.close_audnzd_on_sub and sym == "frxAUDNZD":
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "error": {"code": "MarketIsClosed", "message": "This market is presently closed."}}))
+                    return
+                if self.rate_limit_audnzd_once and sym == "frxAUDNZD" and not self._audnzd_rl_fired and sym in self.sub_ids:
+                    self._audnzd_rl_fired = True
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "error": {"code": "RateLimit", "message": "rate limit"}}))
+                    return
+                if self.fail_audnzd_reprobe_code and sym == "frxAUDNZD" and self._audnzd_sub_count >= 1:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "error": {"code": self.fail_audnzd_reprobe_code, "message": "reprobe fatal error"}}))
+                    return
+                if sym == "frxAUDNZD":
+                    self._audnzd_sub_count += 1
+                if self.malformed_sub_shape and sym == "frxUSDJPY":
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "subscription": ["malformed"]}))
+                    return
+                sid = (
+                    f"dsub-{self.conn_id}-{sym}-{self._audnzd_sub_count}"
+                    if (sym == "frxAUDNZD" and self._audnzd_sub_count >= 2 and sym in self.reprobe_pre_ack_ticks)
+                    else f"dsub-{self.conn_id}-{sym}"
+                )
+                self.sub_ids[sym] = sid
+                if (self.omit_initial_tick_field and sym == "frxUSDJPY") or (
+                    self.omit_audnzd_reprobe_tick and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2
+                ):
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "subscription": {"id": sid}}))
+                    return
+                if sym in self.reprobe_ack_override and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2:
+                    ep_now, px_now = self.reprobe_ack_override[sym]
+                elif sym in self.initial_quote_override:
+                    ep_now, px_now = self.initial_quote_override[sym]
+                else:
+                    ep_now = int(self.wall_ref[0])
+                    if self.stale_audnzd_reprobe_offset_s and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2:
+                        ep_now = ep_now - int(self.stale_audnzd_reprobe_offset_s)
+                    px_now = None if (self.malformed_initial_tick and sym == "frxUSDJPY") else (155.0 if sym == "frxUSDJPY" else 1.10)
+                if sym in self.reprobe_pre_ack_ticks and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2:
+                    for pre_ep, pre_px in self.reprobe_pre_ack_ticks[sym]:
+                        await self.inbox.put(_json_d.dumps({"subscription": {"id": sid}, "tick": {"epoch": pre_ep, "quote": pre_px, "symbol": sym}}))
+                elif sym in self.pre_ack_ticks:
+                    for pre_ep, pre_px in self.pre_ack_ticks[sym]:
+                        await self.inbox.put(_json_d.dumps({"subscription": {"id": sid}, "tick": {"epoch": pre_ep, "quote": pre_px, "symbol": sym}}))
+                if self.omit_first_live_tick:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "subscription": {"id": sid}, "tick": {"epoch": ep_now + 1, "quote": px_now, "symbol": sym}}))
+                else:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "subscription": {"id": sid}, "tick": {"epoch": ep_now, "quote": px_now, "symbol": sym}}))
+                return
+            if "ticks_history" in req:
+                if self.hold_hist_ev is not None:
+                    if self.hist_entered_ev is not None:
+                        self.hist_entered_ev.set()
+                    await self.hold_hist_ev.wait()
+                    if self.closed:
+                        raise _wse_d.ConnectionClosedError(None, None)
+                sym = str(req["ticks_history"])
+                st = int(req["start"])
+                en = int(req["end"])
+                self.hist_log.append((self.conn_id, sym, st, en))
+                if sym in self.empty_hist_syms:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "history": {"times": [], "prices": []}}))
+                    return
+                if self.close_audnzd_on_hist and sym == "frxAUDNZD":
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "error": {"code": "MarketIsClosed", "message": "This market is presently closed."}}))
+                    return
+                if self.malformed_audnzd_hist and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "history": {"times": [None], "prices": [1.10]}}))
+                    return
+                if self.bool_unequal_audnzd_hist and sym == "frxAUDNZD" and self._audnzd_sub_count >= 2:
+                    await self.inbox.put(_json_d.dumps({"req_id": rid, "history": {"times": [st, st + 1], "prices": [True]}}))
+                    return
+                en_eff = min(en, int(self.history_cap_epoch)) if self.history_cap_epoch is not None else en
+                ts_out = [t for t in range(st, en_eff + 1, 15) if t not in self.omit_hist_epochs] if en_eff >= st else []
+                px_val = 155.0 if sym == "frxUSDJPY" else 1.10
+                await self.inbox.put(_json_d.dumps({"req_id": rid, "history": {"times": ts_out, "prices": [px_val] * len(ts_out)}}))
+
+        async def recv(self) -> str:
+            if self.closed:
+                raise _wse_d.ConnectionClosedError(None, None)
+            item = await self.inbox.get()
+            if isinstance(item, Exception):
+                self.closed = True
+                raise item
+            return str(item)
+
+        async def close(self, *a: Any, **kw: Any) -> None:
+            self.close_calls += 1
+            self.closed = True
+            self.inbox.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+    def _run_dual_scenario(
+        base_ep: int,
+        ws_factory: Any,
+        driver: Any,
+        *,
+        max_life_s: float = 0.28,
+        stagger_s: float = 0.14,
+        shadow_backoff_s: float = 0.04,
+        duration_s: float = 2.0,
+        reconcile_hook: Any = None,
+        expect_error: bool = False,
+        expect_error_substr: str | None = None,
+        public_tick_slots: int = 2,
+        pub_clients_out: list[Any] | None = None,
+        wall_start_offset_s: float = 0.0,
+        clear_seed_pairs: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[_DualPubWS], list[tuple[int, str, int, int]], dict[int, float]]:
+        with tempfile.TemporaryDirectory() as td:
+            args, f_home, f_repo, q_db, log_d, tick_d, v_root, acct = _build_5book_dual_fixture(Path(td), base_ep)
+            for csp in (clear_seed_pairs or ()):
+                (tick_d / f"{csp}_ticks.parquet").unlink(missing_ok=True)
+            args.duration_seconds = duration_s
+            args.public_tick_slots = public_tick_slots
+            wall_ref = [float(base_ep) + float(wall_start_offset_s)]
+            pub_ws_all: list[_DualPubWS] = []
+            hist_log: list[tuple[int, str, int, int]] = []
+            orig_cls = _ex_d.SotaDerivAsyncClient
+            orig_reconcile = _ex_d.SotaTradeExecutor.reconcile_open_contracts
+
+            class _DualInjClient(orig_cls):  # type: ignore[valid-type, misc]
+                def __init__(self, url: str = _ex_d.PUBLIC_WS_URL, **kw: Any) -> None:
+                    is_pub_c = (url == _ex_d.PUBLIC_WS_URL)
+                    if is_pub_c:
+                        opened_once = [False]
+
+                        def _open_p(_u: str) -> Any:
+                            if opened_once[0]:
+                                raise _ex_d.DerivAPIError("old slot dropped; awaiting replacement")
+                            opened_once[0] = True
+                            cid = len(pub_ws_all) + 1
+                            ws_p = ws_factory(cid, wall_ref, hist_log)
+                            pub_ws_all.append(ws_p)
+                            if ws_p.fail_connect:
+                                ws_p.closed = True
+                                raise _ex_d.DerivAPIError("simulated shadow connect error")
+                            return ws_p
+
+                        kw["ws_opener"] = _open_p
+                        kw["reconnect_base_s"] = 0.05
+                    else:
+                        kw["ws_opener"] = lambda _u: _DualAuthWS(acct, wall_ref)
+                    super().__init__(url=url, **kw)
+                    if is_pub_c and pub_clients_out is not None:
+                        pub_clients_out.append(self)
+
+            orig_t = _tm_d.time
+            orig_attrs = {
+                "SotaDerivAsyncClient": _ex_d.SotaDerivAsyncClient,
+                "request_authenticated_ws_url": _ex_d.request_authenticated_ws_url,
+                "assert_non_us_deriv_host": _ex_d.assert_non_us_deriv_host,
+                "canonical_pw_home": _ex_d.canonical_pw_home,
+                "canonical_sota_queue_path": _ex_d.canonical_sota_queue_path,
+                "canonical_rolling_vintage_root": _ex_d.canonical_rolling_vintage_root,
+                "LEXICAL_REPO_ROOT": _ex_d.LEXICAL_REPO_ROOT,
+                "HISTORY_REQUEST_SPACING_S": _ex_d.HISTORY_REQUEST_SPACING_S,
+                "LOOP_SLEEP_S": _ex_d.LOOP_SLEEP_S,
+                "PUBLIC_SLOT_MAX_LIFETIME_S": _ex_d.PUBLIC_SLOT_MAX_LIFETIME_S,
+                "PUBLIC_SLOT_INITIAL_STAGGER_S": _ex_d.PUBLIC_SLOT_INITIAL_STAGGER_S,
+                "PUBLIC_SHADOW_REDIAL_BACKOFF_S": _ex_d.PUBLIC_SHADOW_REDIAL_BACKOFF_S,
+                "MARKET_CLOSED_FALLBACK_PROBE_S": _ex_d.MARKET_CLOSED_FALLBACK_PROBE_S,
+                "MARKET_CLOSED_REOPEN_RETRY_S": _ex_d.MARKET_CLOSED_REOPEN_RETRY_S,
+            }
+            orig_env = {k: _os_d.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+            saved_usdjpy_map: dict[int, float] = {}
+            caught_exc: BaseException | None = None
+            try:
+                _os_d.environ["DERIV_ACCOUNT_ID"] = acct
+                _os_d.environ["DERIV_APP_ID"] = "1089"
+                _os_d.environ["DERIV_PAT"] = "dummy-pat"
+                _tm_d.time = lambda: float(wall_ref[0])  # type: ignore[assignment]
+                _ex_d.SotaDerivAsyncClient = _DualInjClient  # type: ignore[misc]
+                if reconcile_hook is not None:
+                    async def _wrapped_rec(self_e: Any, conn_e: Any) -> Any:
+                        await reconcile_hook(wall_ref, pub_ws_all)
+                        return await orig_reconcile(self_e, conn_e)
+                    _ex_d.SotaTradeExecutor.reconcile_open_contracts = _wrapped_rec  # type: ignore[method-assign]
+                _ex_d.request_authenticated_ws_url = lambda _e, _m, timeout=10.0: ("wss://api.derivws.com/trading/v1/options/ws/demo?otp=t", "options_otp")  # type: ignore[assignment]
+                _ex_d.assert_non_us_deriv_host = lambda *a, **kw: None  # type: ignore[assignment]
+                _ex_d.canonical_pw_home = lambda: f_home  # type: ignore[assignment]
+                _ex_d.canonical_sota_queue_path = lambda _m, repo_root=None: q_db  # type: ignore[assignment]
+                _ex_d.canonical_rolling_vintage_root = lambda repo_root=None: v_root  # type: ignore[assignment]
+                _ex_d.LEXICAL_REPO_ROOT = f_repo  # type: ignore[misc]
+                _ex_d.HISTORY_REQUEST_SPACING_S = 0.0  # type: ignore[misc]
+                _ex_d.LOOP_SLEEP_S = 0.015  # type: ignore[misc]
+                _ex_d.PUBLIC_SLOT_MAX_LIFETIME_S = max_life_s  # type: ignore[misc]
+                _ex_d.PUBLIC_SLOT_INITIAL_STAGGER_S = stagger_s  # type: ignore[misc]
+                _ex_d.PUBLIC_SHADOW_REDIAL_BACKOFF_S = shadow_backoff_s  # type: ignore[misc]
+                _ex_d.MARKET_CLOSED_FALLBACK_PROBE_S = 0.05  # type: ignore[misc]
+                _ex_d.MARKET_CLOSED_REOPEN_RETRY_S = 0.05  # type: ignore[misc]
+
+                async def _go() -> None:
+                    nonlocal caught_exc
+                    loop_t = asyncio.create_task(_ex_d.run_integrated_vps_loop(args))
+                    try:
+                        await driver(loop_t, wall_ref, pub_ws_all, hist_log, log_d)
+                    finally:
+                        if not loop_t.done():
+                            loop_t.cancel()
+                        try:
+                            await loop_t
+                        except asyncio.CancelledError:
+                            pass
+                        except BaseException as exc_l:
+                            if expect_error:
+                                caught_exc = exc_l
+                            else:
+                                raise
+
+                asyncio.run(_go())
+            finally:
+                _ex_d.SotaTradeExecutor.reconcile_open_contracts = orig_reconcile  # type: ignore[method-assign]
+                _tm_d.time = orig_t  # type: ignore[assignment]
+                for k, v in orig_attrs.items():
+                    setattr(_ex_d, k, v)
+                for k, v in orig_env.items():
+                    if v is None:
+                        _os_d.environ.pop(k, None)
+                    else:
+                        _os_d.environ[k] = v
+                if (tick_d / "USDJPY_ticks.parquet").exists():
+                    tbl_u = _pq_d.read_table(tick_d / "USDJPY_ticks.parquet")
+                    saved_usdjpy_map = dict(zip(tbl_u["epoch"].to_pylist(), tbl_u["price"].to_pylist()))
+            if expect_error:
+                if caught_exc is None:
+                    raise AssertionError("expected ExecutorError from dual-slot scenario, but loop succeeded cleanly")
+                if not isinstance(caught_exc, _ex_d.ExecutorError):
+                    raise AssertionError(f"expected ExecutorError, got {type(caught_exc).__name__}: {caught_exc!r}")
+                if expect_error_substr is not None and expect_error_substr not in str(caught_exc):
+                    raise AssertionError(f"expected {expect_error_substr!r} in ExecutorError, got: {caught_exc!r}")
+            evs: list[dict[str, Any]] = []
+            for jf in sorted((log_d / "sota_executor_demo").glob("*.jsonl")):
+                for ln in jf.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        evs.append(_json_d.loads(ln))
+            return evs, pub_ws_all, hist_log, saved_usdjpy_map
+
+    base_mon = int(datetime(2026, 11, 30, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+    n_all_pairs = len(set(list(_ex_d.MAJORS) + ["AUDNZD"]))
+
+    # Scenario A: Proactive staggered rollover across 5 consecutive minutes -> 100% minutes scored, ZERO post-startup ticks_history!
+    async def _driver_a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hist_log: list[Any], ld: Path) -> None:
+        # Wait for both Slot 0 and Slot 1 to attach
+        for _ in range(100):
+            if loop_t.done():
+                loop_t.result()
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs
+        # Step through 5 consecutive minutes while proactive staggered rollovers fire every ~0.13s!
+        for m_idx in range(1, 6):
+            ep_m = base_mon + m_idx * 60
+            # Push ticks to all currently live sockets at ep_m - 20 and ep_m - 2
+            for w in list(ws_all):
+                if not w.closed:
+                    for sym in list(w.sub_ids):
+                        px = 155.0 if sym == "frxUSDJPY" else 1.10
+                        await w.push_tick(sym, ep_m - 20, px)
+                        await w.push_tick(sym, ep_m - 2, px)
+            wall[0] = float(ep_m) + 2.0
+            for _ in range(80):
+                if sum(p.read_text(encoding="utf-8").count('"book_scored"') for p in (ld / "sota_executor_demo").glob("*.jsonl")) >= m_idx * 5:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.10)
+        assert not loop_t.done()
+
+    evs_a, ws_a, hist_a, _ep_a = _run_dual_scenario(
+        base_mon,
+        lambda cid, wall, hlog: _DualPubWS(cid, wall, hlog),
+        _driver_a,
+        max_life_s=0.26,
+        stagger_s=0.13,
+        duration_s=5.0,
+    )
+    rollovers_a = [e for e in evs_a if e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "proactive_staggered_rollover"]
+    ready_a = [e for e in evs_a if e.get("event") == "public_tick_slot_ready"]
+    scored_by_min_a: dict[str, set[str]] = {}
+    for e_sc in evs_a:
+        if e_sc.get("event") == "book_scored":
+            scored_by_min_a.setdefault(str(e_sc.get("decision_utc")), set()).add(str(e_sc.get("book_id")))
+    assert len(rollovers_a) >= 2, f"expected >=2 proactive staggered rollovers, got {rollovers_a}"
+    assert len(ready_a) >= 3, f"expected initial shadow + >=2 replacements ready, got {ready_a}"
+    assert len(scored_by_min_a) == 5, f"expected 100% (5/5) minutes scored across rollovers, got {sorted(scored_by_min_a)}"
+    assert all(len(bset) == 5 for bset in scored_by_min_a.values()), f"expected all 5 books scored each minute: {scored_by_min_a}"
+    assert all(cid == 1 for cid, _, _, _ in hist_a), f"proactive rollover or shadow dial triggered ticks_history! {hist_a}"
+    assert all(w.closed and w.close_calls >= 1 for w in ws_a), "leaked open public WS after shutdown!"
+
+    # Scenario B: Unexpected single-slot drop + transient shadow dial failure + rollover holdoff while single + out-of-order tick rescue!
+    fail_once_box = [False]
+    rescue_target_ep = base_mon + 33  # Slot 0 will omit this epoch and send +34; Slot 1 will deliver +33!
+
+    def _ws_factory_b(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 3 and not fail_once_box[0]:
+            fail_once_box[0] = True
+            return _DualPubWS(cid, wall, hlog, fail_connect=True)
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if loop_t.done():
+                loop_t.result()
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        # Out-of-order rescue: Slot 0 delivers +34 FIRST (skipping +33), then Slot 1 delivers +33!
+        await ws_all[0].push_tick("frxUSDJPY", rescue_target_ep + 1, 155.12)
+        await asyncio.sleep(0.03)
+        await ws_all[1].push_tick("frxUSDJPY", rescue_target_ep, 155.11)
+        await asyncio.sleep(0.03)
+        # Drop Slot 0 unexpectedly right BEFORE minute 1 scoring boundary; shadow redial #3 fails once, #4 succeeds!
+        ws_all[0].force_drop()
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[1].sub_ids):
+            await ws_all[1].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        await asyncio.sleep(0.28)  # Exceeds max_life_s=0.18 while #3 fails -> Slot 1 MUST hold off rollover while alone!
+        # Wait for #4 shadow replacement to attach cleanly!
+        for _ in range(100):
+            if len(ws_all) >= 4 and len(ws_all[3].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done()
+
+    evs_b, ws_b, hist_b, usdjpy_eps_b = _run_dual_scenario(
+        base_mon,
+        _ws_factory_b,
+        _driver_b,
+        max_life_s=0.18,
+        stagger_s=0.09,
+        shadow_backoff_s=0.08,
+        duration_s=3.0,
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("remaining_slots") == 1 for e in evs_b), f"missing single-slot drop: {evs_b}"
+    assert any(e.get("event") == "public_tick_shadow_dial_failed" for e in evs_b), f"missing shadow dial backoff event: {evs_b}"
+    scored_mins_b = sorted({e.get("decision_utc") for e in evs_b if e.get("event") == "book_scored"})
+    assert len(scored_mins_b) >= 1, f"expected minute 1 scored uninterrupted despite Slot 0 drop: {evs_b}"
+    assert all(cid == 1 for cid, _, _, _ in hist_b), f"single-slot drop should NOT trigger ticks_history repair! {hist_b}"
+    assert rescue_target_ep in usdjpy_eps_b, f"out-of-order tick {rescue_target_ep} from Slot 1 was NOT rescued into tick_buf!"
+    assert all(w.closed for w in ws_b if not w.fail_connect)
+
+    # Scenario C: Dual-slot simultaneous loss -> hold gap repair open across a minute boundary (assert ZERO scoring during repair!) -> recovery!
+    hold_repair_ev_box: list[asyncio.Event] = []
+    repair_entered_ev_box: list[asyncio.Event] = []
+
+    def _ws_factory_c(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 3:
+            h_ev = asyncio.Event()
+            e_ev = asyncio.Event()
+            hold_repair_ev_box.append(h_ev)
+            repair_entered_ev_box.append(e_ev)
+            return _DualPubWS(cid, wall, hlog, hold_hist_ev=h_ev, hist_entered_ev=e_ev)
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hist_log: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if loop_t.done():
+                loop_t.result()
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        # Advance wall clock 45s to create a real gap, then drop BOTH Slot 0 and Slot 1 simultaneously!
+        wall[0] = float(base_mon + 45)
+        ws_all[0].force_drop()
+        ws_all[1].force_drop()
+        for _ in range(100):
+            if repair_entered_ev_box and repair_entered_ev_box[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert repair_entered_ev_box and repair_entered_ev_box[0].is_set()
+        # Advance across 14:02:00 WHILE gap repair is held open -> MUST NOT score 14:02:00!
+        wall[0] = float(base_mon + 120) + 2.0
+        await asyncio.sleep(0.08)
+        hold_repair_ev_box[0].set()
+        for _ in range(100):
+            if len(ws_all) >= 4 and len(ws_all[2].sub_ids) == n_all_pairs and len(ws_all[3].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 4
+        # Now advance to 14:03:00 and verify scoring resumes cleanly on recovered dual slots!
+        ep_m3 = base_mon + 180
+        for w in ws_all[2:4]:
+            for sym in list(w.sub_ids):
+                await w.push_tick(sym, ep_m3 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m3) + 2.0
+        await asyncio.sleep(0.12)
+        assert not loop_t.done()
+
+    evs_c, ws_c, hist_c, _ep_c = _run_dual_scenario(
+        base_mon,
+        _ws_factory_c,
+        _driver_c,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.0,
+    )
+    assert any(cid == 3 for cid, _, _, _ in hist_c), f"dual-slot loss MUST run single-generation ticks_history gap repair on conn 3! {hist_c}"
+    assert not any(e.get("event") == "book_scored" and "14:02:00" in str(e.get("decision_utc")) for e in evs_c), f"FAIL-OPEN: scored 14:02:00 while dual gap repair was in progress! {evs_c}"
+    assert any(e.get("event") == "book_scored" and "14:03:00" in str(e.get("decision_utc")) for e in evs_c), f"expected scoring resumed after dual recovery: {evs_c}"
+    assert all(w.closed for w in ws_c)
+
+    # Scenario D: Coherent optional-pair AUDNZD close+reopen across 2 slots (pair_coverage_sync) AND coherent core MarketIsClosed standby!
+    async def _driver_d(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if loop_t.done():
+                loop_t.result()
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        # D1: AUDNZD MarketIsClosed on Slot 0 -> detached across BOTH slots without standby -> reopens on Slot 0 -> Slot 1 syncs!
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0  # Triggers optional_closed_next_probe (> 0.05s fallback probe)
+        for _ in range(100):
+            if len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids, "Slot 1 did not sync reopened AUDNZD!"
+        # D2: Core pair USDJPY MarketIsClosed on Slot 1 (ws_all[2]) -> BOTH slots tear down & enter standby!
+        await ws_all[2].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.08)
+        assert not loop_t.done()
+
+    evs_d, ws_d, _hd, _ep_d = _run_dual_scenario(
+        base_mon,
+        lambda cid, wall, hlog: _DualPubWS(cid, wall, hlog),
+        _driver_d,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.0,
+    )
+    assert any(e.get("event") == "optional_pair_market_closed" for e in evs_d), f"missing AUDNZD close event: {evs_d}"
+    assert any(e.get("event") == "optional_pair_reopened" and e.get("pair") == "AUDNZD" for e in evs_d), f"missing AUDNZD reopen event: {evs_d}"
+    assert any(e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "pair_coverage_sync" for e in evs_d), f"missing pair_coverage_sync rollover: {evs_d}"
+    assert any(e.get("event") == "market_closed_standby" for e in evs_d), f"missing coherent core MarketIsClosed standby: {evs_d}"
+    # Non-blocking #1: detaching AUDNZD from healthy peer Slot 1 sent generation-bound forget!
+    assert any("frxAUDNZD" in fid for fid in ws_d[1].forgets), f"expected peer Slot 1 forget for detached AUDNZD, got {ws_d[1].forgets}"
+    assert all(w.closed for w in ws_d)
+
+    # Regression R1 (Blocking #1): Shadow core MarketIsClosed finishing during reconcile_open_contracts MUST block scoring!
+    r1_sh_hold_box: list[asyncio.Event] = []
+    r1_sh_held_box: list[asyncio.Event] = []
+
+    def _ws_factory_r1(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 2:
+            hev = asyncio.Event()
+            sev = asyncio.Event()
+            r1_sh_hold_box.append(hev)
+            r1_sh_held_box.append(sev)
+            return _DualPubWS(cid, wall, hlog, close_core_on_sub=True, hold_sub_sym="frxUSDJPY", hold_sub_ev=hev, sub_held_ev=sev)
+        return _DualPubWS(cid, wall, hlog)
+
+    r1_rec_fired = [False]
+
+    async def _r1_reconcile_hook(wall: list[float], _ws: list[_DualPubWS]) -> None:
+        if not r1_rec_fired[0] and wall[0] >= base_mon + 60 and r1_sh_hold_box:
+            r1_rec_fired[0] = True
+            r1_sh_hold_box[0].set()
+            await asyncio.sleep(0.05)  # Let shadow_task complete with MarketIsClosed while reconcile awaits!
+
+    async def _driver_r1(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if r1_sh_held_box and r1_sh_held_box[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert r1_sh_held_box and r1_sh_held_box[0].is_set()
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            await ws_all[0].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        await asyncio.sleep(0.18)
+        assert not loop_t.done()
+
+    evs_r1, ws_r1, _hr1, _mr1 = _run_dual_scenario(
+        base_mon, _ws_factory_r1, _driver_r1, max_life_s=10.0, stagger_s=5.0, duration_s=2.0, reconcile_hook=_r1_reconcile_hook
+    )
+    assert any(e.get("event") == "market_closed_standby" and e.get("source") == "shadow_subscribe_closed" for e in evs_r1), f"missing shadow core closure standby: {evs_r1}"
+    assert not any(e.get("event") == "book_scored" for e in evs_r1), f"FAIL-OPEN: scored after shadow reported core closure during reconcile! {evs_r1}"
+    assert all(w.closed for w in ws_r1)
+
+    # Regression R2 (Blocking #2): Order-independent mixed faults (fatal non-closure on Slot 0 + disconnect on Slot 1 AND swapped) BOTH fail closed!
+    for fatal_idx in (0, 1):
+        async def _driver_r2(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path, f_idx: int = fatal_idx) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            assert len(ws_all) == 2
+            await ws_all[f_idx].push_error("frxUSDJPY", "InvalidSymbol", "bad symbol")
+            ws_all[1 - f_idx].force_drop()
+            for _ in range(80):
+                if loop_t.done():
+                    break
+                await asyncio.sleep(0.015)
+            assert loop_t.done(), f"mixed fatal+disconnect did not fail closed for fatal_idx={f_idx}"
+
+        _run_dual_scenario(
+            base_mon,
+            lambda c, w, h: _DualPubWS(c, w, h),
+            _driver_r2,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=2.0,
+            expect_error=True,
+            expect_error_substr="InvalidSymbol",
+        )
+
+    # Regression R3 (Blocking #3): Core closure on Slot 0 + fatal non-closure error on Slot 1 with queued bad tick MUST NOT persist bad tick!
+    bad_tick_ep = base_mon + 47
+
+    async def _driver_r3(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        await ws_all[1].push_tick("frxUSDJPY", bad_tick_ep, 199.99)
+        await ws_all[1].push_error("frxUSDJPY", "InvalidSymbol", "corrupt stream")
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.08)
+        assert not loop_t.done()
+
+    evs_r3, ws_r3, _hr3, umap_r3 = _run_dual_scenario(base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r3, max_life_s=10.0, stagger_s=5.0, duration_s=2.0)
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r3)
+    assert bad_tick_ep not in umap_r3, f"unhealthy Slot 1 tick {bad_tick_ep} leaked into persisted standby snapshot!"
+    assert all(w.closed for w in ws_r3)
+
+    # Regression R4 (Blocking #4): Stale shadow AUDNZD closure finishing AFTER anchor reopens AUDNZD MUST NOT re-close AUDNZD!
+    r4_hold_box: list[asyncio.Event] = []
+    r4_held_box: list[asyncio.Event] = []
+
+    def _ws_factory_r4(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 2:
+            hev = asyncio.Event()
+            sev = asyncio.Event()
+            r4_hold_box.append(hev)
+            r4_held_box.append(sev)
+            # Records AUDNZD MarketIsClosed FIRST, then stalls on frxUSDJPY until anchor finishes reopening AUDNZD!
+            return _DualPubWS(cid, wall, hlog, close_audnzd_on_sub=True, hold_sub_sym="frxUSDJPY", hold_sub_ev=hev, sub_held_ev=sev)
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_r4(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if r4_held_box and r4_held_box[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert r4_held_box and r4_held_box[0].is_set()
+        # Close then reopen AUDNZD on anchor Slot 0 BEFORE releasing stalled shadow #2!
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0
+        for _ in range(80):
+            # Wait for anchor reprobe to finish (ticks_history for frxAUDNZD on conn 1)
+            await asyncio.sleep(0.02)
+            if len([h for h in _hl if h[0] == 1 and h[1] == "frxAUDNZD"]) >= 2:
+                break
+        await asyncio.sleep(0.06)
+        r4_hold_box[0].set()
+        # Wait for replacement shadow #3 to attach WITH frxAUDNZD active!
+        for _ in range(100):
+            if len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids, "stale shadow re-closed reopened AUDNZD!"
+        assert not loop_t.done()
+
+    evs_r4, ws_r4, _hr4, _mr4 = _run_dual_scenario(base_mon, _ws_factory_r4, _driver_r4, max_life_s=10.0, stagger_s=5.0, duration_s=3.0)
+    assert not any(e.get("event") == "optional_pair_market_closed" and e.get("source") == "shadow_subscribe_closed" for e in evs_r4), f"stale shadow re-closed AUDNZD: {evs_r4}"
+    assert all(w.closed for w in ws_r4)
+
+    # Regression R5 (Blocking #5): Request-scoped RateLimit on anchor AUDNZD reprobe defers cleanly without crashing either healthy core slot!
+    async def _driver_r5(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0  # First reprobe hits RateLimit -> deferred without dropping Slot 0 or Slot 1!
+        await asyncio.sleep(0.08)
+        assert not loop_t.done() and not ws_all[0].closed and not ws_all[1].closed
+        wall[0] += 10.0  # Second reprobe succeeds!
+        for _ in range(100):
+            if len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids
+
+    evs_r5, ws_r5, _hr5, _mr5 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h, rate_limit_audnzd_once=(c == 1)),
+        _driver_r5,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.0,
+    )
+    assert any(e.get("event") == "optional_pair_reprobe_deferred" and e.get("pair") == "AUDNZD" for e in evs_r5), f"missing optional_pair_reprobe_deferred: {evs_r5}"
+    assert any(e.get("event") == "optional_pair_reopened" and e.get("pair") == "AUDNZD" for e in evs_r5)
+    assert not any(e.get("event") == "public_tick_slot_dropped" for e in evs_r5), f"RateLimit on AUDNZD reprobe dropped a healthy core slot: {evs_r5}"
+    assert all(w.closed for w in ws_r5)
+
+    # Regression R6 (Blocking #6): Malformed shadow initial tick (quote: null) closes shadow socket cleanly without stopping primary scoring!
+    async def _driver_r6(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and ws_all[1].closed and ws_all[1].close_calls >= 1, "malformed shadow socket leaked!"
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            await ws_all[0].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        await asyncio.sleep(0.12)
+        assert not loop_t.done()
+
+    evs_r6, ws_r6, _hr6, _mr6 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h, malformed_initial_tick=(c == 2)),
+        _driver_r6,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        shadow_backoff_s=0.04,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "public_tick_shadow_dial_failed" for e in evs_r6)
+    assert any(e.get("event") == "book_scored" for e in evs_r6), f"malformed shadow tick stopped primary scoring: {evs_r6}"
+    assert all(w.closed for w in ws_r6)
+
+    # Regression R7 (Blocking #7): Delayed duplicate quote from Slot 1 MUST NOT rewind Slot 0's newer same-second closing quote!
+    same_sec_ep = base_mon + 58
+
+    async def _driver_r7(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        # Slot 0 delivers 156.0 then 157.0 for second same_sec_ep; Slot 1 later delivers delayed 156.0 for the same second!
+        await ws_all[0].push_tick("frxUSDJPY", same_sec_ep, 156.0)
+        await ws_all[0].push_tick("frxUSDJPY", same_sec_ep, 157.0)
+        await asyncio.sleep(0.05)
+        await ws_all[1].push_tick("frxUSDJPY", same_sec_ep, 156.0)
+        await asyncio.sleep(0.05)
+        for sym in list(ws_all[0].sub_ids):
+            if sym != "frxUSDJPY":
+                await ws_all[0].push_tick(sym, same_sec_ep, 1.10)
+        wall[0] = float(base_mon + 60) + 2.0
+        await asyncio.sleep(0.12)
+        assert not loop_t.done()
+
+    evs_r7, ws_r7, _hr7, umap_r7 = _run_dual_scenario(base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r7, max_life_s=10.0, stagger_s=5.0, duration_s=2.0)
+    assert umap_r7.get(same_sec_ep) == 157.0, f"delayed peer duplicate rewound closing quote at {same_sec_ep}: got {umap_r7.get(same_sec_ep)}"
+    scored_r7 = [e for e in evs_r7 if e.get("event") == "book_scored" and e.get("pair") == "USDJPY"]
+    assert scored_r7 and all(w.closed for w in ws_r7)
+
+    # Regression R8 (Non-blocking #1): Late frames for retired optional sub_id are discarded cleanly without populating _pre_sub!
+    async def _run_r8_retired_sub_discard() -> None:
+        class _R8WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "subscription": {"id": "sub-ret-1"}, "tick": {"epoch": base_mon, "quote": 1.1}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r8 = _R8WS()
+        async with _ex_d.SotaDerivAsyncClient(_ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r8) as c_r8:
+            sub_r8 = await c_r8.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r8.clear_optional_market_closed_subscription(sub_r8)
+            for idx_late in range(30):
+                c_r8._dispatch({"subscription": {"id": "sub-ret-1"}, "tick": {"epoch": base_mon + idx_late, "quote": 1.1}})
+            assert "sub-ret-1" not in c_r8._pre_sub, f"late frames for retired sub leaked into _pre_sub: {c_r8._pre_sub}"
+
+    asyncio.run(_run_r8_retired_sub_discard())
+
+    # Regression R9 (Pass-2 Blocking #1): Anchor malformed tick while shadow finishes ready MUST NOT adopt unrepaired shadow as sole reader!
+    r9_hold_box: list[asyncio.Event] = []
+    r9_held_box: list[asyncio.Event] = []
+
+    def _ws_factory_r9(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 2:
+            hev = asyncio.Event()
+            sev = asyncio.Event()
+            r9_hold_box.append(hev)
+            r9_held_box.append(sev)
+            return _DualPubWS(cid, wall, hlog, hold_sub_sym="frxUSDJPY", hold_sub_ev=hev, sub_held_ev=sev)
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_r9(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if r9_held_box and r9_held_box[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert r9_held_box and r9_held_box[0].is_set()
+        wall[0] = float(base_mon + 50)
+        # Queue valid tick + malformed tick on anchor AND release shadow simultaneously -> anchor drain MUST fail BEFORE shadow adoption!
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 25, 155.1)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 26, None)
+        r9_hold_box[0].set()
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.015)
+        assert loop_t.done(), "unrepaired shadow was adopted as sole reader after anchor malformed tick!"
+
+    evs_r9, ws_r9, _hr9, _mr9 = _run_dual_scenario(
+        base_mon,
+        _ws_factory_r9,
+        _driver_r9,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+        expect_error=True,
+        expect_error_substr="malformed public tick",
+    )
+    assert not any(e.get("event") == "public_tick_slot_ready" for e in evs_r9), f"unrepaired shadow adopted on anchor drain failure: {evs_r9}"
+    assert all(w.closed for w in ws_r9)
+
+    # Regression R10 (Pass-2 Blocking #2): Optional-only AUDNZD closure on a rotating/dropping socket MUST NOT trigger global standby!
+    async def _driver_r10(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        ws_all[0].queue_drop()
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[1].sub_ids):
+            if sym != "frxAUDNZD":
+                await ws_all[1].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(100):
+            if sum(p.read_text(encoding="utf-8").count('"book_scored"') for p in (ld / "sota_executor_demo").glob("*.jsonl")) >= 4:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done()
+
+    evs_r10, ws_r10, _hr10, _mr10 = _run_dual_scenario(base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r10, max_life_s=10.0, stagger_s=5.0, duration_s=2.0)
+    assert not any(e.get("event") == "market_closed_standby" for e in evs_r10), f"optional-only closure on rotating slot triggered global standby: {evs_r10}"
+    assert any(e.get("event") == "optional_pair_market_closed" for e in evs_r10), f"missing optional_pair_market_closed: {[(e.get('event'), e.get('reason'), e.get('slot_id')) for e in evs_r10]}"
+    assert any(e.get("event") == "book_scored" and e.get("pair") == "USDJPY" for e in evs_r10)
+    assert all(w.closed for w in ws_r10)
+
+    # Regression R11 (Pass-2 Blocking #3): Mid-second shadow join delivers newer quote AND standby tail persistence NEVER rewinds committed quote!
+    r11_mid_ep = base_mon + 30
+    r11_st_ep = base_mon + 45
+    r11_hold_box: list[asyncio.Event] = []
+    r11_held_box: list[asyncio.Event] = []
+
+    def _ws_factory_r11(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 2:
+            hev = asyncio.Event()
+            sev = asyncio.Event()
+            r11_hold_box.append(hev)
+            r11_held_box.append(sev)
+            return _DualPubWS(
+                cid,
+                wall,
+                hlog,
+                hold_sub_sym="frxUSDJPY",
+                hold_sub_ev=hev,
+                sub_held_ev=sev,
+                initial_quote_override={"frxUSDJPY": (r11_mid_ep, 158.0)},
+            )
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_r11(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if r11_held_box and r11_held_box[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        # Anchor commits 156.0, 157.0 at r11_mid_ep FIRST, THEN mid-second shadow joins with newer 158.0!
+        await ws_all[0].push_tick("frxUSDJPY", r11_mid_ep, 156.0)
+        await ws_all[0].push_tick("frxUSDJPY", r11_mid_ep, 157.0)
+        await asyncio.sleep(0.05)
+        # Trigger fresh shadow dial after anchor already committed 157.0 so subscribed_mono > commit_ms[-1]!
+        ws_all[1].force_drop()
+        r11_hold_box[0].set()
+        for _ in range(100):
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3
+        await ws_all[2].push_tick("frxUSDJPY", r11_mid_ep, 158.0)
+        await asyncio.sleep(0.05)
+        # Standby tail persistence guard: Slot 0 commits 159.0 at r11_st_ep; Slot 1 queues delayed 156.0 right as Slot 0 reports core closure!
+        await ws_all[0].push_tick("frxUSDJPY", r11_st_ep, 159.0)
+        await asyncio.sleep(0.05)
+        await ws_all[2].push_tick("frxUSDJPY", r11_st_ep, 156.0)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.08)
+        assert not loop_t.done()
+
+    evs_r11, ws_r11, _hr11, umap_r11 = _run_dual_scenario(
+        base_mon, _ws_factory_r11, _driver_r11, max_life_s=10.0, stagger_s=5.0, shadow_backoff_s=0.04, duration_s=2.5
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r11)
+    assert umap_r11.get(r11_mid_ep) == 158.0, f"mid-second shadow newer quote lost: got {umap_r11.get(r11_mid_ep)}"
+    assert umap_r11.get(r11_st_ep) == 159.0, f"standby tail persistence rewound committed quote: got {umap_r11.get(r11_st_ep)}"
+    assert all(w.closed for w in ws_r11)
+
+    # Regression R12 (Pass-2 Blocking #4): Rejected shadow reporting AUDNZD closed + malformed USDJPY tick MUST NOT detach AUDNZD from live Slot 0!
+    async def _driver_r12(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and ws_all[1].closed
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            await ws_all[0].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(100):
+            if any("AUDNZD" in p.read_text(encoding="utf-8") and "book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done()
+
+    evs_r12, ws_r12, _hr12, _mr12 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h, close_audnzd_on_sub=(c == 2), malformed_initial_tick=(c == 2)),
+        _driver_r12,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        shadow_backoff_s=0.04,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "public_tick_shadow_dial_failed" for e in evs_r12)
+    assert not any(e.get("event") == "optional_pair_market_closed" for e in evs_r12), f"rejected shadow detached healthy AUDNZD: {evs_r12}"
+    assert any(e.get("event") == "book_scored" and e.get("pair") == "AUDNZD" for e in evs_r12), f"AUDNZD skipped after rejected shadow: {evs_r12}"
+    assert all(w.closed for w in ws_r12)
+
+    # Regression R13 (Pass-2 Blocking #5): Malformed AUDNZD reprobe history retires ONLY faulted slot when peer is healthy;
+    # AND slot_error on sole reader during reconcile_open_contracts fails closed BEFORE scoring!
+    async def _driver_r13a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0  # Slot 0 reprobe receives malformed history {"times": [None]} -> Slot 0 dropped, Slot 1 survives!
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done() and ws_all[0].closed and not ws_all[1].closed
+
+    evs_r13a, ws_r13a, _hr13a, _mr13a = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h, malformed_audnzd_hist=(c == 1)),
+        _driver_r13a,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 0 for e in evs_r13a), f"malformed reprobe history did not drop Slot 0: {evs_r13a}"
+    assert all(w.closed for w in ws_r13a)
+
+    r13b_hold_box: list[asyncio.Event] = []
+    r13b_rec_fired = [False]
+
+    async def _r13b_reconcile_hook(wall: list[float], _ws: list[_DualPubWS]) -> None:
+        if not r13b_rec_fired[0] and wall[0] >= base_mon + 60 and r13b_hold_box:
+            r13b_rec_fired[0] = True
+            r13b_hold_box[0].set()
+            await asyncio.sleep(0.06)  # Let sole-slot reprobe finish with slot_error during reconcile!
+
+    async def _driver_r13b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        # Hold AUDNZD reprobe until reconcile hook fires!
+        hev = asyncio.Event()
+        r13b_hold_box.append(hev)
+        ws_all[0].hold_sub_sym = "frxAUDNZD"
+        ws_all[0].hold_sub_ev = hev
+        ws_all[0].fail_audnzd_reprobe_code = "InvalidSymbol"
+        wall[0] = float(base_mon + 20)
+        await asyncio.sleep(0.06)
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            if sym != "frxAUDNZD":
+                await ws_all[0].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.015)
+        assert loop_t.done(), "sole-slot reprobe slot_error during reconcile did not fail closed!"
+
+    evs_r13b, ws_r13b, _hr13b, _mr13b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h),
+        _driver_r13b,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+        reconcile_hook=_r13b_reconcile_hook,
+        expect_error=True,
+        expect_error_substr="InvalidSymbol",
+        public_tick_slots=1,
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r13b), f"FAIL-OPEN: scored after sole-slot reprobe slot_error during reconcile! {evs_r13b}"
+    assert all(w.closed for w in ws_r13b)
+
+    # Regression R14 (Pass-2 Blocking #6): Locally timed-out subscribe receiving late ack retires sub_id, sends forget, and keeps _pre_sub empty!
+    async def _run_r14_timed_out_subscribe_cleanup() -> None:
+        class _R14WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.last_sub_rid: int | None = None
+                self.forgets: list[str] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    self.last_sub_rid = int(req["req_id"])
+                    # Intentionally delay reply beyond request_timeout!
+                elif "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "msg_type": "forget", "forget": 1}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r14 = _R14WS()
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r14, request_timeout=0.05
+        ) as c_r14:
+            timed_out = False
+            try:
+                await c_r14.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            except _ex_d.DerivAPIError as exc_to:
+                timed_out = "timeout" in str(exc_to).lower()
+            assert timed_out and ws_r14.last_sub_rid is not None
+            # Deliver late subscribe ack + 10 stream ticks for the orphaned venue sub!
+            await ws_r14.q.put(
+                _json_d.dumps(
+                    {
+                        "req_id": ws_r14.last_sub_rid,
+                        "msg_type": "tick",
+                        "subscription": {"id": "sub-late-timeout"},
+                        "tick": {"epoch": base_mon, "quote": 1.1},
+                    }
+                )
+            )
+            for idx_t in range(1, 11):
+                await ws_r14.q.put(
+                    _json_d.dumps(
+                        {
+                            "msg_type": "tick",
+                            "subscription": {"id": "sub-late-timeout"},
+                            "tick": {"epoch": base_mon + idx_t, "quote": 1.1},
+                        }
+                    )
+                )
+            for _ in range(50):
+                if "sub-late-timeout" in ws_r14.forgets:
+                    break
+                await asyncio.sleep(0.01)
+            assert "sub-late-timeout" in ws_r14.forgets, f"expected forget for late timed-out subscribe, got {ws_r14.forgets}"
+            assert "sub-late-timeout" not in c_r14._pre_sub, f"late timed-out subscribe leaked into _pre_sub: {c_r14._pre_sub}"
+
+    asyncio.run(_run_r14_timed_out_subscribe_cleanup())
+
+    # Regression R15 (Pass-2 Blocking #7): Out-of-range epoch (2**63) on one slot is isolated as slot-local drain failure while healthy peer scores cleanly!
+    async def _driver_r15(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        assert len(ws_all) == 2
+        await ws_all[1].push_tick("frxUSDJPY", 1 << 63, 155.0)
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            await ws_all[0].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(100):
+            if sum(p.read_text(encoding="utf-8").count('"book_scored"') for p in (ld / "sota_executor_demo").glob("*.jsonl")) >= 5:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done()
+
+    evs_r15, ws_r15, _hr15, _mr15 = _run_dual_scenario(base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r15, max_life_s=10.0, stagger_s=5.0, duration_s=2.5)
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 1 for e in evs_r15), f"out-of-range epoch did not drop Slot 1: {evs_r15}"
+    assert any(e.get("event") == "book_scored" for e in evs_r15), f"healthy Slot 0 failed to score after Slot 1 out-of-range epoch: {evs_r15}"
+    assert all(w.closed for w in ws_r15)
+
+    # Regression R16 (Pass-3 Finding #1 + Pass-4 Finding #1 + Non-blocking #1):
+    # Symmetric same-second handoff when EITHER older Slot 0 OR newer Slot 1 commits 156.0 first and then drops -> surviving peer's 157.0 MUST win!
+    r16_ep = base_mon + 35
+    for owner_drop_idx in (0, 1):
+        async def _driver_r16(
+            loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path, odi: int = owner_drop_idx
+        ) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            assert len(ws_all) == 2
+            surv_idx = 1 - odi
+            # Commit 156.0 on owner FIRST and wait so tick_buf actually owns r16_ep before owner drops!
+            await ws_all[odi].push_tick("frxUSDJPY", r16_ep, 156.0)
+            await asyncio.sleep(0.05)
+            ws_all[odi].force_drop()
+            for _ in range(100):
+                if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            # Surviving peer delivers ordered wire sequence [156.0 (overlap), 157.0 (new tail)] -> 157.0 MUST win!
+            await ws_all[surv_idx].push_tick("frxUSDJPY", r16_ep, 156.0)
+            await ws_all[surv_idx].push_tick("frxUSDJPY", r16_ep, 157.0)
+            await asyncio.sleep(0.05)
+            await ws_all[surv_idx].push_tick("frxUSDJPY", r16_ep + 1, 157.5)
+            await asyncio.sleep(0.05)
+            await ws_all[surv_idx].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+            await asyncio.sleep(0.08)
+            assert not loop_t.done()
+
+        evs_r16, ws_r16, _hr16, umap_r16 = _run_dual_scenario(
+            base_mon, lambda c, w, h: _DualPubWS(c, w, h, fail_connect=(c >= 3)), _driver_r16, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+        )
+        assert any(e.get("event") == "market_closed_standby" for e in evs_r16)
+        assert umap_r16.get(r16_ep) == 157.0, f"owner_drop_idx={owner_drop_idx}: surviving peer final quote lost: got {umap_r16.get(r16_ep)}"
+        assert all(w.closed for w in ws_r16)
+
+    # Regression R17 (Pass-3 Finding #2): AUDNZD reopens on Slot 0, then Slot 0 drops before Slot 1 gains AUDNZD -> MUST trigger AUDNZD gap-repair reprobe!
+    r17_reopen_hold = [asyncio.Event()]
+
+    def _ws_factory_r17(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_r17_clean(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hlog: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Close AUDNZD on both live slots (so Slot 1 loses AUDNZD cleanly), then trigger Slot 0 reprobe AND hold its history until reconcile!
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        hev_hist = asyncio.Event()
+        ent_hist = asyncio.Event()
+        r17_reopen_hold[0] = hev_hist
+        ws_all[0].hold_hist_ev = hev_hist
+        ws_all[0].hist_entered_ev = ent_hist
+        wall[0] = float(base_mon + 15)
+        for _ in range(100):
+            if ent_hist.is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert ent_hist.is_set()
+        # Advance to minute 1 so reconcile_open_contracts runs; hook releases AUDNZD history (completing reopen on Slot 0) and drops Slot 0 BEFORE step 6!
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[1].sub_ids):
+            await ws_all[1].push_tick(sym, ep_m1 - 2, 155.0 if sym == "frxUSDJPY" else 1.10)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(120):
+            if any(cid == 2 and sym == "frxAUDNZD" for cid, sym, _, _ in hlog):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done()
+
+    r17_hook_ran = [False]
+
+    async def _r17_hook_clean(wall: list[float], ws_all: list[_DualPubWS]) -> None:
+        if not r17_hook_ran[0] and wall[0] >= base_mon + 60:
+            r17_hook_ran[0] = True
+            r17_reopen_hold[0].set()
+            await asyncio.sleep(0.05)  # Let Slot 0's AUDNZD reprobe return "reopened" cleanly!
+            # Now make Slot 0 fail drain right AFTER reopen inside post_reconcile (so Slot 0 reopens AUDNZD, then fails drain and retires -> leaving core-only Slot 1!)
+            await ws_all[0].push_tick("frxUSDJPY", base_mon + 55, None)
+            await asyncio.sleep(0.03)
+
+    evs_r17, ws_r17, hist_r17, _mr17 = _run_dual_scenario(
+        base_mon, _ws_factory_r17, _driver_r17_clean, max_life_s=10.0, stagger_s=5.0, duration_s=3.0, reconcile_hook=_r17_hook_clean
+    )
+    assert any(e.get("event") == "optional_pair_gap_repair_required" and e.get("pair") == "AUDNZD" for e in evs_r17), f"missing AUDNZD gap_repair_required: {evs_r17}"
+    assert any(cid == 2 and sym == "frxAUDNZD" for cid, sym, _, _ in hist_r17), f"Slot 1 did not run AUDNZD ticks_history gap repair: {hist_r17}"
+    assert all(w.closed for w in ws_r17)
+
+    # Regression R18 (Pass-3 Finding #3): Malformed shadow subscription shape (list) AND shadow ack without tick field MUST NOT crash or qualify shadow!
+    for bad_mode in ("list_sub", "no_tick"):
+        async def _driver_r18(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+            for _ in range(120):
+                if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.02)
+            assert len(ws_all) >= 3 and ws_all[1].closed, f"bad shadow #2 not closed for mode={bad_mode}"
+            assert not loop_t.done()
+
+        evs_r18, ws_r18, _hr18, _mr18 = _run_dual_scenario(
+            base_mon,
+            lambda c, w, h, bm=bad_mode: _DualPubWS(
+                c, w, h, malformed_sub_shape=(c == 2 and bm == "list_sub"), omit_initial_tick_field=(c == 2 and bm == "no_tick")
+            ),
+            _driver_r18,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            shadow_backoff_s=0.04,
+            duration_s=2.5,
+        )
+        assert any(e.get("event") == "public_tick_shadow_dial_failed" for e in evs_r18), f"missing shadow dial_failed for {bad_mode}: {evs_r18}"
+        assert all(w.closed for w in ws_r18)
+
+    # Regression R19 (Pass-3 Finding #4): Subscribe ack arriving AFTER task.cancel() marks fut cancelled BEFORE finally runs MUST send forget & keep _pre_sub empty!
+    async def _run_r19_cancel_before_finally() -> None:
+        class _R19WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_rid_ev = asyncio.Event()
+                self.last_sub_rid: int | None = None
+                self.forgets: list[str] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    self.last_sub_rid = int(req["req_id"])
+                    self.sub_rid_ev.set()
+                elif "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "msg_type": "forget", "forget": 1}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r19 = _R19WS()
+        async with _ex_d.SotaDerivAsyncClient(_ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r19) as c_r19:
+            sub_t = asyncio.create_task(c_r19.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}))
+            await ws_r19.sub_rid_ev.wait()
+            await asyncio.sleep(0.01)  # Let subscribe enter wait_for(fut)
+            assert ws_r19.last_sub_rid is not None
+            fut_ref = c_r19._pending[ws_r19.last_sub_rid]
+            sub_t.cancel()
+            # Cancel fut directly AND synchronously dispatch late ack BEFORE sub_t's finally has run!
+            fut_ref.cancel()
+            c_r19._dispatch(
+                {
+                    "req_id": ws_r19.last_sub_rid,
+                    "msg_type": "tick",
+                    "subscription": {"id": "venue-sub-r19"},
+                    "tick": {"epoch": base_mon, "quote": 1.1},
+                }
+            )
+            try:
+                await sub_t
+            except asyncio.CancelledError:
+                pass
+            for _ in range(50):
+                if "venue-sub-r19" in ws_r19.forgets:
+                    break
+                await asyncio.sleep(0.01)
+            assert "venue-sub-r19" in ws_r19.forgets, f"expected forget for cancel-race sub, got {ws_r19.forgets}"
+            assert "venue-sub-r19" not in c_r19._pre_sub, f"cancel-race sub leaked into _pre_sub: {c_r19._pre_sub}"
+
+    asyncio.run(_run_r19_cancel_before_finally())
+
+    # Regression R20 (Pass-3 Finding #5): Malformed ticks_history with unequal arrays + bool price (times=[E,E+1], prices=[True]) rejected before coercion!
+    async def _driver_r20(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0
+        for _ in range(100):
+            if ws_all[0].closed and any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done() and ws_all[0].closed and not ws_all[1].closed
+
+    evs_r20, ws_r20, _hr20, _mr20 = _run_dual_scenario(
+        base_mon, lambda c, w, h: _DualPubWS(c, w, h, bool_unequal_audnzd_hist=(c == 1), close_audnzd_on_hist=(c == 2)), _driver_r20, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 0 for e in evs_r20), f"unequal/bool history did not drop Slot 0: {evs_r20}"
+    assert not any(e.get("event") == "optional_pair_reopened" for e in evs_r20), f"corrupt history falsely reopened AUDNZD: {evs_r20}"
+    assert all(w.closed for w in ws_r20)
+
+    # Regression R21 (Pass-3 Finding #6 + Pass-4 Finding #6): Future-dated tick (+120s ahead of wall) on Slot 1 is isolated without poisoning watermark or blocking Slot 0!
+    async def _driver_r21(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[1].push_tick("frxUSDJPY", base_mon + 120, 155.0, advance_wall=False)
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        ep_m1 = base_mon + 60
+        for sym in list(ws_all[0].sub_ids):
+            await ws_all[0].push_tick(sym, ep_m1 - 2, 155.25 if sym == "frxUSDJPY" else 1.10)
+        await asyncio.sleep(0.05)
+        wall[0] = float(ep_m1) + 2.0
+        for _ in range(100):
+            if sum(p.read_text(encoding="utf-8").count('"book_scored"') for p in (ld / "sota_executor_demo").glob("*.jsonl")) >= 5:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done()
+
+    evs_r21, ws_r21, _hr21, umap_r21 = _run_dual_scenario(
+        base_mon, lambda c, w, h: _DualPubWS(c, w, h, fail_connect=(c >= 3)), _driver_r21, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 1 for e in evs_r21), f"future-dated tick did not drop Slot 1: {evs_r21}"
+    assert (base_mon + 120) not in umap_r21, "future-dated tick poisoned tick_buf!"
+    assert umap_r21.get(base_mon + 58) == 155.25, f"healthy Slot 0 tick discarded after Slot 1 future tick: {umap_r21.get(base_mon + 58)}"
+    assert any(e.get("event") == "book_scored" for e in evs_r21)
+    assert all(w.closed for w in ws_r21)
+
+    # Regression R22 (Pass-3 Finding #7): Single-slot standby preserves closing-tail correction for already-buffered E even after E+1 was buffered!
+    r22_e = base_mon + 40
+    r22_clis: list[Any] = []
+
+    async def _wait_owner_drained_usdjpy(ws_o: _DualPubWS, clis_o: list[Any]) -> None:
+        for _ in range(200):
+            if ws_o.inbox.empty() and clis_o:
+                sid_u = ws_o.sub_ids.get("frxUSDJPY")
+                sub_u = clis_o[0]._subs.get(sid_u) if sid_u else None
+                if sub_u is not None and sub_u.queue.empty():
+                    await asyncio.sleep(0.02)
+                    return
+            await asyncio.sleep(0.01)
+
+    async def _driver_r22(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        wm_22 = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "watermark.json"
+        for _ in range(120):
+            if wm_22.exists() and len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r22_e, 156.0)
+        await ws_all[0].push_tick("frxUSDJPY", r22_e + 1, 156.5)
+        await _wait_owner_drained_usdjpy(ws_all[0], r22_clis)
+        # Queue closing-tail correction for E right alongside core MarketIsClosed!
+        await ws_all[0].push_tick("frxUSDJPY", r22_e, 157.0)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        assert not loop_t.done()
+
+    evs_r22, ws_r22, _hr22, umap_r22 = _run_dual_scenario(
+        base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r22, max_life_s=10.0, stagger_s=5.0, duration_s=2.5, public_tick_slots=1, pub_clients_out=r22_clis
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r22)
+    assert umap_r22.get(r22_e) == 157.0, f"single-slot standby dropped closing-tail correction: got {umap_r22.get(r22_e)}"
+    assert all(w.closed for w in ws_r22)
+
+    # Regression R22b (Pass-22 Blocking #1): Single-slot standby closing-tail correction MUST still enforce the 4,096-quote cap!
+    r22b_e = base_mon + 41
+    r22b_clis: list[Any] = []
+
+    async def _driver_r22b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        wm_22b = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "watermark.json"
+        for _ in range(120):
+            if wm_22b.exists() and len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        for q_i in range(2050):
+            await ws_all[0].push_tick("frxUSDJPY", r22b_e, 150.0 + float(q_i) * 0.001)
+        await _wait_owner_drained_usdjpy(ws_all[0], r22b_clis)
+        for q_i in range(2050, 4096):
+            await ws_all[0].push_tick("frxUSDJPY", r22b_e, 150.0 + float(q_i) * 0.001)
+        await ws_all[0].push_tick("frxUSDJPY", r22b_e + 1, 156.5)
+        await _wait_owner_drained_usdjpy(ws_all[0], r22b_clis)
+        # Quote #4,097 at r22b_e alongside MarketIsClosed MUST fail closed with excessive_same_second_ticks (NOT overwrite disk)!
+        await ws_all[0].push_tick("frxUSDJPY", r22b_e, 199.0)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    _evs_r22b, ws_r22b, _hr22b, umap_r22b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(c, w, h, fail_connect=(c >= 2)),
+        _driver_r22b,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.0,
+        expect_error=True,
+        expect_error_substr="excessive_same_second_ticks",
+        public_tick_slots=1,
+        pub_clients_out=r22b_clis,
+    )
+    assert umap_r22b.get(r22b_e) != 199.0, f"R22b single-slot standby persisted quote #4,097: {umap_r22b.get(r22b_e)}"
+    assert all(w.closed for w in ws_r22b if not w.fail_connect)
+
+    # Regression R22c (Pass-23 Blocking #1): Single-slot standby closing-tail correction to a history-only buffered close E
+    # (already in tick_buf with no live quote state) MUST retain 157.0 on disk AND still enforce the 4,096 cap!
+    r22c_hist_e = base_mon + 16
+    r22c_live_e = base_mon + 13
+    r22c_clis: list[Any] = []
+
+    async def _driver_r22c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        wm_22c = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "watermark.json"
+        for _ in range(120):
+            if wm_22c.exists() and len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        # Advance live reader strictly past history-only close r22c_hist_e (155.0) without creating live quote state at r22c_hist_e!
+        await ws_all[0].push_tick("frxUSDJPY", r22c_hist_e + 1, 156.5)
+        await _wait_owner_drained_usdjpy(ws_all[0], r22c_clis)
+        # Now deliver closing-tail correction (r22c_hist_e, 157.0) alongside MarketIsClosed!
+        await ws_all[0].push_tick("frxUSDJPY", r22c_hist_e, 157.0)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+
+    evs_r22c, ws_r22c, _hr22c, umap_r22c = _run_dual_scenario(
+        base_mon,
+        lambda c, w, h: _DualPubWS(
+            c,
+            w,
+            h,
+            fail_connect=(c >= 2),
+            history_cap_epoch=r22c_hist_e,
+            initial_quote_override=({"frxUSDJPY": (r22c_live_e, 154.0)} if c == 1 else None),
+        ),
+        _driver_r22c,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.5,
+        public_tick_slots=1,
+        wall_start_offset_s=16.0,
+        pub_clients_out=r22c_clis,
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r22c)
+    assert umap_r22c.get(r22c_hist_e) == 157.0, f"R22c history-only single-slot standby dropped correction: got {umap_r22c.get(r22c_hist_e)}"
+    assert all(w.closed for w in ws_r22c if not w.fail_connect)
+
+    # Regression R23 (Pass-4 Finding #2): Rescuing E-2 via merge_sorted_ticks inside same drain as (E, 156.0), (E, 157.0) MUST record both in seen_qs so delayed 156.0 after owner drop cannot rewind!
+    r23_e = base_mon + 44
+
+    async def _driver_r23(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r23_e - 1, 155.5)
+        await asyncio.sleep(0.04)
+        # Single drain on Slot 0 rescues r23_e - 2 (replacing deque!) AND immediately ingests 156.0 then 157.0 at r23_e!
+        await ws_all[0].push_tick("frxUSDJPY", r23_e - 2, 155.2)
+        await ws_all[0].push_tick("frxUSDJPY", r23_e, 156.0)
+        await ws_all[0].push_tick("frxUSDJPY", r23_e, 157.0)
+        await asyncio.sleep(0.05)
+        ws_all[0].force_drop()
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        # Surviving Slot 1 delivers delayed 156.0 for r23_e -> MUST match seen_qs[0] and NEVER rewind 157.0!
+        await ws_all[1].push_tick("frxUSDJPY", r23_e, 156.0)
+        await asyncio.sleep(0.05)
+        await ws_all[1].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.08)
+        assert not loop_t.done()
+
+    evs_r23, ws_r23, _hr23, umap_r23 = _run_dual_scenario(
+        base_mon, lambda c, w, h: _DualPubWS(c, w, h, fail_connect=(c >= 3)), _driver_r23, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r23)
+    assert umap_r23.get(r23_e) == 157.0, f"post-rescue delayed duplicate rewound quote at {r23_e}: got {umap_r23.get(r23_e)}"
+    assert all(w.closed for w in ws_r23 if not w.fail_connect)
+
+    # Regression R24 (Pass-4 Finding #3): Losing BOTH readers simultaneously MUST NOT promote a stashed quote from the disconnected peer!
+    r24_e = base_mon + 38
+
+    async def _driver_r24(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r24_e, 156.0)
+        await asyncio.sleep(0.05)
+        # Slot 1 stashes older unseen 155.0 while Slot 0 is live, then BOTH slots disconnect simultaneously!
+        await ws_all[1].push_tick("frxUSDJPY", r24_e, 155.0)
+        await asyncio.sleep(0.05)
+        wall[0] = float(r24_e + 5)
+        ws_all[0].force_drop()
+        ws_all[1].force_drop()
+        # Wait for gap repair conn #3 to complete and persist snapshot!
+        for _ in range(100):
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.06)
+        assert not loop_t.done()
+
+    evs_r24, ws_r24, _hr24, umap_r24 = _run_dual_scenario(base_mon, lambda c, w, h: _DualPubWS(c, w, h), _driver_r24, max_life_s=10.0, stagger_s=5.0, duration_s=2.5)
+    assert umap_r24.get(r24_e) == 156.0, f"dual disconnect promoted stashed peer quote 155.0 over 156.0: got {umap_r24.get(r24_e)}"
+    assert all(w.closed for w in ws_r24)
+
+    # Regression R25 (Pass-4 Finding #4): subscribe() rejects integer subscription IDs AND _dispatch() isolates unhashable list IDs without crashing reader!
+    async def _run_r25_sub_id_types() -> None:
+        class _R25WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "subscription": {"id": 42}, "tick": {"epoch": base_mon, "quote": 1.1}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r25 = _R25WS()
+        async with _ex_d.SotaDerivAsyncClient(_ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r25) as c_r25:
+            int_rejected = False
+            try:
+                await c_r25.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            except _ex_d.DerivAPIError:
+                int_rejected = True
+            assert int_rejected, "subscribe() must reject non-str integer subscription id!"
+            # Unsolicited frames with unhashable list IDs or req_ids must not crash _read_loop!
+            await ws_r25.q.put(_json_d.dumps({"subscription": {"id": ["malformed"]}, "tick": {"epoch": base_mon, "quote": 1.1}}))
+            await ws_r25.q.put(_json_d.dumps({"req_id": ["malformed"], "msg_type": "tick"}))
+            await asyncio.sleep(0.04)
+            assert c_r25._reader_task is not None and not c_r25._reader_task.done(), "_read_loop crashed on unhashable id frame!"
+
+    asyncio.run(_run_r25_sub_id_types())
+
+    # Regression R26 (Pass-4 Finding #5):
+    # (a) Ack-only AUDNZD reprobe (no initial tick) MUST fail as slot_error without reopening;
+    # (b) Stale shadow launched before AUDNZD close+reopen (rev=0 vs rev=2) MUST be rejected on adoption!
+    async def _driver_r26a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0
+        for _ in range(100):
+            if ws_all[0].closed and any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done() and ws_all[0].closed and not ws_all[1].closed
+
+    evs_r26a, ws_r26a, _hr26a, _mr26a = _run_dual_scenario(
+        base_mon, lambda c, w, h: _DualPubWS(c, w, h, omit_audnzd_reprobe_tick=(c == 1), close_audnzd_on_hist=(c == 2)), _driver_r26a, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 0 for e in evs_r26a), f"ack-only reprobe did not drop Slot 0: {evs_r26a}"
+    assert not any(e.get("event") == "optional_pair_reopened" for e in evs_r26a), f"ack-only reprobe falsely reopened AUDNZD: {evs_r26a}"
+    assert all(w.closed for w in ws_r26a)
+
+    r26b_hold: list[asyncio.Event] = []
+    r26b_held: list[asyncio.Event] = []
+
+    def _ws_factory_r26b(cid: int, wall: list[float], hlog: list[Any]) -> _DualPubWS:
+        if cid == 2:
+            hev = asyncio.Event()
+            sev = asyncio.Event()
+            r26b_hold.append(hev)
+            r26b_held.append(sev)
+            # Subscribes to frxAUDNZD FIRST (rev=0 pre-closure), then stalls on frxUSDJPY until AUDNZD closes & reopens (rev=2)!
+            return _DualPubWS(cid, wall, hlog, hold_sub_sym="frxUSDJPY", hold_sub_ev=hev, sub_held_ev=sev)
+        return _DualPubWS(cid, wall, hlog)
+
+    async def _driver_r26b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if r26b_held and r26b_held[0].is_set():
+                break
+            await asyncio.sleep(0.015)
+        assert r26b_held and r26b_held[0].is_set()
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0
+        for _ in range(100):
+            if any("optional_pair_reopened" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        # Release stale pre-closure shadow #2 -> MUST be closed/rejected and replaced by fresh shadow #3!
+        r26b_hold[0].set()
+        for _ in range(120):
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 3 and ws_all[1].closed, "stale pre-closure shadow #2 was adopted instead of rejected!"
+        assert not loop_t.done()
+
+    evs_r26b, ws_r26b, _hr26b, _mr26b = _run_dual_scenario(
+        base_mon, _ws_factory_r26b, _driver_r26b, max_life_s=10.0, stagger_s=5.0, shadow_backoff_s=0.04, duration_s=3.0
+    )
+    assert all(w.closed for w in ws_r26b)
+
+    # Regression R27 (Pass-4 Finding #7): Persistently rejected forget (RateLimit) retries 3x and recycles transport so orphan cannot persist!
+    async def _run_r27_unforgettable_recycles_ws() -> None:
+        class _R27WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forget_attempts = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "forget" in req:
+                    self.forget_attempts += 1
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "error": {"code": "RateLimit", "message": "rate limit"}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r27 = _R27WS()
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r27, reconnect_max_attempts=0
+        ) as c_r27:
+            c_r27.schedule_retired_forget(c_r27.generation, "sub-orphan-rl")
+            for _ in range(80):
+                if ws_r27.closed:
+                    break
+                await asyncio.sleep(0.02)
+            assert ws_r27.forget_attempts == 3, f"expected 3 forget attempts before recycling WS, got {ws_r27.forget_attempts}"
+            assert ws_r27.closed, "socket remained open with unforgettable orphan venue subscription!"
+
+    asyncio.run(_run_r27_unforgettable_recycles_ws())
+
+    # Regression R16b (Pass-5 Non-blocking #1): Peer quote stashed WHILE owner is STILL LIVE promotes cleanly on owner drop in BOTH slot orders!
+    for owner_idx_16b in (0, 1):
+        peer_idx_16b = 1 - owner_idx_16b
+        r16b_ep = base_mon + 36
+        async def _driver_r16b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path, oi: int = owner_idx_16b, pi: int = peer_idx_16b, ep_t: int = r16b_ep) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            await ws_all[oi].push_tick("frxUSDJPY", ep_t, 156.0)
+            await asyncio.sleep(0.06)
+            # Deliver ordered wire sequence [156.0 (overlap), 157.0 (new quote)] on peer -> positive overlap advances close to 157.0!
+            await ws_all[pi].push_tick("frxUSDJPY", ep_t, 156.0)
+            await ws_all[pi].push_tick("frxUSDJPY", ep_t, 157.0)
+            await asyncio.sleep(0.06)
+            ws_all[oi].force_drop()
+            for _ in range(80):
+                if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            await ws_all[pi].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+            for _ in range(80):
+                if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+
+        evs_r16b, ws_r16b, _hr16b, umap_r16b = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+            _driver_r16b,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=3.0,
+        )
+        assert any(e.get("event") == "market_closed_standby" for e in evs_r16b)
+        assert umap_r16b.get(r16b_ep) == 157.0, f"owner_idx={owner_idx_16b}: stashed peer tail failed to promote on owner drop: {umap_r16b.get(r16b_ep)}"
+        assert all(w.closed for w in ws_r16b)
+
+    # Regression R28 (Pass-5 Blocking #1 + Non-blocking #2): Late rescue preserves LAST quote of a second within a drain AND across drains (batched)!
+    r28_e = base_mon + 30
+    async def _driver_r28(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Slot 0 advances watermark directly to E+1 (missing E)
+        await ws_all[0].push_tick("frxUSDJPY", r28_e + 1, 160.0)
+        await asyncio.sleep(0.06)
+        # Slot 1 delivers E=155.0, E=156.0 in drain 1, then E=157.0 and E+1=160.0 in drain 2 -> E MUST store 157.0!
+        await ws_all[1].push_tick("frxUSDJPY", r28_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r28_e, 156.0)
+        await asyncio.sleep(0.06)
+        # Second drain from same rescuing reader (still at E, before E+1) updates E -> 157.0, while delayed peer E=154.0 is ignored!
+        await ws_all[1].push_tick("frxUSDJPY", r28_e, 157.0)
+        await ws_all[1].push_tick("frxUSDJPY", r28_e + 1, 160.0)
+        await asyncio.sleep(0.06)
+        await ws_all[0].push_tick("frxUSDJPY", r28_e, 154.0)
+        await asyncio.sleep(0.06)
+        await ws_all[1].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r28, ws_r28, _hr28, umap_r28 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r28, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r28)
+    assert umap_r28.get(r28_e) == 157.0, f"late rescue lost last quote of rescued second: got {umap_r28.get(r28_e)}"
+    assert all(w.closed for w in ws_r28)
+
+    # Regression R29 (Pass-5 Blocking #2): Owner disconnects in same cycle peer reports core closure -> verified peer's closing quote preserved!
+    r29_e = base_mon + 32
+    async def _driver_r29(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r29_e, 155.0)
+        await asyncio.sleep(0.06)
+        # Same-cycle: owner drops AND verified peer delivers ordered [155.0 (overlap), 156.0] + MarketIsClosed!
+        ws_all[0].force_drop()
+        await ws_all[1].push_tick("frxUSDJPY", r29_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r29_e, 156.0)
+        await ws_all[1].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r29, ws_r29, _hr29, umap_r29 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r29, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r29)
+    assert umap_r29.get(r29_e) == 156.0, f"standby discarded verified survivor closing quote: got {umap_r29.get(r29_e)}"
+    assert all(w.closed for w in ws_r29)
+
+    # Regression R30 (Pass-5 Blocking #3): Stale ticks rejected on shadow adoption, AUDNZD reopen, AND block rollover of fresh reader!
+    # (a) Shadow delivering stale tick (cur_max - 99) MUST be rejected!
+    async def _driver_r30a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and ws_all[1].closed:
+                break
+            await asyncio.sleep(0.02)
+        assert len(ws_all) >= 2 and ws_all[1].closed, "stale shadow was adopted instead of rejected!"
+        assert not loop_t.done()
+
+    evs_r30a, ws_r30a, _hr30a, _mr30a = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl, initial_quote_override=({"frxUSDJPY": (base_mon - 99, 155.0)} if c == 2 else None)
+        ),
+        _driver_r30a,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        shadow_backoff_s=0.05,
+        duration_s=2.0,
+    )
+    assert any(
+        e.get("event") == "public_tick_shadow_dial_failed" and "shadow_stale_initial_tick" in str(e.get("error", ""))
+        for e in evs_r30a
+    ), f"expected shadow_stale_initial_tick rejection: {evs_r30a}"
+    assert all(w.closed for w in ws_r30a)
+
+    # (b) Optional-pair AUDNZD reprobe returning stale tick (-99s) MUST return slot_error (NOT optional_pair_reopened)!
+    async def _driver_r30b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        await asyncio.sleep(0.05)
+        wall[0] += 10.0
+        for _ in range(100):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done()
+
+    evs_r30b, ws_r30b, _hr30b, _mr30b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, stale_audnzd_reprobe_offset_s=99),
+        _driver_r30b,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and "optional_reprobe_stale_tick" in str(e.get("reason", "")) for e in evs_r30b), f"stale AUDNZD reprobe was not rejected: {evs_r30b}"
+    assert not any(e.get("event") == "optional_pair_reopened" and e.get("pair") == "AUDNZD" for e in evs_r30b), f"stale AUDNZD reprobe falsely reopened: {evs_r30b}"
+    assert all(w.closed for w in ws_r30b)
+
+    # (c) Stale USDJPY lane on peer Slot 1 (while EURUSD ticks keep it alive) MUST block proactive rollover from retiring fresh Slot 0!
+    async def _driver_r30c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Advance USDJPY ONLY on Slot 0 while keeping Slot 1 alive via EURUSD (Slot 1 lags on USDJPY!)
+        for k_s in range(1, 5):
+            await ws_all[0].push_tick("frxUSDJPY", base_mon + k_s, 155.1 + 0.01 * k_s)
+            await ws_all[1].push_tick("frxEURUSD", base_mon + k_s, 1.10)
+            await asyncio.sleep(0.08)
+        assert not ws_all[0].closed, "proactive rollover retired fresh Slot 0 while peer Slot 1 was stale on USDJPY!"
+
+    evs_r30c, ws_r30c, _hr30c, _mr30c = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r30c, max_life_s=0.18, stagger_s=0.09, duration_s=1.5
+    )
+    assert not any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("slot_id") == 0 and e.get("reason") == "proactive_staggered_rollover"
+        for e in evs_r30c
+    ), f"proactive rollover retired fresh Slot 0 despite lagging peer Slot 1: {evs_r30c}"
+    assert all(w.closed for w in ws_r30c)
+
+    # Regression R31 (Pass-5 Blocking #4): _WireDecimal sub ID rejected by subscribe() AND reconnect pump rejects int/float IDs & [] frames!
+    async def _run_r31_wire_id_and_reconnect_guards() -> None:
+        # (a) JSON numeric ID 42.5 (_WireDecimal) rejected by subscribe()
+        class _R31FloatIdWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    await self.q.put(f'{{"req_id": {req["req_id"]}, "subscription": {{"id": 42.5}}, "tick": {{"epoch": 1700000000, "quote": 155.0}}}}')
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r31a = _R31FloatIdWS()
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r31a, reconnect_max_attempts=0
+        ) as c_r31a:
+            got_err = False
+            try:
+                await c_r31a.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            except _ex_d.DerivAPIError:
+                got_err = True
+            assert got_err, "_WireDecimal subscription id 42.5 was NOT rejected!"
+
+        # (b) Reconnect pump rejects integer sub_id 42 and survives [] array frame without crashing!
+        open_idx = [0]
+
+        class _R31ReconnWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.q: asyncio.Queue[Any] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    if self.idx == 1:
+                        await self.q.put(_json_d.dumps({"req_id": req["req_id"], "subscription": {"id": "valid-s1"}, "tick": {"epoch": 1700000000, "quote": 155.0}}))
+                    else:
+                        # Inject malformed JSON array [] BEFORE invalid integer sub_id 42!
+                        await self.q.put("[]")
+                        await self.q.put(_json_d.dumps({"req_id": req["req_id"], "subscription": {"id": 42}, "tick": {"epoch": 1700000001, "quote": 155.1}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                item = await self.q.get()
+                if isinstance(item, Exception):
+                    self.closed = True
+                    raise item
+                return str(item)
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+        ws_list_31: list[_R31ReconnWS] = []
+
+        def _open_31(_u: str) -> _R31ReconnWS:
+            open_idx[0] += 1
+            w = _R31ReconnWS(open_idx[0])
+            ws_list_31.append(w)
+            return w
+
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=_open_31, reconnect_max_attempts=2, reconnect_base_s=0.01
+        ) as c_r31b:
+            sub_31 = await c_r31b.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            ws_list_31[0].q.put_nowait(_wse_d.ConnectionClosedError(None, None))
+            for _ in range(80):
+                if c_r31b.generation >= 2 and sub_31.error is not None:
+                    break
+                await asyncio.sleep(0.015)
+            assert c_r31b.generation >= 2 and sub_31.error is not None and "invalid subscription id" in sub_31.error, f"reconnect pump accepted int sub_id 42: err={sub_31.error!r}"
+            assert not c_r31b._subs, f"invalid int sub_id 42 registered in _subs: {c_r31b._subs}"
+            assert c_r31b.is_connected(), "reconnect pump crashed on [] frame!"
+
+    asyncio.run(_run_r31_wire_id_and_reconnect_guards())
+
+    # Regression R32 (Pass-5 Blocking #5): subscribe() waiting on _send_lock during generation rotation MUST NOT send on replacement socket!
+    async def _run_r32_send_lock_rotation_zero_bytes() -> None:
+        ws_sent_by_gen: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
+        gen_idx = [0]
+
+        class _R32WS:
+            def __init__(self, g: int) -> None:
+                self.g = g
+                self.q: asyncio.Queue[Any] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                ws_sent_by_gen[self.g].append(req)
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "subscription": {"id": f"s-g{self.g}"}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                item = await self.q.get()
+                if isinstance(item, Exception):
+                    self.closed = True
+                    raise item
+                return str(item)
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+        ws_32: list[_R32WS] = []
+
+        def _open_32(_u: str) -> _R32WS:
+            gen_idx[0] += 1
+            w = _R32WS(gen_idx[0])
+            ws_32.append(w)
+            return w
+
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=_open_32, reconnect_max_attempts=2, reconnect_base_s=0.01
+        ) as c_r32:
+            await c_r32._send_lock.acquire()
+            sub_t = asyncio.create_task(c_r32.subscribe({"ticks": "frxUSDJPY", "subscribe": 1}))
+            await asyncio.sleep(0.02)
+            # Rotate connection to generation 2 while subscribe() is blocked waiting on _send_lock!
+            ws_32[0].q.put_nowait(_wse_d.ConnectionClosedError(None, None))
+            for _ in range(80):
+                if c_r32.generation >= 2:
+                    break
+                await asyncio.sleep(0.015)
+            c_r32._send_lock.release()
+            got_err = False
+            try:
+                await sub_t
+            except _ex_d.DerivAPIError:
+                got_err = True
+            assert got_err, "subscribe() did not fail on stale generation!"
+            assert not ws_sent_by_gen[2], f"subscribe() sent orphan frame on replacement generation 2: {ws_sent_by_gen[2]}"
+
+    asyncio.run(_run_r32_send_lock_rotation_zero_bytes())
+
+    # Regression R33 (Pass-5 Blocking #6): Malformed forget error code=[] MUST NOT abort retries with TypeError; retries 3x and recycles WS!
+    async def _run_r33_malformed_forget_code_retries() -> None:
+        class _R33WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forget_attempts = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "forget" in req:
+                    self.forget_attempts += 1
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "error": {"code": [], "message": "malformed code"}}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r33 = _R33WS()
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r33, reconnect_max_attempts=0
+        ) as c_r33:
+            c_r33.schedule_retired_forget(c_r33.generation, "sub-malformed-err")
+            for _ in range(80):
+                if ws_r33.closed:
+                    break
+                await asyncio.sleep(0.02)
+            assert ws_r33.forget_attempts == 3, f"malformed error.code=[] aborted retries early: {ws_r33.forget_attempts}"
+            assert ws_r33.closed, "WS remained open after malformed forget error!"
+
+    asyncio.run(_run_r33_malformed_forget_code_retries())
+
+    # Regression R34 (Pass-5 Blocking #7): Warmup AUDNZD history MarketIsClosed detaches healthy sub AND sends generation-bound forget!
+    async def _driver_r34(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if ws_all and any("frxAUDNZD" in fid for fid in ws_all[0].forgets):
+                break
+            await asyncio.sleep(0.02)
+        assert ws_all and any("frxAUDNZD" in fid for fid in ws_all[0].forgets), f"warmup did not forget detached healthy AUDNZD sub: {ws_all[0].forgets if ws_all else []}"
+        assert not loop_t.done()
+
+    evs_r34, ws_r34, _hr34, _mr34 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, close_audnzd_on_hist=True),
+        _driver_r34,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+    )
+    assert any(e.get("event") == "optional_pair_market_closed" for e in evs_r34)
+    assert all(w.closed for w in ws_r34)
+
+    # Regression R35 (Pass-5 Blocking #8): Queued tick +6s ahead at receipt time is STILL rejected even if wall clock advances +2s before drain!
+    async def _run_r35_receipt_wall_skew() -> None:
+        r35_wall = [float(base_mon + 10)]
+        orig_tm_35 = _tm_d.time
+        _tm_d.time = lambda: r35_wall[0]  # type: ignore[assignment]
+        try:
+            class _R35WS:
+                def __init__(self) -> None:
+                    self.q: asyncio.Queue[str] = asyncio.Queue()
+                    self.closed = False
+
+                async def send(self, text: str) -> None:
+                    req = _json_d.loads(text)
+                    if "ticks" in req:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": req["req_id"],
+                            "subscription": {"id": "sub-r35"},
+                            "tick": {"epoch": int(r35_wall[0]), "quote": 155.0},
+                        }))
+
+                async def recv(self) -> str:
+                    if self.closed:
+                        raise _wse_d.ConnectionClosedError(None, None)
+                    return await self.q.get()
+
+                async def close(self, *a: Any, **kw: Any) -> None:
+                    self.closed = True
+                    self.q.put_nowait("")
+
+            ws_r35 = _R35WS()
+            async with _ex_d.SotaDerivAsyncClient(
+                _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r35, reconnect_max_attempts=0
+            ) as c_r35:
+                sub_35 = await c_r35.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+                # Drain initial tick
+                sub_35.queue.get_nowait()
+                getattr(sub_35, "_recv_monos").popleft()
+                getattr(sub_35, "_recv_walls").popleft()
+                # Push tick +6s ahead at receipt wall time (10 + 6 = 16 > 10 + 5)!
+                await ws_r35.q.put(_json_d.dumps({
+                    "subscription": {"id": "sub-r35"},
+                    "tick": {"epoch": int(r35_wall[0]) + 6, "quote": 159.0},
+                }))
+                for _ in range(40):
+                    if not sub_35.queue.empty():
+                        break
+                    await asyncio.sleep(0.01)
+                assert not sub_35.queue.empty()
+                # Advance wall clock by +2s BEFORE drain so drain-time delta is only +4s (<=5s), while receipt delta was +6s!
+                r35_wall[0] += 2.0
+                rw_rec = getattr(sub_35, "_recv_walls").popleft()
+                fr_rec = sub_35.queue.get_nowait()
+                assert int(fr_rec["tick"]["epoch"]) > int(rw_rec) + int(_ex_d.MAX_FUTURE_TICK_SKEW_S), (
+                    f"receipt wall timestamp did not capture pre-delay skew: ep={fr_rec['tick']['epoch']}, rw={rw_rec}"
+                )
+        finally:
+            _tm_d.time = orig_tm_35  # type: ignore[assignment]
+
+    asyncio.run(_run_r35_receipt_wall_skew())
+
+    # Regression R35b: End-to-end run_integrated_vps_loop rejects queued +6s future tick even after wall advances +2s before drain!
+    async def _driver_r35b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        bad_ep = int(wall[0]) + 6
+        await ws_all[1].push_tick("frxUSDJPY", bad_ep, 159.0, advance_wall=False)
+        await asyncio.sleep(0.005)
+        # Advance wall +2s immediately so drain sees delta=+4s, while receipt-time delta was +6s (>5s)!
+        wall[0] += 2.0
+        for _ in range(80):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert not loop_t.done()
+
+    evs_r35b, ws_r35b, _hr35b, _mr35b = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r35b, max_life_s=10.0, stagger_s=5.0, duration_s=2.0
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_dropped" and "drain_error:invalid public tick values" in str(e.get("reason", ""))
+        for e in evs_r35b
+    ), f"queued +6s tick bypassed receipt-time validation after +2s wall advance: {evs_r35b}"
+    assert all(w.closed for w in ws_r35b)
+
+    # Regression R36 (Pass-6 Blocking #1): Delayed closing quote (E, 156.0) after Slot 0 already delivered (E, 155.0) & (E+1, 158.0) MUST win!
+    r36_e = base_mon + 33
+    async def _driver_r36(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r36_e, 155.0)
+        await ws_all[0].push_tick("frxUSDJPY", r36_e + 1, 158.0)
+        await asyncio.sleep(0.06)
+        # Slot 1 delivers (E, 155.0), (E, 156.0), (E+1, 158.0) in wire order -> MUST advance E from 155.0 to 156.0!
+        await ws_all[1].push_tick("frxUSDJPY", r36_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r36_e, 156.0)
+        await ws_all[1].push_tick("frxUSDJPY", r36_e + 1, 158.0)
+        await asyncio.sleep(0.06)
+        # Delayed older quote (E, 154.0) from Slot 0 (never matching 156.0) MUST NOT rewind 156.0!
+        await ws_all[0].push_tick("frxUSDJPY", r36_e, 154.0)
+        await asyncio.sleep(0.06)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r36, ws_r36, _hr36, umap_r36 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r36, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r36)
+    assert umap_r36.get(r36_e) == 156.0, f"delayed closing quote at E was dropped or rewound: got {umap_r36.get(r36_e)}"
+    assert all(w.closed for w in ws_r36)
+
+    # Regression R37 (Pass-6 Blocking #2 + Pass-7 Blocking #5): Coverage sync MUST NOT retire Slot 0 (past grace on USDJPY)
+    # while Slot 1 is newly behind on EURUSD (still WITHIN grace — distinguishes strict survivor check from grace-period bug!).
+    orig_grace_r37 = _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S
+    _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = 0.28  # type: ignore[misc]
+    try:
+        async def _driver_r37(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            # t=0.00s: Slot 1 advances USDJPY -> Slot 0 begins lagging on USDJPY (grace=0.28s).
+            await ws_all[1].push_tick("frxUSDJPY", base_mon + 2, 155.2)
+            await asyncio.sleep(0.20)
+            # t=0.20s: Slot 0 advances EURUSD -> Slot 1 begins lagging on EURUSD (within grace!).
+            await ws_all[0].push_tick("frxEURUSD", base_mon + 2, 1.12)
+            await asyncio.sleep(0.14)
+            # t=0.34s: Slot 0 is PAST grace on USDJPY (0.34s > 0.28s), while Slot 1 is WITHIN grace on EURUSD (0.14s < 0.28s)!
+            # Buggy grace-qualified survivor WOULD retire Slot 0 here; strict survivor check MUST keep Slot 0 alive!
+            assert not ws_all[0].closed and not ws_all[1].closed, "coverage sync retired sole current reader for EURUSD while survivor lagged within grace!"
+            # Once Slot 1 catches up on EURUSD, Slot 1 is strictly fresh on ALL pairs -> NOW retires stale Slot 0 safely!
+            await ws_all[1].push_tick("frxEURUSD", base_mon + 2, 1.12)
+            for _ in range(80):
+                if ws_all[0].closed:
+                    break
+                await asyncio.sleep(0.02)
+            assert ws_all[0].closed, "coverage sync did not retire stale Slot 0 after Slot 1 became strictly fresh on all pairs!"
+
+        evs_r37, ws_r37, _hr37, _mr37 = _run_dual_scenario(
+            base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r37, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+        )
+        assert any(
+            e.get("event") == "public_tick_slot_rolled_over" and e.get("slot_id") == 0 and e.get("reason") == "pair_coverage_sync"
+            for e in evs_r37
+        ), f"missing safe post-catchup pair_coverage_sync: {evs_r37}"
+        assert all(w.closed for w in ws_r37)
+    finally:
+        _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = orig_grace_r37  # type: ignore[misc]
+
+    # Regression R38 (Pass-6 Blocking #3 + Pass-7 Blocking #6): TRUE same-generation disconnect (generation==1, connected==False, _dead==None)
+    # + core_closed on owner MUST NOT block connected peer's closing quote!
+    r38_e = base_mon + 34
+    pub_clients_r38: list[Any] = []
+    async def _driver_r38(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        assert len(pub_clients_r38) >= 2
+        cli0_38 = pub_clients_r38[0]
+        await ws_all[0].push_tick("frxUSDJPY", r38_e, 155.0)
+        await asyncio.sleep(0.06)
+        # Same-generation transport retirement (exact _retire_wedged_ws state: generation stays 1, is_connected()==False, _dead is None!)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await ws_all[1].push_tick("frxUSDJPY", r38_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r38_e, 156.0)
+        await ws_all[1].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        cli0_38._retired_ws = cli0_38._ws
+        cli0_38._connected.clear()
+        assert cli0_38.generation == 1 and not cli0_38.is_connected() and cli0_38._dead is None
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        assert cli0_38.generation == 1, f"R38 rotated generation instead of testing same-generation disconnect: gen={cli0_38.generation}"
+
+    evs_r38, ws_r38, _hr38, umap_r38 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r38,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.0,
+        pub_clients_out=pub_clients_r38,
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r38)
+    assert umap_r38.get(r38_e) == 156.0, f"same-generation disconnected owner blocked connected peer closing quote: got {umap_r38.get(r38_e)}"
+    assert all(w.closed for w in ws_r38)
+
+    # Regression R39 (Pass-6 Blocking #4): Subscribe reply AND pre-registration buffered tick preserve receipt-time wall timestamps across wall advance before registration!
+    async def _run_r39_presub_and_ack_receipt_ts() -> None:
+        r39_wall = [float(base_mon + 10)]
+        orig_tm_39 = _tm_d.time
+        _tm_d.time = lambda: r39_wall[0]  # type: ignore[assignment]
+        try:
+            class _R39WS:
+                def __init__(self) -> None:
+                    self.q: asyncio.Queue[str] = asyncio.Queue()
+                    self.closed = False
+
+                async def send(self, text: str) -> None:
+                    req = _json_d.loads(text)
+                    if "ticks" in req:
+                        # Deliver pre-sub tick AND subscribe ACK BOTH +6s ahead at wall=base_mon+10!
+                        await self.q.put(_json_d.dumps({
+                            "subscription": {"id": "sub-r39"},
+                            "tick": {"epoch": int(r39_wall[0]) + 6, "quote": 159.1},
+                        }))
+                        await self.q.put(_json_d.dumps({
+                            "req_id": req["req_id"],
+                            "subscription": {"id": "sub-r39"},
+                            "tick": {"epoch": int(r39_wall[0]) + 6, "quote": 159.0},
+                        }))
+
+                async def recv(self) -> str:
+                    if self.closed:
+                        raise _wse_d.ConnectionClosedError(None, None)
+                    return await self.q.get()
+
+                async def close(self, *a: Any, **kw: Any) -> None:
+                    self.closed = True
+                    self.q.put_nowait("")
+
+            ws_r39 = _R39WS()
+            async with _ex_d.SotaDerivAsyncClient(
+                _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r39, reconnect_max_attempts=0
+            ) as c_r39:
+                orig_reg = c_r39._register_sub_and_replay_presub
+
+                def _delayed_reg(sub_a: Any, sid_a: str, init_fr: dict[str, Any]) -> None:
+                    # Advance wall +2s BEFORE registration calls _offer() -> receipt time MUST still be base_mon+10!
+                    r39_wall[0] += 2.0
+                    orig_reg(sub_a, sid_a, init_fr)
+
+                c_r39._register_sub_and_replay_presub = _delayed_reg  # type: ignore[method-assign]
+                sub_39 = await c_r39.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+                walls_39 = list(getattr(sub_39, "_recv_walls"))
+                assert len(walls_39) == 2, f"expected initial + pre_sub frame walls, got {walls_39}"
+                for w_i in walls_39:
+                    assert int(w_i) == base_mon + 10, f"registration overwrote receipt wall time: got {w_i} vs {base_mon + 10}"
+                    assert (base_mon + 16) > int(w_i) + int(_ex_d.MAX_FUTURE_TICK_SKEW_S)
+                assert not c_r39._frame_recv_ts, f"leaked _frame_recv_ts entries: {c_r39._frame_recv_ts}"
+        finally:
+            _tm_d.time = orig_tm_39  # type: ignore[assignment]
+
+    asyncio.run(_run_r39_presub_and_ack_receipt_ts())
+
+    # Regression R40 (Pass-6 Blocking #5): Stream-level AUDNZD MarketIsClosed sends forget on BOTH the errored slot AND peer across two cycles!
+    async def _driver_r40(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Cycle 1: stream-level MarketIsClosed on Slot 0 -> BOTH Slot 0 AND Slot 1 MUST send forget for frxAUDNZD!
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("frxAUDNZD" in f for f in ws_all[0].forgets) and any("frxAUDNZD" in f for f in ws_all[1].forgets):
+                break
+            await asyncio.sleep(0.02)
+        assert any("frxAUDNZD" in f for f in ws_all[0].forgets), f"stream-errored Slot 0 skipped forget: {ws_all[0].forgets}"
+        assert any("frxAUDNZD" in f for f in ws_all[1].forgets), f"peer Slot 1 skipped forget: {ws_all[1].forgets}"
+        # Reopen AUDNZD on Slot 0, then trigger Cycle 2 stream-level closure -> second forget sent on Slot 0!
+        wall[0] += 10.0
+        for _ in range(100):
+            if any("optional_pair_reopened" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        prev_fg_0 = sum(1 for f in ws_all[0].forgets if "frxAUDNZD" in f)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if sum(1 for f in ws_all[0].forgets if "frxAUDNZD" in f) >= prev_fg_0 + 1:
+                break
+            await asyncio.sleep(0.02)
+        assert sum(1 for f in ws_all[0].forgets if "frxAUDNZD" in f) >= prev_fg_0 + 1, f"cycle-2 stream closure skipped forget: {ws_all[0].forgets}"
+
+    evs_r40, ws_r40, _hr40, _mr40 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r40, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert all(w.closed for w in ws_r40)
+
+    # Regression R41 (Pass-6 Blocking #6): Whitespace-padded sub ID " s " is rejected at subscribe() AND dropped at _dispatch() without polluting _pre_sub!
+    async def _run_r41_padded_sub_id_rejected() -> None:
+        class _R41WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({
+                        "req_id": req["req_id"],
+                        "subscription": {"id": " s "},
+                        "tick": {"epoch": 1700000000, "quote": 155.0},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r41 = _R41WS()
+        async with _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r41, reconnect_max_attempts=0
+        ) as c_r41:
+            got_err = False
+            try:
+                await c_r41.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            except _ex_d.DerivAPIError:
+                got_err = True
+            assert got_err, "whitespace-padded subscription ID ' s ' was accepted/normalized!"
+            assert not c_r41._subs
+            await ws_r41.q.put(_json_d.dumps({"subscription": {"id": " s "}, "tick": {"epoch": 1700000001, "quote": 155.1}}))
+            await asyncio.sleep(0.03)
+            assert " s " not in c_r41._pre_sub and "s" not in c_r41._pre_sub, f"padded sub ID polluted _pre_sub: {c_r41._pre_sub}"
+
+    asyncio.run(_run_r41_padded_sub_id_rejected())
+
+    # Regression R42 (Pass-7 Blocking #1A & #1B):
+    # (a) Newly joined shadow's delayed initial ACK snapshot MUST NOT rewind warmup-seeded quote on live owner!
+    async def _driver_r42a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r42a, ws_r42a, _hr42a, umap_r42a = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl, initial_quote_override=({"frxUSDJPY": (base_mon, 156.0)} if c == 1 else {"frxUSDJPY": (base_mon, 154.0)})
+        ),
+        _driver_r42a,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r42a)
+    assert umap_r42a.get(base_mon) == 156.0, f"delayed shadow initial ACK rewound warmup-seeded quote: got {umap_r42a.get(base_mon)}"
+    assert all(w.closed for w in ws_r42a)
+
+    # (b) 258 quotes in one second (>256 old cap) MUST NOT allow delayed peer quote #257 to overwrite owner quote #258!
+    r42b_e = base_mon + 39
+    async def _driver_r42b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # First bring BOTH Slot 0 & Slot 1 to quote 256 so peer cursor genuinely reaches 256 before Slot 0 advances to 257 & 258!
+        for q_i in range(1, 257):
+            await ws_all[0].push_tick("frxUSDJPY", r42b_e, 100.0 + float(q_i))
+        await asyncio.sleep(0.08)
+        for q_i in range(1, 257):
+            await ws_all[1].push_tick("frxUSDJPY", r42b_e, 100.0 + float(q_i))
+        await asyncio.sleep(0.08)
+        await ws_all[0].push_tick("frxUSDJPY", r42b_e, 357.0)
+        await ws_all[0].push_tick("frxUSDJPY", r42b_e, 358.0)
+        await asyncio.sleep(0.08)
+        # Peer is now at cursor 256 while owner is at 258 (358.0); delayed 357.0 MUST NOT overwrite 358.0!
+        await ws_all[1].push_tick("frxUSDJPY", r42b_e, 357.0)
+        await asyncio.sleep(0.06)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r42b, ws_r42b, _hr42b, umap_r42b = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r42b, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r42b)
+    assert umap_r42b.get(r42b_e) == 358.0, f"256-quote cap allowed delayed quote 357.0 to overwrite 358.0: got {umap_r42b.get(r42b_e)}"
+    assert all(w.closed for w in ws_r42b)
+
+    # Regression R43 (Pass-7 Blocking #2): Standby two-phase validation retires invalid owner before draining valid peer,
+    # AND single-slot closing-tail validation error MUST fail closed (never suppressed)!
+    r43a_e = base_mon + 37
+    async def _driver_r43a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r43a_e, 155.0)
+        await asyncio.sleep(0.06)
+        # Connected owner queues a malformed tick + core closure while valid peer delivers ordered [155.0 (overlap), 157.0]!
+        await ws_all[0].push_tick("frxUSDJPY", r43a_e, None)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        await ws_all[1].push_tick("frxUSDJPY", r43a_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r43a_e, 157.0)
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r43a, ws_r43a, _hr43a, umap_r43a = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r43a, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r43a)
+    assert umap_r43a.get(r43a_e) == 157.0, f"invalid owner blocked valid peer closing quote in standby: got {umap_r43a.get(r43a_e)}"
+    assert all(w.closed for w in ws_r43a)
+
+    # (b) Single-slot closing-tail malformed tick MUST fail closed with ExecutorError!
+    async def _driver_r43b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        await asyncio.sleep(0.05)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 5, None)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+        assert loop_t.done(), "single-slot closing-tail malformed tick was silently swallowed during standby!"
+
+    _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl),
+        _driver_r43b,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+        expect_error=True,
+        expect_error_substr="malformed public tick",
+    )
+
+    # Regression R44 (Pass-7 Blocking #3): Dropping current reader leaves lagging survivor ineligible to score -> triggers full core history repair!
+    orig_grace_r44 = _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S
+    _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = 0.08  # type: ignore[misc]
+    try:
+        async def _driver_r44(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            # Slot 0 advances USDJPY to base_mon+40 while Slot 1 stays stuck at base_mon, then Slot 0 drops!
+            await ws_all[0].push_tick("frxUSDJPY", base_mon + 40, 155.4)
+            await asyncio.sleep(0.05)
+            ws_all[0].force_drop()
+            # Advance strictly INSIDE the >=1.2s scoring gate while Slot 1 is still lagging -> MUST NOT score stale minute, MUST trigger core gap repair!
+            wall[0] = float(base_mon + 62)
+            for _ in range(100):
+                if any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    if any(cid >= 3 for cid, _, _, _ in hl):
+                        break
+                await asyncio.sleep(0.02)
+            assert any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")), "lagging sole survivor did not trigger core gap repair!"
+            assert any(cid >= 3 for cid, _, _, _ in hl), f"expected full history repair on conn>=3, got hist_log={hl}"
+
+        evs_r44, ws_r44, hr_r44, _mr44 = _run_dual_scenario(
+            base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r44, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+        )
+        assert any(e.get("event") == "public_tick_core_gap_repair_required" and e.get("pair") == "USDJPY" for e in evs_r44)
+        # Verify ZERO book_scored occurred BEFORE core gap repair!
+        ev_names_44 = [e.get("event") for e in evs_r44]
+        repair_idx_44 = ev_names_44.index("public_tick_core_gap_repair_required")
+        assert "book_scored" not in ev_names_44[:repair_idx_44], f"lagging sole survivor scored before core gap repair: {ev_names_44[:repair_idx_44]}"
+        assert all(w.closed for w in ws_r44)
+    finally:
+        _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = orig_grace_r44  # type: ignore[misc]
+
+    # Regression R45 (Pass-7 Blocking #4) & R46 (Pass-7 Non-blocking #1):
+    # Zero _frame_recv_ts/_pre_sub leaks across unsolicited unknown IDs, send failure after ACK, and close(); deduplicated forget scheduling!
+    async def _run_r45_r46_ts_cleanup_and_forget_dedup() -> None:
+        class _R45WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+                self.raise_after_ack = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({"req_id": req["req_id"], "forget": 1}))
+                    return
+                if "ticks" in req and self.raise_after_ack:
+                    await self.q.put(_json_d.dumps({
+                        "req_id": req["req_id"],
+                        "subscription": {"id": "sub-send-err"},
+                        "tick": {"epoch": 1700000000, "quote": 155.0},
+                    }))
+                    await asyncio.sleep(0.02)
+                    raise OSError("simulated post-ACK send failure")
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r45 = _R45WS()
+        c_r45 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r45, reconnect_max_attempts=0
+        )
+        await c_r45.connect()
+        try:
+            # (a) Unsolicited unknown sub_id when no subscribe is in flight MUST NOT pollute _pre_sub or _frame_recv_ts!
+            await ws_r45.q.put(_json_d.dumps({"subscription": {"id": "unknown-unsolicited"}, "tick": {"epoch": 1700000000, "quote": 155.0}}))
+            await asyncio.sleep(0.03)
+            assert not c_r45._pre_sub and not c_r45._frame_recv_ts, f"unsolicited unknown ID leaked: pre={c_r45._pre_sub} ts={c_r45._frame_recv_ts}"
+
+            # (b) ACK arrives before send() raises -> forget scheduled AND _frame_recv_ts stays empty!
+            ws_r45.raise_after_ack = True
+            try:
+                await c_r45.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            except _ex_d.DerivAPIError:
+                pass
+            await asyncio.sleep(0.04)
+            assert "sub-send-err" in ws_r45.forgets
+            assert not c_r45._frame_recv_ts and not c_r45._pre_sub, f"post-ACK send failure leaked ts: {c_r45._frame_recv_ts}"
+
+            # (c) R46: Duplicate schedule_retired_forget() calls on same (gen, sub_id) send strictly ONE forget!
+            c_r45.schedule_retired_forget(c_r45.generation, "sub-dedup-1")
+            c_r45.schedule_retired_forget(c_r45.generation, "sub-dedup-1")
+            await asyncio.sleep(0.04)
+            assert ws_r45.forgets.count("sub-dedup-1") == 1, f"duplicate forgets sent: {ws_r45.forgets}"
+        finally:
+            await c_r45.close()
+        assert not c_r45._frame_recv_ts and not c_r45._pre_sub, f"close() retained entries: ts={c_r45._frame_recv_ts} pre={c_r45._pre_sub}"
+
+    asyncio.run(_run_r45_r46_ts_cleanup_and_forget_dedup())
+
+    # Regression R47 (Pass-8 Blocking #1):
+    # (a) 258 same-second quotes [1.0, 2.0, ..., 1.0]: delayed peer 1.0 then 2.0 MUST NOT match tail 1.0 and overwrite close!
+    r47a_e = base_mon + 41
+    async def _driver_r47a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r47a_e, 151.0)
+        await ws_all[0].push_tick("frxUSDJPY", r47a_e, 152.0)
+        for q_i in range(2, 257):
+            await ws_all[0].push_tick("frxUSDJPY", r47a_e, 160.0 + float(q_i) * 0.01)
+        await ws_all[0].push_tick("frxUSDJPY", r47a_e, 151.0)
+        await asyncio.sleep(0.08)
+        # Delayed peer sends prefix 151.0 then 152.0 -> MUST match index 0 & 1, NEVER index 257 (rewinding close to 152.0)!
+        await ws_all[1].push_tick("frxUSDJPY", r47a_e, 151.0)
+        await ws_all[1].push_tick("frxUSDJPY", r47a_e, 152.0)
+        await asyncio.sleep(0.06)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r47a, ws_r47a, _hr47a, umap_r47a = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r47a, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r47a)
+    assert umap_r47a.get(r47a_e) == 151.0, f"R47a delayed prefix rewound close to 152.0: got {umap_r47a.get(r47a_e)}"
+    assert all(w.closed for w in ws_r47a)
+
+    # (b) Exact MAX_SAME_SECOND_QUOTES (4096) quotes at one second stay 100% intact (NO eviction!),
+    # so a delayed peer matches from index 0 and NEVER rewinds close; tick #4097 fails closed!
+    r47b_e = base_mon + 42
+    async def _driver_r47b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r47b_e, 151.0)
+        await ws_all[0].push_tick("frxUSDJPY", r47b_e, 152.0)
+        for q_i in range(2, 2050):
+            await ws_all[0].push_tick("frxUSDJPY", r47b_e, 160.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.08)
+        for q_i in range(2050, 4095):
+            await ws_all[0].push_tick("frxUSDJPY", r47b_e, 160.0 + float(q_i) * 0.001)
+        await ws_all[0].push_tick("frxUSDJPY", r47b_e, 151.0)
+        await asyncio.sleep(0.10)
+        # All 4,096 quotes remain intact (NO prefix eviction!): delayed peer [151.0, 152.0] matches indices 0..1 and NEVER rewinds close!
+        await ws_all[1].push_tick("frxUSDJPY", r47b_e, 151.0)
+        await ws_all[1].push_tick("frxUSDJPY", r47b_e, 152.0)
+        await asyncio.sleep(0.08)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r47b, ws_r47b, _hr47b, umap_r47b = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r47b, max_life_s=10.0, stagger_s=5.0, duration_s=4.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r47b)
+    assert umap_r47b.get(r47b_e) == 151.0, f"R47b 4096-quote peer rewound close: got {umap_r47b.get(r47b_e)}"
+    assert all(w.closed for w in ws_r47b)
+
+    # Regression R48 (Pass-8 Blocking #2): Past-grace survivor with already-queued catch-up tick survives BOTH
+    # (a) peer disconnect AND (b) peer drain error without triggering core gap repair!
+    orig_grace_r48 = _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S
+    _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = 0.08  # type: ignore[misc]
+    try:
+        r48_e = base_mon + 43
+        for mode_r48 in ("disconnect", "drain_err"):
+            async def _driver_r48(
+                loop_t: asyncio.Task[Any],
+                wall: list[float],
+                ws_all: list[_DualPubWS],
+                _hl: list[Any],
+                ld: Path,
+                _mode: str = mode_r48,
+            ) -> None:
+                for _ in range(100):
+                    if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                        if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                            break
+                    await asyncio.sleep(0.015)
+                # Split lead so pair_coverage_sync keeps both slots alive while Slot 1's USDJPY lag exceeds 0.08s grace!
+                await ws_all[0].push_tick("frxUSDJPY", r48_e, 155.4)
+                await ws_all[1].push_tick("frxEURUSD", r48_e, 1.1234)
+                await asyncio.sleep(0.14)
+                # Simultaneously queue Slot 1's catch-up USDJPY tick AND fault/drop Slot 0!
+                await ws_all[1].push_tick("frxUSDJPY", r48_e, 155.4)
+                if _mode == "disconnect":
+                    ws_all[0].force_drop()
+                else:
+                    await ws_all[0].push_tick("frxUSDJPY", r48_e, None)
+                await asyncio.sleep(0.15)
+                # Confirm Slot 1 survived by continuing to ingest a newer tick on Slot 1 and entering standby cleanly!
+                await ws_all[1].push_tick("frxUSDJPY", r48_e + 1, 155.9)
+                await asyncio.sleep(0.06)
+                await ws_all[1].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+                for _ in range(80):
+                    if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                    await asyncio.sleep(0.02)
+
+            evs_r48, ws_r48, hl_r48, umap_r48 = _run_dual_scenario(
+                base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r48, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+            )
+            assert any(e.get("event") == "public_tick_slot_dropped" and e.get("slot_id") == 0 for e in evs_r48), f"R48 ({mode_r48}) missing slot 0 drop"
+            assert not any(e.get("event") == "public_tick_core_gap_repair_required" for e in evs_r48), f"R48 ({mode_r48}) falsely fired core gap repair before ingesting catch-up tick!"
+            assert all(cid < 3 for cid, _, _, _ in hl_r48), f"R48 ({mode_r48}) triggered unnecessary history repair: {hl_r48}"
+            assert umap_r48.get(r48_e + 1) == 155.9, f"R48 ({mode_r48}) survivor tick lost: got {umap_r48.get(r48_e + 1)}"
+            assert all(w.closed for w in ws_r48)
+    finally:
+        _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = orig_grace_r48  # type: ignore[misc]
+
+    # Regression R49 (Pass-8 Blocking #3):
+    # (a) Split-pair delivery skew across 2 healthy readers (Slot 0 leads USDJPY, Slot 1 leads EURUSD) MUST still score minute!
+    async def _driver_r49a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.5)
+        await ws_all[1].push_tick("frxEURUSD", base_mon + 59, 1.125)
+        await asyncio.sleep(0.06)
+        wall[0] = float(base_mon + 62)
+        for _ in range(100):
+            if any("book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r49a, ws_r49a, _hl49a, _um49a = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r49a, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "book_scored" for e in evs_r49a), f"R49a split-pair skew skipped minute scoring: {[e.get('event') for e in evs_r49a]}"
+    assert all(w.closed for w in ws_r49a)
+
+    # (b) Sole survivor lagging at close+0.1s MUST NOT burn minute before catching up at close+1.3s!
+    async def _driver_r49b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.6)
+        await asyncio.sleep(0.05)
+        ws_all[0].force_drop()
+        # Cross minute close by 0.1s while Slot 1 is still behind on USDJPY -> MUST defer instead of burning minute!
+        wall[0] = float(base_mon + 60.1)
+        await asyncio.sleep(0.10)
+        # Now Slot 1 catches up at close+1.3s -> minute MUST score!
+        await ws_all[1].push_tick("frxUSDJPY", base_mon + 59, 155.6, advance_wall=False)
+        wall[0] = float(base_mon + 61.3)
+        for _ in range(100):
+            if any("book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r49b, ws_r49b, _hl49b, _um49b = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r49b, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "book_scored" for e in evs_r49b), f"R49b lagging-at-close+0.1s burned minute before catch-up at close+1.3s: {[e.get('event') for e in evs_r49b]}"
+    assert all(w.closed for w in ws_r49b)
+
+    # Regression R50 (Pass-8 Blocking #4): Pending forget retry after RateLimit MUST abort when same sub_id reopens on same generation!
+    async def _run_r50_forget_retry_reused_sub_id() -> None:
+        class _R50WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-reused-same-gen"},
+                        "tick": {"epoch": 1700000000, "quote": 155.0},
+                    }))
+                    return
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "error": {"code": "RateLimit", "message": "Rate limit exceeded"},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r50 = _R50WS()
+        c_r50 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r50, reconnect_max_attempts=0
+        )
+        await c_r50.connect()
+        try:
+            sub1 = await c_r50.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            assert sub1.sub_id == "sub-reused-same-gen"
+            c_r50.clear_optional_market_closed_subscription(sub1)
+            c_r50.schedule_retired_forget(c_r50.generation, "sub-reused-same-gen")
+            await asyncio.sleep(0.015)
+            assert len(ws_r50.forgets) == 1
+            # Re-subscribe the EXACT SAME sub_id on the SAME generation BEFORE 0.05s/0.15s retries fire!
+            sub2 = await c_r50.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            assert sub2.sub_id == "sub-reused-same-gen"
+            await asyncio.sleep(0.28)
+            assert len(ws_r50.forgets) == 1, f"pending forget retry fired against reopened sub_id: {ws_r50.forgets}"
+            assert not ws_r50.closed and c_r50.is_connected(), "pending forget retry closed reopened sub's websocket!"
+            assert c_r50._subs.get("sub-reused-same-gen") is sub2
+        finally:
+            await c_r50.close()
+
+    asyncio.run(_run_r50_forget_retry_reused_sub_id())
+
+    # Regression R51 (Pass-8 Blocking #5): Disconnected core_closed Slot 0 + fatal_err Slot 1 MUST raise ExecutorError (NOT standby)!
+    async def _driver_r51(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        ws_all[0].queue_drop()
+        await ws_all[1].push_error("frxUSDJPY", "InvalidSymbol", "Symbol is invalid.")
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+        assert loop_t.done(), "disconnected core_closed + peer fatal_err did not fail closed!"
+
+    _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r51,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+        expect_error=True,
+        expect_error_substr="InvalidSymbol",
+    )
+
+    # Regression R52 (Pass-8 Blocking #6 & #7):
+    # (a) ACK-only warmup with zero live ticks MUST fail closed with warmup_missing_initial_live_tick!
+    async def _driver_r52a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+        assert loop_t.done(), "ACK-only warmup with zero live ticks did not fail closed!"
+
+    _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, omit_initial_tick_field=True),
+        _driver_r52a,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+        expect_error=True,
+        expect_error_substr="warmup_missing_initial_live_tick",
+    )
+
+    # (b) >256 pre-registration frames before subscribe() completes MUST carry overflow into sub.overflow!
+    async def _run_r52b_presub_overflow_propagated() -> None:
+        class _R52bWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    # Push 258 pre-registration stream frames BEFORE ACK resolves (base _pre_sub caps at 256 -> overflow == 2)!
+                    for k_p in range(258):
+                        await self.q.put(_json_d.dumps({
+                            "subscription": {"id": "sub-pre-ov-1"},
+                            "tick": {"epoch": 1700000000 + k_p, "quote": 155.0 + 0.001 * k_p},
+                        }))
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-pre-ov-1"},
+                        "tick": {"epoch": 1700000300, "quote": 156.0},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r52b = _R52bWS()
+        c_r52b = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r52b, reconnect_max_attempts=0
+        )
+        await c_r52b.connect()
+        try:
+            sub_ov = await c_r52b.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            assert sub_ov.overflow == 2, f"pre-registration truncation failed to propagate into sub.overflow: got {sub_ov.overflow}"
+            assert not c_r52b._pre_sub_overflow, f"_pre_sub_overflow leaked after registration: {c_r52b._pre_sub_overflow}"
+        finally:
+            await c_r52b.close()
+
+    asyncio.run(_run_r52b_presub_overflow_propagated())
+
+    # Regression R47c (Pass-9 Blocking #1A): Older peer delivering unmatched delayed 155.0 when newer owner seeded 156.0
+    # MUST NOT rewind close 156.0 -> 155.0 even when owner drops!
+    r47c_e = base_mon + 44
+    async def _driver_r47c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Newer Slot 1 commits 156.0 first; older Slot 0 delivers unmatched pre-overlap 155.0; Slot 1 drops!
+        await ws_all[1].push_tick("frxUSDJPY", r47c_e, 156.0)
+        await asyncio.sleep(0.05)
+        await ws_all[0].push_tick("frxUSDJPY", r47c_e, 155.0)
+        await asyncio.sleep(0.05)
+        ws_all[1].force_drop()
+        for _ in range(80):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r47c, ws_r47c, _hr47c, umap_r47c = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r47c, max_life_s=10.0, stagger_s=5.0, duration_s=3.0
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r47c)
+    assert umap_r47c.get(r47c_e) == 156.0, f"R47c unmatched older peer rewound close 156.0 -> {umap_r47c.get(r47c_e)}"
+    assert all(w.closed for w in ws_r47c)
+
+    # Regression R50b (Pass-9 Blocking #2): Replacement subscribe() held inside ws.send() across forget retry delay
+    # MUST NOT let queued forget retry send a second forget after ACK reuses the same ID!
+    async def _run_r50b_forget_retry_blocked_by_inflight_subscribe() -> None:
+        hold_sub_send = asyncio.Event()
+        sub_send_entered = asyncio.Event()
+
+        class _R50bWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+                self.sub_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 2:
+                        sub_send_entered.set()
+                        await hold_sub_send.wait()
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r50b-reuse"},
+                        "tick": {"epoch": 1700000000 + self.sub_calls, "quote": 155.0},
+                    }))
+                    return
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "error": {"code": "RateLimit", "message": "Rate limit exceeded"},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r50b = _R50bWS()
+        c_r50b = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r50b, reconnect_max_attempts=0
+        )
+        await c_r50b.connect()
+        try:
+            sub1 = await c_r50b.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r50b.clear_optional_market_closed_subscription(sub1)
+            c_r50b.schedule_retired_forget(c_r50b.generation, "sub-r50b-reuse")
+            await asyncio.sleep(0.015)
+            assert len(ws_r50b.forgets) == 1
+            # Launch replacement subscribe that blocks inside ws.send() across the 0.05s retry delay!
+            sub2_task = asyncio.create_task(c_r50b.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}))
+            await asyncio.wait_for(sub_send_entered.wait(), timeout=1.0)
+            await asyncio.sleep(0.09)
+            hold_sub_send.set()
+            sub2 = await asyncio.wait_for(sub2_task, timeout=1.0)
+            await asyncio.sleep(0.25)
+            assert len(ws_r50b.forgets) == 1, f"queued forget retry fired against in-flight replacement sub: {ws_r50b.forgets}"
+            assert not ws_r50b.closed and c_r50b.is_connected()
+            assert c_r50b._subs.get("sub-r50b-reuse") is sub2
+        finally:
+            await c_r50b.close()
+
+    asyncio.run(_run_r50b_forget_retry_blocked_by_inflight_subscribe())
+
+    # Regression R52c (Pass-9 Blocking #3): Reused retired ID delivering ACK + immediate stream frames BEFORE subscribe() resumes
+    # MUST retain post-ACK ticks AND account for bounded queue overflow (never dropped by _retired_sub_ids)!
+    async def _run_r52c_reused_id_sync_ack_binding() -> None:
+        class _R52cWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r52c-reuse"},
+                        "tick": {"epoch": 1700000100, "quote": 155.0},
+                    }))
+                    if self.sub_calls == 2:
+                        # Immediately enqueue post-ACK stream frames before subscribe() resumes (queue_maxsize=2 -> 102 overflows)!
+                        await self.q.put(_json_d.dumps({
+                            "subscription": {"id": "sub-r52c-reuse"},
+                            "tick": {"epoch": 1700000101, "quote": 155.1},
+                        }))
+                        await self.q.put(_json_d.dumps({
+                            "subscription": {"id": "sub-r52c-reuse"},
+                            "tick": {"epoch": 1700000102, "quote": 155.2},
+                        }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r52c = _R52cWS()
+        c_r52c = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r52c, reconnect_max_attempts=0
+        )
+        await c_r52c.connect()
+        try:
+            sub1 = await c_r52c.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r52c.clear_optional_market_closed_subscription(sub1)
+            assert "sub-r52c-reuse" in c_r52c._retired_sub_ids
+            sub2 = await c_r52c.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}, queue_maxsize=2)
+            await asyncio.sleep(0.04)
+            eps_c = []
+            while not sub2.queue.empty():
+                fr_c = sub2.queue.get_nowait()
+                eps_c.append(int(fr_c["tick"]["epoch"]))
+            assert 1700000100 in eps_c and 1700000101 in eps_c, f"reused retired ID dropped post-ACK stream tick: eps={eps_c}"
+            assert sub2.overflow == 1, f"reused retired ID bypassed overflow accounting: overflow={sub2.overflow}"
+        finally:
+            await c_r52c.close()
+
+    asyncio.run(_run_r52c_reused_id_sync_ack_binding())
+
+    # Regression R53 (Pass-9 Blocking #4):
+    # (a) Silently frozen cross-pair EURUSD (>120s stale) MUST block USDJPY scoring even while USDJPY ticks keep arriving!
+    async def _driver_r53a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Advance 3 minutes while ticking EVERY pair EXCEPT frxEURUSD (EURUSD stays frozen at base_mon, 180s stale)!
+        wall[0] = float(base_mon + 182)
+        for sym_s in list(ws_all[0].sub_ids):
+            if sym_s == "frxEURUSD":
+                continue
+            px_s = 155.4 if sym_s == "frxUSDJPY" else 1.11
+            await ws_all[0].push_tick(sym_s, base_mon + 179, px_s, advance_wall=False)
+            await ws_all[1].push_tick(sym_s, base_mon + 179, px_s, advance_wall=False)
+        for _ in range(80):
+            if any("feature_or_book_skip" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r53a, ws_r53a, _hl53a, _um53a = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r53a, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r53a), f"USDJPY scored despite frozen EURUSD cross-pair: {evs_r53a}"
+    assert any(
+        e.get("event") == "feature_or_book_skip" and "EURUSD" in str(e.get("reason", "")) and "stale" in str(e.get("reason", ""))
+        for e in evs_r53a
+    ), f"missing EURUSD cross-pair staleness skip: {evs_r53a}"
+    assert all(w.closed for w in ws_r53a)
+
+    # (b) Warmup where persisted & history maxima BOTH agree at <= live tick, strictly testing the 120s wall-age boundary!
+    # 121s old MUST fail closed with warmup_stale_initial_live_tick; 119s old MUST succeed!
+    async def _driver_r53b_fail(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+        assert loop_t.done(), "121s stale-age warmup (with persisted & history <= live) did not fail closed!"
+
+    r53b_stale_live = base_mon - 121
+    _run_dual_scenario(
+        base_mon - 125,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl,
+            initial_quote_override={"frxUSDJPY": (r53b_stale_live, 155.0)},
+            history_cap_epoch=r53b_stale_live,
+        ),
+        _driver_r53b_fail,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+        expect_error=True,
+        expect_error_substr="warmup_stale_initial_live_tick",
+        wall_start_offset_s=125.0,
+    )
+
+    async def _driver_r53b_ok(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(80):
+            if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        await asyncio.sleep(0.08)
+        assert not loop_t.done(), "119s warmup within <=120s wall-age bound was falsely rejected!"
+
+    r53b_ok_live = base_mon - 119
+    _run_dual_scenario(
+        base_mon - 125,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl,
+            initial_quote_override={sym_k: (r53b_ok_live, 155.0 if sym_k == "frxUSDJPY" else 1.10) for sym_k in _ex_d.SOTA_DERIV_SYMBOLS.values()},
+            history_cap_epoch=r53b_ok_live,
+        ),
+        _driver_r53b_ok,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=1.2,
+        wall_start_offset_s=125.0,
+    )
+
+    # Regression R54 (Pass-9 Blocking #5): Leading Slot 0 drops DURING reconcile_open_contracts() at close+1.3s while Slot 1 lags;
+    # Slot 1 catches up at close+2.0s -> minute MUST STILL SCORE (never burned before final qualification)!
+    r54_reconcile_dropped = [False]
+    r54_scoring_reconcile_calls = [0]
+
+    async def _r54_reconcile_hook(wall_r: list[float], ws_r: list[_DualPubWS]) -> None:
+        if wall_r[0] >= float(base_mon + 61.0):
+            r54_scoring_reconcile_calls[0] += 1
+            if not r54_reconcile_dropped[0] and len(ws_r) >= 2:
+                r54_reconcile_dropped[0] = True
+                ws_r[0].force_drop()
+                await asyncio.sleep(0.03)
+
+    def _ws_factory_r54(cid: int, w: list[float], hl: list[Any]) -> _DualPubWS:
+        return _DualPubWS(cid, w, hl, fail_connect=(cid >= 3))
+
+    async def _driver_r54(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        # Slot 0 leads USDJPY at base_mon+59; enter reconcile at close+1.3s where reconcile_hook drops Slot 0!
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.7)
+        await asyncio.sleep(0.05)
+        wall[0] = float(base_mon + 61.3)
+        for _ in range(80):
+            if r54_reconcile_dropped[0]:
+                break
+            await asyncio.sleep(0.015)
+        assert r54_reconcile_dropped[0], "R54 reconcile hook never fired!"
+        await asyncio.sleep(0.08)
+        # Slot 1 catches up at close+2.0s (< 4.5s) -> minute MUST still score!
+        await ws_all[1].push_tick("frxUSDJPY", base_mon + 59, 155.7, advance_wall=False)
+        wall[0] = float(base_mon + 62.0)
+        for _ in range(100):
+            if any("book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r54, ws_r54, _hl54, _um54 = _run_dual_scenario(
+        base_mon, _ws_factory_r54, _driver_r54, max_life_s=10.0, stagger_s=5.0, duration_s=2.5, reconcile_hook=_r54_reconcile_hook
+    )
+    assert any(e.get("event") == "book_scored" for e in evs_r54), f"R54 reconcile burned recoverable minute: {[e.get('event') for e in evs_r54]}"
+    assert r54_scoring_reconcile_calls[0] == 1, f"R54 called scoring reconcile {r54_scoring_reconcile_calls[0]} times for 1 minute!"
+    assert all(w.closed for w in ws_r54)
+
+    # Regression R55 (Pass-9 Blocking #6):
+    # (a) Sustained split lead past hard max-lifetime ceiling MUST recycle cleanly instead of deadlocking indefinitely!
+    async def _driver_r55a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        for step_i in range(1, 25):
+            if any("hard_max_lifetime_exceeded" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await ws_all[0].push_tick("frxUSDJPY", base_mon + step_i, 155.0 + 0.01 * step_i)
+            await ws_all[1].push_tick("frxEURUSD", base_mon + step_i, 1.10 + 0.001 * step_i)
+            await asyncio.sleep(0.04)
+
+    evs_r55a, ws_r55a, _hl55a, _um55a = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r55a, max_life_s=0.18, stagger_s=0.09, duration_s=2.5
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "hard_max_lifetime_exceeded"
+        for e in evs_r55a
+    ), f"R55a sustained split lead deadlocked past hard max lifetime: {evs_r55a}"
+    assert all(w.closed for w in ws_r55a)
+
+    # (b) Sole survivor with persistently failing shadow replacement past 2.5x max_life_s MUST hit hard_max_lifetime_exceeded and reset!
+    async def _driver_r55b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        ws_all[0].force_drop()
+        wall[0] = float(base_mon + 10)
+        for _ in range(100):
+            if any("hard_max_lifetime_exceeded" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                if any(cid >= 3 for cid, _, _, _ in hl):
+                    break
+            await asyncio.sleep(0.025)
+
+    evs_r55b, ws_r55b, hl_r55b, _um55b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c in (3, 4))),
+        _driver_r55b,
+        max_life_s=0.18,
+        stagger_s=0.09,
+        shadow_backoff_s=0.25,
+        duration_s=2.5,
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "hard_max_lifetime_exceeded"
+        for e in evs_r55b
+    ), f"R55b failed-replacement sole survivor never recycled at hard max lifetime: {evs_r55b}"
+    assert any(cid >= 3 for cid, _, _, _ in hl_r55b), f"R55b hard recycle did not trigger full history repair: {hl_r55b}"
+    assert all(w.closed for w in ws_r55b if not w.fail_connect)
+
+    # Regression R56 (Pass-9 Non-blocking): History-ahead warmup inside accepted skew (live=base_mon-17, hist_max=base_mon-14)
+    # MUST keep Slot 0's pair_last_epoch strictly at live=base_mon-17 (blocking scoring until its own live tick arrives)!
+    async def _driver_r56(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                break
+            await asyncio.sleep(0.015)
+        await asyncio.sleep(0.08)
+        # Advance into scoring window (close+2.0s) WITHOUT sending a new live USDJPY tick -> MUST NOT score because pair_last_epoch(base_mon-17) < hist(base_mon-14)!
+        wall[0] = float(base_mon + 62.0)
+        await asyncio.sleep(0.10)
+        scored_before = any("book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl"))
+        assert not scored_before, "R56 history-ahead warmup falsely seeded pair_last_epoch from history and scored before live tick!"
+        # Now deliver Slot 0's own live USDJPY tick >= base_mon-14 within <4.5s -> minute MUST now score!
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.8, advance_wall=False)
+        wall[0] = float(base_mon + 62.5)
+        for _ in range(100):
+            if any("book_scored" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r56, ws_r56, _hl56, _um56 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, initial_quote_override={"frxUSDJPY": (base_mon - 17, 155.0)}),
+        _driver_r56,
+        public_tick_slots=1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+    )
+    assert any(e.get("event") == "book_scored" for e in evs_r56), f"R56 did not score after live catch-up tick: {evs_r56}"
+    assert all(w.closed for w in ws_r56)
+
+    # Regression R57 (Pass-10 Blocking #1):
+    # (a) Shadow joining with unmatched initial ACK quote MUST stay unverified (cannot score alone if owner drops)!
+    orig_grace_r57 = _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S
+    _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = 0.08  # type: ignore[misc]
+    try:
+        async def _driver_r57a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            ws_all[0].force_drop()
+            for _ in range(80):
+                if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            wall[0] = float(base_mon + 62)
+            for _ in range(100):
+                if any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    if any(cid >= 3 for cid, _, _, _ in hl):
+                        break
+                await asyncio.sleep(0.02)
+            assert any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")), "unmatched-ACK shadow falsely qualified for scoring!"
+
+        evs_r57a, ws_r57a, _hl57a, _um57a = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _DualPubWS(
+                c, w, hl,
+                initial_quote_override=(
+                    {"frxUSDJPY": (base_mon, 156.0)}
+                    if c == 1
+                    else ({"frxUSDJPY": (base_mon, 154.0)} if c == 2 else None)
+                ),
+            ),
+            _driver_r57a,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=2.5,
+        )
+        ev_n57a = [e.get("event") for e in evs_r57a]
+        rep_i57a = ev_n57a.index("public_tick_core_gap_repair_required")
+        assert "book_scored" not in ev_n57a[:rep_i57a], f"unmatched-ACK shadow scored before repair: {ev_n57a[:rep_i57a]}"
+        assert all(w.closed for w in ws_r57a)
+
+        # (b) Existing peer matching quote 1/2 at second E while owner appends quote 2/2 MUST be ineligible when owner drops!
+        r57b_e = base_mon + 46
+        async def _driver_r57b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            await ws_all[0].push_tick("frxUSDJPY", r57b_e, 155.0)
+            await asyncio.sleep(0.04)
+            await ws_all[1].push_tick("frxUSDJPY", r57b_e, 155.0)  # Peer matches 1/1 -> pair_last_epoch == r57b_e
+            await asyncio.sleep(0.04)
+            await ws_all[0].push_tick("frxUSDJPY", r57b_e, 156.0)  # Owner appends 2/2 -> peer is now 1/2 behind!
+            await asyncio.sleep(0.04)
+            ws_all[0].force_drop()
+            for _ in range(80):
+                if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            wall[0] = float(base_mon + 62)
+            for _ in range(100):
+                if any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    if any(cid >= 3 for cid, _, _, _ in hl):
+                        break
+                await asyncio.sleep(0.02)
+            assert any("public_tick_core_gap_repair_required" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")), "1/2-cursor peer falsely stayed fresh after owner drop!"
+
+        evs_r57b, ws_r57b, _hl57b, _um57b = _run_dual_scenario(
+            base_mon, lambda c, w, hl: _DualPubWS(c, w, hl), _driver_r57b, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+        )
+        ev_n57b = [e.get("event") for e in evs_r57b]
+        rep_i57b = ev_n57b.index("public_tick_core_gap_repair_required")
+        assert "book_scored" not in ev_n57b[:rep_i57b], f"1/2-cursor peer scored before repair: {ev_n57b[:rep_i57b]}"
+        assert all(w.closed for w in ws_r57b)
+    finally:
+        _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = orig_grace_r57  # type: ignore[misc]
+
+    # Regression R58 (Pass-10 Blocking #2): Same reader delivering (E, 155.0), (E+1, 157.0), (E, 154.0)
+    # OR peer delivering (E, 155.0), unmatched (E+1, 158.0), delayed (E, 154.0) MUST NOT rewind E!
+    r58_e = base_mon + 47
+    async def _driver_r58(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", r58_e, 155.0)
+        await ws_all[0].push_tick("frxUSDJPY", r58_e + 1, 157.0)
+        await ws_all[0].push_tick("frxUSDJPY", r58_e, 154.0)
+        await asyncio.sleep(0.04)
+        # Peer matches E=155.0, receives unmatched E+1=158.0 (pair_max_seen_epoch advances to E+1), then delayed E=154.0 -> MUST NOT rewind E!
+        await ws_all[1].push_tick("frxUSDJPY", r58_e, 155.0)
+        await ws_all[1].push_tick("frxUSDJPY", r58_e + 1, 158.0)
+        await ws_all[1].push_tick("frxUSDJPY", r58_e, 154.0)
+        await asyncio.sleep(0.06)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r58, ws_r58, _hl58, um_r58 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r58, max_life_s=10.0, stagger_s=5.0, duration_s=2.5
+    )
+    assert any(e.get("event") == "market_closed_standby" for e in evs_r58)
+    assert um_r58.get(r58_e) == 155.0, f"R58 delayed replay by same reader rewound {r58_e}: got {um_r58.get(r58_e)}"
+    assert all(w.closed for w in ws_r58)
+
+    # Regression R59 (Pass-10 Blocking #4): Reused retired ID receiving 258 pre-ACK ticks BEFORE ACK MUST fail closed with bounded overflow == 258!
+    async def _run_r59_reused_id_pre_ack_quarantine() -> None:
+        class _R59WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 2:
+                        for k_q in range(258):
+                            await self.q.put(_json_d.dumps({
+                                "subscription": {"id": "sub-r59-reuse"},
+                                "tick": {"epoch": 1700000000 + k_q, "quote": 155.0},
+                            }))
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r59-reuse"},
+                        "tick": {"epoch": 1700000300, "quote": 156.0},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r59 = _R59WS()
+        c_r59 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r59, reconnect_max_attempts=0
+        )
+        await c_r59.connect()
+        try:
+            sub1 = await c_r59.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r59.clear_optional_market_closed_subscription(sub1)
+            sub2 = await c_r59.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            assert sub2.overflow == 258, f"R59 lost pre-ACK overflow for reused retired ID: got {sub2.overflow}"
+            assert sub2.error is not None and "ambiguous_reused_sub_id_pre_ack_frames" in sub2.error, f"R59 failed open: {sub2.error}"
+            assert not c_r59._retired_pending_frames and not c_r59._retired_pending_overflow
+        finally:
+            await c_r59.close()
+
+    asyncio.run(_run_r59_reused_id_pre_ack_quarantine())
+
+    # Regression R60 (Pass-10 Blocking #5): ACK arrives while send() is suspended, disconnect triggers reconnect on Gen 2,
+    # then original send() fails -> caller gets DerivAPIError AND Gen 2 MUST NOT subscribe/resurrect the failed sub!
+    async def _run_r60_no_reconnect_resurrection_on_failed_send() -> None:
+        release_send_err = asyncio.Event()
+        ws2_opened = asyncio.Event()
+        ws_list_60: list[Any] = []
+
+        class _R60WS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.q: asyncio.Queue[Any] = asyncio.Queue()
+                self.closed = False
+                self.sub_reqs: list[dict[str, Any]] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_reqs.append(req)
+                    if self.idx == 1:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r60-gen1"},
+                            "tick": {"epoch": 1700000100, "quote": 155.0},
+                        }))
+                        await asyncio.sleep(0.02)
+                        # Drop Gen 1 so _read_loop reconnects to Gen 2 while send() is still suspended!
+                        await self.q.put(_wse_d.ConnectionClosedError(None, None))
+                        await asyncio.wait_for(ws2_opened.wait(), timeout=1.5)
+                        await asyncio.sleep(0.03)
+                        await release_send_err.wait()
+                        raise OSError("gen1 send failed after reconnect")
+                    else:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r60-gen2-orphan"},
+                            "tick": {"epoch": 1700000200, "quote": 155.1},
+                        }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                item = await self.q.get()
+                if isinstance(item, Exception):
+                    self.closed = True
+                    raise item
+                return str(item)
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait(_wse_d.ConnectionClosedError(None, None))
+
+        def _open_60(_u: str) -> _R60WS:
+            w = _R60WS(len(ws_list_60) + 1)
+            ws_list_60.append(w)
+            if w.idx == 2:
+                ws2_opened.set()
+            return w
+
+        c_r60 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=_open_60, reconnect_max_attempts=2, reconnect_base_s=0.02
+        )
+        await c_r60.connect()
+        try:
+            release_send_err.set()
+            got_err_60 = False
+            try:
+                await c_r60.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            except _ex_d.DerivAPIError:
+                got_err_60 = True
+            assert got_err_60, "R60 subscribe unexpectedly succeeded!"
+            await asyncio.sleep(0.05)
+            assert len(ws_list_60) >= 2, "R60 did not reconnect to Gen 2!"
+            assert not ws_list_60[1].sub_reqs, f"R60 Gen 2 resurrected failed subscription: {ws_list_60[1].sub_reqs}"
+            assert not c_r60._registry and not c_r60._subs, f"R60 leaked registry/subs: reg={c_r60._registry} subs={c_r60._subs}"
+        finally:
+            await c_r60.close()
+
+    asyncio.run(_run_r60_no_reconnect_resurrection_on_failed_send())
+
+    # Regression R61 (Pass-10 Blocking #6):
+    # (a) Contended replacement subscribe registering a DIFFERENT ID MUST NOT cause forget retry to abandon old ID cleanup!
+    # (b) In-flight forget waiting on reply MUST serialize replacement subscribe until forget completes!
+    async def _run_r61_forget_lifecycle_serialization() -> None:
+        hold_sub_61a = asyncio.Event()
+        sub_61a_entered = asyncio.Event()
+        hold_forget_61b = asyncio.Event()
+        forget_61b_entered = asyncio.Event()
+        events_61: list[str] = []
+
+        class _R61WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+                self.sub_calls = 0
+                self.forget_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 1:
+                        sid_out = "sub-r61-old"
+                    elif self.sub_calls == 2:
+                        sub_61a_entered.set()
+                        await hold_sub_61a.wait()
+                        sid_out = "sub-r61-different"
+                    else:
+                        events_61.append("sub3_sent")
+                        sid_out = "sub-r61-different"
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": sid_out},
+                        "tick": {"epoch": 1700000000 + self.sub_calls, "quote": 155.0},
+                    }))
+                    return
+                if "forget" in req:
+                    self.forget_calls += 1
+                    f_id = str(req["forget"])
+                    self.forgets.append(f_id)
+                    if f_id == "sub-r61-old" and self.forget_calls == 1:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "error": {"code": "RateLimit", "message": "Rate limit exceeded"},
+                        }))
+                        return
+                    if f_id == "sub-r61-different":
+                        forget_61b_entered.set()
+                        await hold_forget_61b.wait()
+                        events_61.append("forget_replied")
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r61 = _R61WS()
+        c_r61 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r61, reconnect_max_attempts=0
+        )
+        await c_r61.connect()
+        try:
+            # (a) Contended subscribe registering DIFFERENT ID must NOT abandon old ID forget cleanup!
+            s1 = await c_r61.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r61.clear_optional_market_closed_subscription(s1)
+            c_r61.schedule_retired_forget(c_r61.generation, "sub-r61-old")
+            await asyncio.sleep(0.015)
+            assert ws_r61.forgets == ["sub-r61-old"]
+            t_sub2 = asyncio.create_task(c_r61.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}))
+            await asyncio.wait_for(sub_61a_entered.wait(), timeout=1.0)
+            await asyncio.sleep(0.25)  # Hold past all forget retry delays!
+            hold_sub_61a.set()
+            s2 = await asyncio.wait_for(t_sub2, timeout=1.0)
+            await asyncio.sleep(0.15)
+            assert ws_r61.forgets.count("sub-r61-old") >= 2, f"R61a abandoned old ID forget under contention: {ws_r61.forgets}"
+
+            # (b) In-flight forget waiting on wire reply MUST finish BEFORE replacement subscribe sends!
+            c_r61.clear_optional_market_closed_subscription(s2)
+            c_r61.schedule_retired_forget(c_r61.generation, "sub-r61-different")
+            await asyncio.wait_for(forget_61b_entered.wait(), timeout=1.0)
+            t_sub3 = asyncio.create_task(c_r61.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}))
+            await asyncio.sleep(0.05)
+            assert "sub3_sent" not in events_61, f"R61b replacement subscribe sent while forget was still in flight: {events_61}"
+            hold_forget_61b.set()
+            await asyncio.wait_for(t_sub3, timeout=1.0)
+            assert events_61 == ["forget_replied", "sub3_sent"], f"R61b wrong lifecycle ordering: {events_61}"
+        finally:
+            await c_r61.close()
+
+    asyncio.run(_run_r61_forget_lifecycle_serialization())
+
+    # Regression R62 (Pass-10 Blocking #7): Active optional reprobe on sole survivor MUST NOT exempt it from hard_max_lifetime_exceeded!
+    r62_hold_rp = asyncio.Event()
+    r62_hold_rp.set()  # Allow Slot 1's initial shadow dial to subscribe frxAUDNZD; cleared once Slot 1 is live!
+    r62_rp_entered = asyncio.Event()
+
+    async def _driver_r62(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        r62_hold_rp.clear()
+        r62_rp_entered.clear()
+        ws_all[0].force_drop()
+        wall[0] = float(base_mon + 10)
+        # Close AUDNZD on surviving Slot 1, wait for closure to register, THEN advance wall past 300s probe interval!
+        await ws_all[1].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("optional_pair_market_closed" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        wall[0] = float(base_mon + 400)
+        await asyncio.wait_for(r62_rp_entered.wait(), timeout=1.5)
+        for _ in range(120):
+            if any("hard_max_lifetime_exceeded" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.025)
+        r62_hold_rp.set()
+
+    evs_r62, ws_r62, _hl62, _um62 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl,
+            fail_connect=(c in (3, 4)),
+            hold_sub_sym=("frxAUDNZD" if c == 2 else None),
+            hold_sub_ev=(r62_hold_rp if c == 2 else None),
+            sub_held_ev=(r62_rp_entered if c == 2 else None),
+        ),
+        _driver_r62,
+        max_life_s=0.25,
+        stagger_s=0.125,
+        shadow_backoff_s=0.12,
+        duration_s=2.5,
+    )
+    assert r62_rp_entered.is_set(), "R62 optional reprobe subscribe never entered before retirement!"
+    assert ws_r62[1].closed, "R62 surviving slot with active optional reprobe was not closed!"
+    assert any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "hard_max_lifetime_exceeded"
+        for e in evs_r62
+    ), f"R62 active optional reprobe exempted sole survivor from hard_max_lifetime_exceeded: {evs_r62}"
+    assert all(w.closed for w in ws_r62 if not w.fail_connect)
+
+    # Regression R63 (Pass-10 Blocking #8): Survivor unready at close+4.49s that catches up at close+4.65s MUST NOT score (final catch-up deadline)!
+    async def _driver_r63(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.6)
+        await asyncio.sleep(0.04)
+        ws_all[0].force_drop()
+        # Unready at close+4.49s -> enters catch-up deferral (deferred_catchup_minute == base_mon+60)!
+        wall[0] = float(base_mon + 64.49)
+        await asyncio.sleep(0.08)
+        # Becomes ready at close+4.65s (> 4.5s catch-up deadline!) -> MUST NOT score!
+        await ws_all[1].push_tick("frxUSDJPY", base_mon + 59, 155.6, advance_wall=False)
+        wall[0] = float(base_mon + 64.65)
+        await asyncio.sleep(0.15)
+
+    evs_r63, ws_r63, _hl63, _um63 = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r63, max_life_s=10.0, stagger_s=5.0, duration_s=2.0
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r63), f"R63 bypassed 4.5s catch-up deadline at close+4.65s: {evs_r63}"
+    assert all(w.closed for w in ws_r63)
+
+    # Regression R64 (Pass-11 Blocking #1): Fresh-ID pre-ACK replay order & ambiguous late ACK MUST NEVER rewind a verified close!
+    r64_e = base_mon + 59
+    for r64_case, pre_px_64, ack_px_64 in (("ordered", 155.0, 156.0), ("reversed_ack", 156.0, 155.0)):
+        r64_hold_sh = asyncio.Event()
+
+        async def _driver_r64(
+            loop_t: asyncio.Task[Any],
+            wall: list[float],
+            ws_all: list[_DualPubWS],
+            _hl: list[Any],
+            ld: Path,
+            hold_ev: asyncio.Event = r64_hold_sh,
+        ) -> None:
+            for _ in range(100):
+                if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                    break
+                await asyncio.sleep(0.015)
+            await asyncio.sleep(0.05)
+            # Owner commits E:155.0 then E:156.0 BEFORE releasing shadow's frxUSDJPY subscribe!
+            await ws_all[0].push_tick("frxUSDJPY", r64_e, 155.0)
+            await ws_all[0].push_tick("frxUSDJPY", r64_e, 156.0)
+            await asyncio.sleep(0.05)
+            hold_ev.set()
+            for _ in range(100):
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            await asyncio.sleep(0.05)
+            # Persist via clean standby so we can inspect final tick_buf close at r64_e!
+            await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+            for _ in range(80):
+                if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+
+        evs_r64, ws_r64, _hl64, um_r64 = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl, pp=pre_px_64, ap=ack_px_64, he=r64_hold_sh: _DualPubWS(
+                c,
+                w,
+                hl,
+                fail_connect=(c >= 3),
+                hold_sub_sym=("frxUSDJPY" if c == 2 else None),
+                hold_sub_ev=(he if c == 2 else None),
+                pre_ack_ticks=({"frxUSDJPY": [(r64_e, pp)]} if c == 2 else None),
+                initial_quote_override=({"frxUSDJPY": (r64_e, ap)} if c == 2 else None),
+            ),
+            _driver_r64,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=2.5,
+        )
+        assert any(e.get("event") == "public_tick_slot_ready" for e in evs_r64), f"R64({r64_case}) shadow never adopted!"
+        assert um_r64.get(r64_e) == 156.0, f"R64({r64_case}) pre-ACK/ACK replay rewound close 156.0 -> {um_r64.get(r64_e)}"
+        assert all(w.closed for w in ws_r64)
+
+    # Regression R65 (Pass-11 Blocking #2): Late abandoned ACK calling schedule_retired_forget() while Subscribe B is pending
+    # MUST preserve quarantined pre-ACK frames and overflow accounting for Subscribe B!
+    async def _run_r65_late_abandoned_ack_preserves_quarantine() -> None:
+        class _R65WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+                self.abandoned_rid: int | None = None
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "forget" in req:
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+                    return
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 1:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65-reuse"},
+                            "tick": {"epoch": 1700000001, "quote": 155.0},
+                        }))
+                    elif self.sub_calls == 2:
+                        # Subscribe A: withhold ACK so it times out and becomes abandoned!
+                        self.abandoned_rid = rid
+                    elif self.sub_calls == 3:
+                        # Subscribe B: deliver 3 quarantined pre-ACK frames, THEN late abandoned ACK for A, THEN B's ACK!
+                        for k_f in range(3):
+                            await self.q.put(_json_d.dumps({
+                                "subscription": {"id": "sub-r65-reuse"},
+                                "tick": {"epoch": 1700000010 + k_f, "quote": 155.1},
+                            }))
+                        assert self.abandoned_rid is not None
+                        await self.q.put(_json_d.dumps({
+                            "req_id": self.abandoned_rid,
+                            "subscription": {"id": "sub-r65-reuse"},
+                            "tick": {"epoch": 1700000005, "quote": 155.0},
+                        }))
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65-reuse"},
+                            "tick": {"epoch": 1700000020, "quote": 155.2},
+                        }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r65 = _R65WS()
+        c_r65 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r65, reconnect_max_attempts=0
+        )
+        await c_r65.connect()
+        try:
+            s1 = await c_r65.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r65.clear_optional_market_closed_subscription(s1)
+            sub_a_timed_out = False
+            try:
+                await asyncio.wait_for(c_r65.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}), timeout=0.08)
+            except (asyncio.TimeoutError, _ex_d.DerivAPIError):
+                sub_a_timed_out = True
+            assert sub_a_timed_out, "R65 Subscribe A did not time out as expected!"
+            await asyncio.sleep(0.01)
+            sub_b = await c_r65.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            assert sub_b.overflow >= 4, f"R65 late abandoned ACK erased quarantine/overflow accounting: got {sub_b.overflow}"
+            assert sub_b.error is not None and "ambiguous_reused_sub_id_pre_ack_frames" in sub_b.error, f"R65 failed open: {sub_b.error}"
+        finally:
+            await c_r65.close()
+
+    asyncio.run(_run_r65_late_abandoned_ack_preserves_quarantine())
+
+    # Regression R67 (Pass-11 Blocking #4):
+    # (a) unsubscribe(old_sub) after ID reuse MUST NOT pop or forget the replacement sub!
+    # (b) unsubscribe(cur_sub) timeout MUST close/retire the uncertain WS generation before releasing the lifecycle lock!
+    async def _run_r67_unsubscribe_reuse_and_timeout_safety() -> None:
+        class _R67WS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+                self.sub_calls = 0
+                self.stall_forgets = False
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r67-reuse"},
+                        "tick": {"epoch": 1700000000 + self.sub_calls, "quote": 155.0},
+                    }))
+                    return
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    if not self.stall_forgets:
+                        await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r67 = _R67WS()
+        c_r67 = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r67, reconnect_max_attempts=0
+        )
+        await c_r67.connect()
+        try:
+            s1 = await c_r67.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r67.clear_optional_market_closed_subscription(s1)
+            s2 = await c_r67.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            # (a) Stale unsubscribe(s1) after ID reuse must be a complete no-op!
+            await c_r67.unsubscribe(s1)
+            assert c_r67._subs.get("sub-r67-reuse") is s2, "R67a stale unsubscribe(old_sub) removed replacement sub!"
+            assert not ws_r67.forgets, f"R67a stale unsubscribe(old_sub) sent wire forget: {ws_r67.forgets}"
+            # (b) Current unsubscribe(s2) timing out must close/retire the WS generation before returning!
+            ws_r67.stall_forgets = True
+            got_to_67 = False
+            try:
+                await c_r67.unsubscribe(s2)
+            except _ex_d.DerivAPIError:
+                got_to_67 = True
+            assert got_to_67, "R67b stalled unsubscribe(cur_sub) did not raise DerivAPIError!"
+            assert ws_r67.closed, "R67b stalled unsubscribe(cur_sub) released lock without closing uncertain WS!"
+        finally:
+            await c_r67.close()
+
+    asyncio.run(_run_r67_unsubscribe_reuse_and_timeout_safety())
+
+    # Regression R68 (Pass-11 Blocking #5):
+    # (a) Ready over-age sole survivor with shadow_fail_streak >= 2 and elapsed backoff MUST retire via hard_max_lifetime_exceeded
+    #     BEFORE launching another shadow!
+    # (b) Hung shadow_task MUST NOT exempt over-age survivor past abs_hard_max_life_s!
+    r68a_hold = asyncio.Event()
+    r68a_entered = asyncio.Event()
+
+    async def _driver_r68a(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        ws_all[0].force_drop()
+        wall[0] = float(base_mon + 10)
+        # Conn #3 fails connect (streak=1); conn #4 blocks until Slot 1 exceeds hard_max_life_s (0.50s), then drops (streak=2)!
+        await asyncio.wait_for(r68a_entered.wait(), timeout=1.5)
+        await asyncio.sleep(0.46)
+        ws_all[3].force_drop()
+        r68a_hold.set()
+        for _ in range(120):
+            if any("hard_max_lifetime_exceeded" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                if any(cid >= 5 for cid, _, _, _ in hl):
+                    break
+            await asyncio.sleep(0.025)
+
+    evs_r68a, ws_r68a, hl_r68a, _um68a = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c == 3),
+            hold_sub_sym=("frxUSDJPY" if c == 4 else None),
+            hold_sub_ev=(r68a_hold if c == 4 else None),
+            sub_held_ev=(r68a_entered if c == 4 else None),
+        ),
+        _driver_r68a,
+        max_life_s=0.20,
+        stagger_s=0.10,
+        shadow_backoff_s=0.0,
+        duration_s=2.0,
+    )
+    assert r68a_entered.is_set(), "R68a conn #4 never entered held shadow subscribe!"
+    assert any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "hard_max_lifetime_exceeded"
+        for e in evs_r68a
+    ), f"R68a shadow redial exempted over-age survivor after failure budget exhausted: {evs_r68a}"
+    assert any(cid == 5 for cid, _, _, _ in hl_r68a), f"R68a launched a 3rd shadow instead of hard retirement + full probe on conn #5: {hl_r68a}"
+    assert all(w.closed for w in ws_r68a if not w.fail_connect)
+
+    r68b_hold = asyncio.Event()
+    r68b_entered = asyncio.Event()
+
+    async def _driver_r68b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        ws_all[0].force_drop()
+        await asyncio.wait_for(r68b_entered.wait(), timeout=1.5)
+        for _ in range(120):
+            if any("hard_max_lifetime_exceeded" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.025)
+        r68b_hold.set()
+
+    evs_r68b, ws_r68b, _hl68b, _um68b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c, w, hl,
+            hold_sub_sym=("frxUSDJPY" if c == 3 else None),
+            hold_sub_ev=(r68b_hold if c == 3 else None),
+            sub_held_ev=(r68b_entered if c == 3 else None),
+        ),
+        _driver_r68b,
+        max_life_s=0.18,
+        stagger_s=0.09,
+        shadow_backoff_s=0.02,
+        duration_s=2.0,
+    )
+    assert r68b_entered.is_set(), "R68b hung shadow never entered!"
+    assert any(
+        e.get("event") == "public_tick_slot_rolled_over" and e.get("reason") == "hard_max_lifetime_exceeded"
+        for e in evs_r68b
+    ), f"R68b hung shadow exempted over-age survivor past abs_hard_max_life_s: {evs_r68b}"
+    assert ws_r68b[2].closed, "R68b hung shadow WS was not cancelled/closed!"
+    assert all(w.closed for w in ws_r68b)
+
+    # Regression R69 (Pass-11 Blocking #6): Feed admitted ready at close+1.3s, leading Slot 0 drops during reconcile,
+    # and lagging Slot 1 catches up at close+4.65s BEFORE reconcile returns -> MUST NOT score!
+    r69_hook_fired = [False]
+
+    async def _r69_reconcile_hook(wall_r: list[float], ws_r: list[_DualPubWS]) -> None:
+        if wall_r[0] >= float(base_mon + 61.0) and not r69_hook_fired[0] and len(ws_r) >= 2:
+            r69_hook_fired[0] = True
+            ws_r[0].force_drop()
+            await ws_r[1].push_tick("frxUSDJPY", base_mon + 59, 155.7, advance_wall=False)
+            wall_r[0] = float(base_mon + 64.65)
+            await asyncio.sleep(0.03)
+
+    async def _driver_r69(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.7)
+        await asyncio.sleep(0.05)
+        wall[0] = float(base_mon + 61.3)
+        for _ in range(80):
+            if r69_hook_fired[0]:
+                break
+            await asyncio.sleep(0.015)
+        assert r69_hook_fired[0], "R69 reconcile hook never fired!"
+        await asyncio.sleep(0.15)
+
+    evs_r69, ws_r69, _hl69, _um69 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r69,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+        reconcile_hook=_r69_reconcile_hook,
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r69), f"R69 scored catch-up completed at close+4.65s during reconcile: {evs_r69}"
+    assert all(w.closed for w in ws_r69)
+
+    # Regression R64c (Pass-12 Blocking #1): Warmup receiving pre-ACK E:156 followed by older ACK E:155 MUST fail closed!
+    async def _driver_r64c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], _ld: Path) -> None:
+        for _ in range(150):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r64c, ws_r64c, _hl64c, _um64c = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            pre_ack_ticks=({"frxUSDJPY": [(base_mon, 156.0)]} if c == 1 else None),
+            initial_quote_override=({"frxUSDJPY": (base_mon, 155.0)} if c == 1 else None),
+        ),
+        _driver_r64c,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=1.5,
+        expect_error=True,
+        expect_error_substr="ambiguous_pre_ack_quote",
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r64c)
+    assert all(w.closed for w in ws_r64c)
+
+    # Regression R65b (Pass-12 Blocking #2): Late abandoned ACK arriving AFTER Subscribe B already bound same reused ID
+    # MUST invalidate B, remove it from _subs, and prevent subsequent frames from routing to B!
+    async def _run_r65b_late_abandoned_ack_post_bind_collision() -> None:
+        class _R65bWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+                self.abandoned_rid: int | None = None
+                self.forgets: list[str] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+                    return
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 1:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65b-reuse"},
+                            "tick": {"epoch": 1700000001, "quote": 155.0},
+                        }))
+                    elif self.sub_calls == 2:
+                        self.abandoned_rid = rid
+                    elif self.sub_calls == 3:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65b-reuse"},
+                            "tick": {"epoch": 1700000010, "quote": 155.2},
+                        }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r65b = _R65bWS()
+        c_r65b = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r65b, reconnect_max_attempts=0
+        )
+        await c_r65b.connect()
+        try:
+            s1 = await c_r65b.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_r65b.clear_optional_market_closed_subscription(s1)
+            sub_a_to = False
+            try:
+                await asyncio.wait_for(c_r65b.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}), timeout=0.08)
+            except (asyncio.TimeoutError, _ex_d.DerivAPIError):
+                sub_a_to = True
+            assert sub_a_to
+            await asyncio.sleep(0.01)
+            sub_b = await c_r65b.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            while not sub_b.queue.empty():
+                sub_b.queue.get_nowait()
+            # Now deliver A's late abandoned ACK for the SAME sub_id AFTER B bound, followed by another stream frame!
+            assert ws_r65b.abandoned_rid is not None
+            await ws_r65b.q.put(_json_d.dumps({
+                "req_id": ws_r65b.abandoned_rid,
+                "subscription": {"id": "sub-r65b-reuse"},
+                "tick": {"epoch": 1700000005, "quote": 155.1},
+            }))
+            await ws_r65b.q.put(_json_d.dumps({
+                "subscription": {"id": "sub-r65b-reuse"},
+                "tick": {"epoch": 1700000020, "quote": 155.3},
+            }))
+            await asyncio.sleep(0.05)
+            assert not sub_b.active, "R65b collided sub_b remained active!"
+            assert "sub-r65b-reuse" not in c_r65b._subs, "R65b collided sub_id remained in _subs!"
+            assert sub_b.overflow >= 1, f"R65b did not record overflow on collision: {sub_b.overflow}"
+            assert sub_b.error is not None and "ambiguous_abandoned_ack_sub_id_collision" in sub_b.error, f"R65b missing error: {sub_b.error}"
+            assert sub_b.queue.empty(), "R65b routed post-collision frame to invalidated sub_b!"
+        finally:
+            await c_r65b.close()
+
+    asyncio.run(_run_r65b_late_abandoned_ack_post_bind_collision())
+
+    # Regression R67c (Pass-12 Blocking #4): Caller cancelling in-flight unsubscribe() MUST synchronously retire the WS generation
+    # before releasing _sub_lifecycle_lock so a replacement subscribe() cannot send on the uncertain generation!
+    async def _run_r67c_cancelled_unsubscribe_retires_generation() -> None:
+        forget_sent_67c = asyncio.Event()
+
+        class _R67cWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": f"sub-r67c-{self.sub_calls}"},
+                        "tick": {"epoch": 1700000000 + self.sub_calls, "quote": 155.0},
+                    }))
+                    return
+                if "forget" in req:
+                    forget_sent_67c.set()
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_r67c = _R67cWS()
+        c_r67c = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_r67c, reconnect_max_attempts=0
+        )
+        await c_r67c.connect()
+        try:
+            s1 = await c_r67c.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            gen_before = c_r67c.generation
+            unsub_t = asyncio.create_task(c_r67c.unsubscribe(s1))
+            await asyncio.wait_for(forget_sent_67c.wait(), timeout=1.0)
+            unsub_t.cancel()
+            got_cancel = False
+            try:
+                await unsub_t
+            except asyncio.CancelledError:
+                got_cancel = True
+            assert got_cancel, "R67c unsubscribe did not propagate CancelledError!"
+            assert c_r67c._retired_ws is ws_r67c, "R67c cancelled unsubscribe did not synchronously mark WS retired!"
+            assert not c_r67c.is_connected(), "R67c cancelled unsubscribe left client connected!"
+            assert ws_r67c.closed, "R67c cancelled unsubscribe did not close WS!"
+            # Replacement subscribe on the retired generation MUST fail (never send on uncertain generation)!
+            sub_refused = False
+            try:
+                await c_r67c.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}, expected_generation=gen_before)
+            except (_ex_d.DerivAPIError, _ex_d.ExecutorError):
+                sub_refused = True
+            assert sub_refused, "R67c replacement subscribe succeeded on retired generation!"
+            assert ws_r67c.sub_calls == 1, f"R67c replacement subscribe sent on retired socket: sub_calls={ws_r67c.sub_calls}"
+        finally:
+            await c_r67c.close()
+
+    asyncio.run(_run_r67c_cancelled_unsubscribe_retires_generation())
+
+    # Regression R69b (Pass-12 Blocking #5): First scoring attempt starts at close+4.6s with ready leader + lagging survivor;
+    # reconcile queues a malformed leader tick AND survivor catch-up tick -> _drain_live_slots() retires leader, detects unready
+    # transition before survivor ingests catch-up, and rejects scoring!
+    r69b_hook_fired = [False]
+
+    async def _r69b_reconcile_hook(wall_r: list[float], ws_r: list[_DualPubWS]) -> None:
+        if wall_r[0] >= float(base_mon + 64.0) and not r69b_hook_fired[0] and len(ws_r) >= 2:
+            r69b_hook_fired[0] = True
+            await ws_r[0].push_tick("frxUSDJPY", base_mon + 59, None, advance_wall=False)
+            await ws_r[1].push_tick("frxUSDJPY", base_mon + 59, 155.7, advance_wall=False)
+            wall_r[0] = float(base_mon + 64.65)
+            await asyncio.sleep(0.03)
+
+    async def _driver_r69b(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_tick("frxUSDJPY", base_mon + 59, 155.7)
+        await asyncio.sleep(0.05)
+        # First scoring attempt begins already at close+4.6s!
+        wall[0] = float(base_mon + 64.6)
+        for _ in range(80):
+            if r69b_hook_fired[0]:
+                break
+            await asyncio.sleep(0.015)
+        assert r69b_hook_fired[0], "R69b reconcile hook never fired!"
+        await asyncio.sleep(0.15)
+
+    evs_r69b, ws_r69b, _hl69b, _um69b = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r69b,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.0,
+        reconcile_hook=_r69b_reconcile_hook,
+    )
+    assert any(e.get("event") == "public_tick_slot_dropped" and "drain_error" in str(e.get("reason", "")) for e in evs_r69b), f"R69b malformed leader was not dropped on drain: {evs_r69b}"
+    assert not any(e.get("event") == "book_scored" for e in evs_r69b), f"R69b scored late catch-up at close+4.65s after malformed leader drop: {evs_r69b}"
+    assert all(w.closed for w in ws_r69b)
+
+    # Regression R64d (Pass-13 Blocking #1): Retrograde pre-ACK tick [(E, 156), (E-1, 154)] followed by ACK (E, 155)
+    # MUST still fail closed with ambiguous_pre_ack_quote (never rewind E to 155)!
+    evs_r64d, ws_r64d, _hl64d, _um64d = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            pre_ack_ticks=({"frxUSDJPY": [(base_mon, 156.0), (base_mon - 1, 154.0)]} if c == 1 else None),
+            initial_quote_override=({"frxUSDJPY": (base_mon, 155.0)} if c == 1 else None),
+        ),
+        _driver_r64c,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=1.5,
+        expect_error=True,
+        expect_error_substr="ambiguous_pre_ack_quote",
+    )
+    assert not any(e.get("event") == "book_scored" for e in evs_r64d)
+    assert all(w.closed for w in ws_r64d)
+
+    # Regression R65c (Pass-13 Blocking #2):
+    # (a) Correlated ACK claiming an already-active ID MUST fail closed on BOTH owners and remove both from _subs/_registry!
+    # (b) Late abandoned ACK arriving after provisional bind BEFORE subscribe() resumes MUST reject subscribe() and leave _registry empty!
+    async def _run_r65c_active_id_collision_and_pre_resume_abandoned_ack() -> None:
+        # (a) Duplicate active ID on correlated ACK
+        class _R65cActiveWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "forget" in req:
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+                    return
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r65c-active"},
+                        "tick": {"epoch": 1700000000 + self.sub_calls, "quote": 155.0},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_65ca = _R65cActiveWS()
+        c_65ca = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_65ca, reconnect_max_attempts=0
+        )
+        await c_65ca.connect()
+        try:
+            s1 = await c_65ca.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            while not s1.queue.empty():
+                s1.queue.get_nowait()
+            got_dup_err = False
+            try:
+                await c_65ca.subscribe({"ticks": "frxEURUSD", "subscribe": 1})
+            except _ex_d.DerivAPIError as exc_dup:
+                got_dup_err = "ambiguous_duplicate_active_sub_id" in str(exc_dup)
+            assert got_dup_err, "R65c(a) duplicate active ID subscribe did not raise DerivAPIError!"
+            assert not s1.active, "R65c(a) previous owner s1 remained active!"
+            assert "sub-r65c-active" not in c_65ca._subs, "R65c(a) collided ID remained in _subs!"
+            assert not c_65ca._registry, f"R65c(a) collided subs remained in _registry: {c_65ca._registry}"
+            await ws_65ca.q.put(_json_d.dumps({
+                "subscription": {"id": "sub-r65c-active"},
+                "tick": {"epoch": 1700000099, "quote": 156.0},
+            }))
+            await asyncio.sleep(0.03)
+            assert s1.queue.empty(), "R65c(a) routed post-collision frame to invalidated s1!"
+        finally:
+            await c_65ca.close()
+
+        # (b) Late abandoned ACK queued IMMEDIATELY after B's ACK (before subscribe() resumes from await!)
+        class _R65cPreResumeWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.sub_calls = 0
+                self.abandoned_rid: int | None = None
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "forget" in req:
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+                    return
+                if "ticks" in req:
+                    self.sub_calls += 1
+                    if self.sub_calls == 1:
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65c-preresume"},
+                            "tick": {"epoch": 1700000001, "quote": 155.0},
+                        }))
+                    elif self.sub_calls == 2:
+                        self.abandoned_rid = rid
+                    elif self.sub_calls == 3:
+                        assert self.abandoned_rid is not None
+                        # Put B's ACK FIRST, followed IMMEDIATELY by A's late abandoned ACK before B's subscribe() coroutine resumes!
+                        await self.q.put(_json_d.dumps({
+                            "req_id": rid,
+                            "subscription": {"id": "sub-r65c-preresume"},
+                            "tick": {"epoch": 1700000010, "quote": 155.2},
+                        }))
+                        await self.q.put(_json_d.dumps({
+                            "req_id": self.abandoned_rid,
+                            "subscription": {"id": "sub-r65c-preresume"},
+                            "tick": {"epoch": 1700000005, "quote": 155.1},
+                        }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_65cb = _R65cPreResumeWS()
+        c_65cb = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_65cb, reconnect_max_attempts=0
+        )
+        await c_65cb.connect()
+        try:
+            s1 = await c_65cb.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            c_65cb.clear_optional_market_closed_subscription(s1)
+            try:
+                await asyncio.wait_for(c_65cb.subscribe({"ticks": "frxAUDNZD", "subscribe": 1}), timeout=0.08)
+            except (asyncio.TimeoutError, _ex_d.DerivAPIError):
+                pass
+            await asyncio.sleep(0.01)
+            got_col_err = False
+            try:
+                await c_65cb.subscribe({"ticks": "frxAUDNZD", "subscribe": 1})
+            except _ex_d.DerivAPIError as exc_col:
+                got_col_err = "ambiguous_abandoned_ack_sub_id_collision" in str(exc_col)
+            assert got_col_err, "R65c(b) pre-resume abandoned ACK collision did not reject subscribe()!"
+            assert not c_65cb._registry, f"R65c(b) added invalidated sub back to _registry: {c_65cb._registry}"
+            assert "sub-r65c-preresume" not in c_65cb._subs, "R65c(b) left collided ID in _subs!"
+        finally:
+            await c_65cb.close()
+
+    asyncio.run(_run_r65c_active_id_collision_and_pre_resume_abandoned_ack())
+
+    # Regression R64e (Pass-14 Non-blocking): Optional reprobe receiving retrograde pre-ACK [(ep, 1.15), (ep-1, 1.12)]
+    # followed by older ACK (ep, 1.13) MUST fail closed (ambiguous_pre_ack_quote) without reopening AUDNZD!
+    async def _driver_r64e(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("optional_pair_market_closed" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        wall[0] = float(base_mon + 400)
+        for _ in range(100):
+            if any("ambiguous_pre_ack_quote" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r64e, ws_r64e, _hl64e, _um64e = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c >= 3),
+            close_audnzd_on_hist=(c == 2),
+            reprobe_pre_ack_ticks=({"frxAUDNZD": [(base_mon + 400, 1.15), (base_mon + 399, 1.12)]} if c == 1 else None),
+            reprobe_ack_override=({"frxAUDNZD": (base_mon + 400, 1.13)} if c == 1 else None),
+        ),
+        _driver_r64e,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=2.5,
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_dropped" and "ambiguous_pre_ack_quote" in str(e.get("reason", ""))
+        for e in evs_r64e
+    ), f"R64e optional reprobe retrograde pre-ACK did not fail closed: {evs_r64e}"
+    assert not any(e.get("event") == "optional_pair_reopened" for e in evs_r64e), f"R64e reopened AUDNZD with ambiguous ACK: {evs_r64e}"
+    assert all(w.closed for w in ws_r64e)
+
+    # Regression R65d (Pass-14 Blocking #1): Pre-ACK tick misrouted onto an active core pair's sub_id (wrong or missing tick.symbol)
+    # MUST immediately invalidate the subscription / drop the slot and NEVER reach scoring!
+    async def _run_r65d_misrouted_symbol_on_active_sub() -> None:
+        class _R65dWS:
+            def __init__(self) -> None:
+                self.q: asyncio.Queue[str] = asyncio.Queue()
+                self.closed = False
+                self.forgets: list[str] = []
+
+            async def send(self, text: str) -> None:
+                req = _json_d.loads(text)
+                rid = req["req_id"]
+                if "forget" in req:
+                    self.forgets.append(str(req["forget"]))
+                    await self.q.put(_json_d.dumps({"req_id": rid, "forget": 1}))
+                    return
+                if "ticks" in req:
+                    await self.q.put(_json_d.dumps({
+                        "req_id": rid,
+                        "subscription": {"id": "sub-r65d-usdjpy"},
+                        "tick": {"epoch": 1700000001, "quote": 155.0, "symbol": "frxUSDJPY"},
+                    }))
+
+            async def recv(self) -> str:
+                if self.closed:
+                    raise _wse_d.ConnectionClosedError(None, None)
+                return await self.q.get()
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                self.closed = True
+                self.q.put_nowait("")
+
+        ws_65d = _R65dWS()
+        c_65d = _ex_d.SotaDerivAsyncClient(
+            _ex_d.PUBLIC_WS_URL, allow_buy=False, ws_opener=lambda _u: ws_65d, reconnect_max_attempts=0
+        )
+        await c_65d.connect()
+        try:
+            sub_u = await c_65d.subscribe({"ticks": "frxUSDJPY", "subscribe": 1})
+            while not sub_u.queue.empty():
+                sub_u.queue.get_nowait()
+            # Deliver a pre-ACK tick carrying frxAUDNZD onto active frxUSDJPY sub_id BEFORE any colliding ACK!
+            await ws_65d.q.put(_json_d.dumps({
+                "subscription": {"id": "sub-r65d-usdjpy"},
+                "tick": {"epoch": 1700000002, "quote": 1.09, "symbol": "frxAUDNZD"},
+            }))
+            await asyncio.sleep(0.05)
+            assert not sub_u.active, "R65d mismatched-symbol tick left active USDJPY sub alive!"
+            assert "sub-r65d-usdjpy" not in c_65d._subs, "R65d mismatched-symbol sub_id stayed in _subs!"
+            assert "sub-r65d-usdjpy" in c_65d._retired_sub_ids, "R65d did not retire mismatched-symbol sub_id!"
+            assert ws_65d.forgets == ["sub-r65d-usdjpy"], f"R65d did not send wire forget for mismatched sub_id: {ws_65d.forgets}"
+            assert sub_u.error is not None and "ambiguous_symbol_mismatch_on_sub_id" in sub_u.error, f"R65d missing error: {sub_u.error}"
+            assert sub_u.queue.empty(), "R65d delivered wrong-symbol quote into USDJPY queue!"
+        finally:
+            await c_65d.close()
+
+    asyncio.run(_run_r65d_misrouted_symbol_on_active_sub())
+
+    # End-to-end R65d(b): Missing tick.symbol on Slot 1 USDJPY stream MUST drop Slot 1 on drain (never score bad quote)!
+    async def _driver_r65db(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        sid_u1 = ws_all[1].sub_ids["frxUSDJPY"]
+        await ws_all[1].inbox.put(_json_d.dumps({"subscription": {"id": sid_u1}, "tick": {"epoch": base_mon + 2, "quote": 1.09}}))
+        for _ in range(80):
+            if any("mismatched or missing public tick symbol" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_r65db, ws_r65db, _hl65db, _um65db = _run_dual_scenario(
+        base_mon, lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)), _driver_r65db, max_life_s=10.0, stagger_s=5.0, duration_s=2.0
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_dropped" and "mismatched or missing public tick symbol" in str(e.get("reason", ""))
+        for e in evs_r65db
+    ), f"R65d(b) missing tick.symbol did not drop Slot 1: {evs_r65db}"
+    assert all(w.closed for w in ws_r65db)
+
+    # Regression R66a (Pass-21 fail-closed MAX_SAME_SECOND_QUOTES = 4096 across live single-slot, dual-slot & peer replay):
+    # (1) Sole live slot: 4,096 quotes at E succeed (zero eviction); tick #4,097 fails closed BEFORE mutating tick_buf!
+    r66a1_e = base_mon + 43
+
+    async def _driver_r66a1(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        ws_all[1].force_drop()
+        for _ in range(80):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        for q_i in range(2050):
+            await ws_all[0].push_tick("frxUSDJPY", r66a1_e, 150.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.05)
+        for q_i in range(2050, 4096):
+            await ws_all[0].push_tick("frxUSDJPY", r66a1_e, 150.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done(), "R66a(1) falsely failed on exact 4,096 same-second quotes!"
+        # Tick #4,097 MUST fail closed with excessive_same_second_ticks!
+        await ws_all[0].push_tick("frxUSDJPY", r66a1_e, 199.0)
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    _evs_66a1, ws_66a1, _hl66a1, um_66a1 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r66a1,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.0,
+        expect_error=True,
+        expect_error_substr="excessive_same_second_ticks",
+    )
+    assert um_66a1.get(r66a1_e) != 199.0, f"R66a(1) persisted rejected tick #4,097: {um_66a1.get(r66a1_e)}"
+    assert all(w.closed for w in ws_66a1 if not w.fail_connect)
+
+    # (2) Dual live slots: Peer replaying ALL 4,096 matching quotes against owner succeeds without false cap trip;
+    # tick #4,097 from Slot 1 drops ONLY Slot 1 while Slot 0 stays healthy and preserves close 151.0!
+    r66a2_e = base_mon + 44
+
+    async def _driver_r66a2(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        for q_i in range(2050):
+            px_q = 150.0 + float(q_i) * 0.001
+            await ws_all[0].push_tick("frxUSDJPY", r66a2_e, px_q)
+        await asyncio.sleep(0.05)
+        for q_i in range(2050, 4095):
+            px_q = 150.0 + float(q_i) * 0.001
+            await ws_all[0].push_tick("frxUSDJPY", r66a2_e, px_q)
+        await ws_all[0].push_tick("frxUSDJPY", r66a2_e, 151.0)
+        await asyncio.sleep(0.05)
+        # Peer replays ALL 4,096 matching quotes across two batches -> MUST stay live (zero false cap trip)!
+        for q_i in range(2050):
+            await ws_all[1].push_tick("frxUSDJPY", r66a2_e, 150.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.05)
+        for q_i in range(2050, 4095):
+            await ws_all[1].push_tick("frxUSDJPY", r66a2_e, 150.0 + float(q_i) * 0.001)
+        await ws_all[1].push_tick("frxUSDJPY", r66a2_e, 151.0)
+        await asyncio.sleep(0.05)
+        assert not ws_all[1].closed, "R66a(2) falsely dropped peer replaying 4,096 matching quotes!"
+        # Tick #4,097 on Slot 1 MUST drop ONLY Slot 1 (drain_error:excessive_same_second_ticks) while Slot 0 stays healthy!
+        await ws_all[1].push_tick("frxUSDJPY", r66a2_e, 199.0)
+        for _ in range(80):
+            if any("excessive_same_second_ticks" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        assert not ws_all[0].closed, "R66a(2) dropped healthy Slot 0 when peer Slot 1 flooded tick #4,097!"
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_66a2, ws_66a2, _hl66a2, um_66a2 = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(c, w, hl, fail_connect=(c >= 3)),
+        _driver_r66a2,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.5,
+    )
+    assert any(
+        e.get("event") == "public_tick_slot_dropped" and "excessive_same_second_ticks" in str(e.get("reason", ""))
+        for e in evs_66a2
+    ), f"R66a(2) did not drop flooding Slot 1: {evs_66a2}"
+    assert um_66a2.get(r66a2_e) == 151.0, f"R66a(2) flooding peer mutated close: got {um_66a2.get(r66a2_e)}"
+    assert all(w.closed for w in ws_66a2 if not w.fail_connect)
+
+    # Regression R66b (Pass-20 Blocking #2 + Pass-21 parity): Warmup AND optional reprobe preserve >256 staged live quotes
+    # (zero 1-quote or 256-quote truncation!) AND enforce the exact same 4,096 same-second fail-closed cap before committing!
+    # (1) Warmup stages 300 live quotes at base_mon (1 ACK + 299 post-ACK); post-warmup 3,796 more ticks succeed (=4,096),
+    # and tick #4,097 fails closed with excessive_same_second_ticks (proving all 300 warmup quotes were preserved)!
+    r66b1_hold = asyncio.Event()
+    r66b1_ent = asyncio.Event()
+
+    async def _driver_r66b1(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        await asyncio.wait_for(r66b1_ent.wait(), timeout=2.5)
+        for q_i in range(299):
+            await ws_all[0].push_tick("frxUSDJPY", base_mon, 160.0 + float(q_i) * 0.001)
+        r66b1_hold.set()
+        for _ in range(120):
+            if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        ws_all[1].force_drop()
+        for _ in range(80):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        # 300 staged + 1,898 + 1,898 = 4,096 -> MUST succeed!
+        for q_i in range(1898):
+            await ws_all[0].push_tick("frxUSDJPY", base_mon, 161.0 + float(q_i) * 0.0001)
+        await asyncio.sleep(0.05)
+        for q_i in range(1898, 3796):
+            await ws_all[0].push_tick("frxUSDJPY", base_mon, 161.0 + float(q_i) * 0.0001)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done(), "R66b(1) failed prematurely before tick #4,097!"
+        # Tick #4,097 MUST fail closed (would NOT trip if warmup had collapsed 300 quotes to 1)!
+        await ws_all[0].push_tick("frxUSDJPY", base_mon, 199.0)
+        for _ in range(100):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    try:
+        _evs_66b1, ws_66b1, _hl66b1, _um66b1 = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _DualPubWS(
+                c,
+                w,
+                hl,
+                fail_connect=(c >= 3),
+                hold_hist_ev=(r66b1_hold if c == 1 else None),
+                hist_entered_ev=(r66b1_ent if c == 1 else None),
+            ),
+            _driver_r66b1,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=4.5,
+            expect_error=True,
+            expect_error_substr="excessive_same_second_ticks",
+        )
+        assert all(w.closed for w in ws_66b1 if not w.fail_connect)
+    finally:
+        r66b1_hold.set()
+
+    # (2) Optional AUDNZD reprobe stages 300 live quotes (>256!) at base_mon+400 (1 ACK + 299 post-ACK);
+    # post-reopen 3,796 more ticks succeed (=4,096), and tick #4,097 fails closed (proving NO 256-quote truncation)!
+    r66b2_e = base_mon + 400
+    r66b2_hold = asyncio.Event()
+    r66b2_hold.set()
+    r66b2_ent = asyncio.Event()
+
+    async def _driver_r66b2(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+            await asyncio.sleep(0.015)
+        ws_all[1].force_drop()
+        for _ in range(80):
+            if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("optional_pair_market_closed" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.015)
+        r66b2_hold.clear()
+        r66b2_ent.clear()
+        wall[0] = float(r66b2_e)
+        await asyncio.wait_for(r66b2_ent.wait(), timeout=2.5)
+        for q_i in range(299):
+            await ws_all[0].push_tick("frxAUDNZD", r66b2_e, 1.20 + float(q_i) * 1e-4)
+        r66b2_hold.set()
+        for _ in range(120):
+            if any("optional_pair_reopened" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        # 300 staged + 1,898 + 1,898 = 4,096 -> MUST succeed!
+        for q_i in range(1898):
+            await ws_all[0].push_tick("frxAUDNZD", r66b2_e, 1.25 + float(q_i) * 1e-5)
+        await asyncio.sleep(0.05)
+        for q_i in range(1898, 3796):
+            await ws_all[0].push_tick("frxAUDNZD", r66b2_e, 1.25 + float(q_i) * 1e-5)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done(), "R66b(2) failed prematurely before tick #4,097!"
+        # Tick #4,097 MUST fail closed (would NOT trip if optional reprobe had sliced [-256:]!)
+        await ws_all[0].push_tick("frxAUDNZD", r66b2_e, 1.99)
+        for _ in range(100):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    try:
+        evs_66b2, ws_66b2, _hl66b2, _um66b2 = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _DualPubWS(
+                c,
+                w,
+                hl,
+                fail_connect=(c >= 3),
+                hold_hist_ev=(r66b2_hold if c == 1 else None),
+                hist_entered_ev=(r66b2_ent if c == 1 else None),
+            ),
+            _driver_r66b2,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=5.0,
+            expect_error=True,
+            expect_error_substr="excessive_same_second_ticks",
+        )
+        assert any(e.get("event") == "optional_pair_reopened" for e in evs_66b2)
+        assert all(w.closed for w in ws_66b2 if not w.fail_connect)
+    finally:
+        r66b2_hold.set()
+
+    # (3) Warmup staging 4,097 quotes at one second across two drained rounds (100 pre-ACK + matching ACK + 3,997 post-ACK)
+    # MUST fail closed BEFORE mutating tick_buf or persisted parquet!
+    r66b3_hold = asyncio.Event()
+    r66b3_ent = asyncio.Event()
+    r66b3_pre = [(base_mon, 150.0 + float(q_i) * 0.001) for q_i in range(100)]
+    r66b3_pre_disk: list[dict[int, float]] = []
+
+    async def _driver_r66b3(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        try:
+            await asyncio.wait_for(r66b3_ent.wait(), timeout=2.5)
+            pq_66b3 = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "USDJPY_ticks.parquet"
+            t_pre_66b3 = _pq_d.read_table(pq_66b3)
+            r66b3_pre_disk.append(dict(zip(t_pre_66b3["epoch"].to_pylist(), t_pre_66b3["price"].to_pylist())))
+            for q_i in range(100, 4096):
+                await ws_all[0].push_tick("frxUSDJPY", base_mon, 150.0 + float(q_i) * 0.001)
+            await ws_all[0].push_tick("frxUSDJPY", base_mon, 199.0)
+            r66b3_hold.set()
+            for _ in range(100):
+                if loop_t.done():
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            r66b3_hold.set()
+
+    try:
+        _evs_66b3, _ws_66b3, _hl66b3, um_66b3 = _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _DualPubWS(
+                c,
+                w,
+                hl,
+                fail_connect=(c >= 2),
+                pre_ack_ticks=({"frxUSDJPY": r66b3_pre} if c == 1 else None),
+                initial_quote_override=({"frxUSDJPY": (base_mon, 150.0 + 99 * 0.001)} if c == 1 else None),
+                hold_hist_ev=(r66b3_hold if c == 1 else None),
+                hist_entered_ev=(r66b3_ent if c == 1 else None),
+            ),
+            _driver_r66b3,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=4.0,
+            expect_error=True,
+            expect_error_substr="excessive_same_second_ticks",
+        )
+        assert r66b3_pre_disk and um_66b3 == r66b3_pre_disk[0], (
+            f"R66b(3) mutated persisted parquet before rejecting 4,097 warmup quotes: {um_66b3.get(base_mon)}"
+        )
+    finally:
+        r66b3_hold.set()
+
+    # Regression R66c (Pass-21): Shadow arriving FIRST at a new second E with conflicting pre-ACK vs subscribe ACK
+    # MUST be rejected BEFORE adoption with ambiguous_pre_ack_quote (never mutating tick_buf or harming Slot 0)!
+    r66c_e = base_mon + 2
+
+    async def _driver_r66c(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if any("ambiguous_pre_ack_quote" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+        await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+        for _ in range(80):
+            if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                break
+            await asyncio.sleep(0.02)
+
+    evs_66c, ws_66c, _hl66c, um_66c = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c >= 3),
+            pre_ack_ticks=({"frxUSDJPY": [(r66c_e, 156.0)]} if c == 2 else None),
+            initial_quote_override=({"frxUSDJPY": (r66c_e, 155.0)} if c == 2 else None),
+        ),
+        _driver_r66c,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=3.0,
+    )
+    assert any(
+        e.get("event") == "public_tick_shadow_dial_failed" and "ambiguous_pre_ack_quote" in str(e.get("error", ""))
+        for e in evs_66c
+    ), f"R66c self-owned ambiguous shadow pre-ACK/ACK was not rejected: {evs_66c}"
+    assert r66c_e not in um_66c, f"R66c rejected shadow committed {r66c_e} to tick_buf: {um_66c.get(r66c_e)}"
+    assert all(w.closed for w in ws_66c if not w.fail_connect)
+
+    # Regression R66d (Pass-21 Blocking #1 + Pass-22/23 Non-blocking #1): Owner commits 4,096 quotes at E and advances to E+1;
+    # shadow gated BEFORE USDJPY subscribed_mono is captured (held on earlier pair frxEURUSD) then released strictly AFTER
+    # owner's USDJPY queue has drained E+1 -> MUST adopt cleanly and retain exact close!
+    r66d_e = base_mon + 3
+    r66d_hold_sh = asyncio.Event()
+    r66d_held_sh = asyncio.Event()
+    r66d_clis: list[Any] = []
+
+    async def _driver_r66d(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        try:
+            await asyncio.wait_for(r66d_held_sh.wait(), timeout=2.5)
+            for q_i in range(2050):
+                await ws_all[0].push_tick("frxUSDJPY", r66d_e, 150.0 + float(q_i) * 0.001)
+            await _wait_owner_drained_usdjpy(ws_all[0], r66d_clis)
+            for q_i in range(2050, 4096):
+                await ws_all[0].push_tick("frxUSDJPY", r66d_e, 150.0 + float(q_i) * 0.001)
+            await ws_all[0].push_tick("frxUSDJPY", r66d_e + 1, 156.0)
+            await _wait_owner_drained_usdjpy(ws_all[0], r66d_clis)
+            # Release shadow ONLY AFTER owner's 4,096 commits at r66d_e and advance to r66d_e+1 are confirmed drained,
+            # guaranteeing shadow's USDJPY subscribed_mono > owner's commit_ms[-1] at r66d_e!
+            r66d_hold_sh.set()
+            for _ in range(120):
+                if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+            await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+            for _ in range(80):
+                if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            r66d_hold_sh.set()
+
+    evs_66d, ws_66d, _hl66d, um_66d = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c >= 3),
+            hold_sub_sym=("frxEURUSD" if c == 2 else None),
+            hold_sub_ev=(r66d_hold_sh if c == 2 else None),
+            sub_held_ev=(r66d_held_sh if c == 2 else None),
+            pre_ack_ticks=({"frxUSDJPY": [(r66d_e, 199.0)]} if c == 2 else None),
+            initial_quote_override=({"frxUSDJPY": (r66d_e + 1, 156.0)} if c == 2 else None),
+        ),
+        _driver_r66d,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.5,
+        pub_clients_out=r66d_clis,
+    )
+    assert any(e.get("event") == "public_tick_slot_ready" for e in evs_66d), f"R66d healthy shadow falsely rejected: {evs_66d}"
+    assert um_66d.get(r66d_e) == 150.0 + 4095 * 0.001, f"R66d did not retain exact close at E: {um_66d.get(r66d_e)}"
+    assert um_66d.get(r66d_e + 1) == 156.0
+    assert all(w.closed for w in ws_66d if not w.fail_connect)
+
+    # Regression R66e (Pass-21 Blocking #2): Optional AUDNZD reprobe staging E-1 (1.12) and E (1.13)
+    # MUST set pair_max_seen_epoch[AUDNZD] == E so a retrograde live tick (E-1, 1.99) cannot rewrite E-1!
+    r66e_e = base_mon + 400
+    r66e_hold = asyncio.Event()
+    r66e_hold.set()
+    r66e_ent = asyncio.Event()
+    r66e_an_prev = [None]
+
+    async def _driver_r66e(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        try:
+            for _ in range(100):
+                if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                    if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                await asyncio.sleep(0.015)
+            ws_all[1].force_drop()
+            for _ in range(80):
+                if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+            for _ in range(80):
+                if any("optional_pair_market_closed" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.015)
+            r66e_hold.clear()
+            r66e_ent.clear()
+            wall[0] = float(r66e_e)
+            await asyncio.wait_for(r66e_ent.wait(), timeout=2.5)
+            await ws_all[0].push_tick("frxAUDNZD", r66e_e - 1, 1.12)
+            await ws_all[0].push_tick("frxAUDNZD", r66e_e, 1.13)
+            r66e_hold.set()
+            for _ in range(120):
+                if any("optional_pair_reopened" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+            # First live tick after reopen is retrograde (E-1, 1.99) -> MUST be ignored!
+            await ws_all[0].push_tick("frxAUDNZD", r66e_e - 1, 1.99)
+            await asyncio.sleep(0.06)
+            await ws_all[0].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
+            for _ in range(80):
+                if any("market_closed_standby" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                    break
+                await asyncio.sleep(0.02)
+            pq_an_66e = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "AUDNZD_ticks.parquet"
+            t_an_66e = _pq_d.read_table(pq_an_66e)
+            r66e_an_prev[0] = dict(zip(t_an_66e["epoch"].to_pylist(), t_an_66e["price"].to_pylist())).get(r66e_e - 1)
+        finally:
+            r66e_hold.set()
+
+    evs_66e, ws_66e, _hl66e, _um66e = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c >= 3),
+            reprobe_ack_override=({"frxAUDNZD": (r66e_e - 1, 1.12)} if c == 1 else None),
+            hold_hist_ev=(r66e_hold if c == 1 else None),
+            hist_entered_ev=(r66e_ent if c == 1 else None),
+        ),
+        _driver_r66e,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.5,
+    )
+    assert any(e.get("event") == "optional_pair_reopened" for e in evs_66e)
+    assert r66e_an_prev[0] == 1.12, f"R66e retrograde post-reopen tick rewrote E-1 close: got {r66e_an_prev[0]}"
+    assert all(w.closed for w in ws_66e if not w.fail_connect)
+
+    # Regression R66f (Pass-21 Blocking #3): History-only maximum E+3 ahead of live E MUST NOT consume a live quote slot
+    # in recent_second_state -> live stream delivering all 4,096 quotes at E+3 succeeds, and quote #4,097 fails closed!
+    r66f_live_e = base_mon + 13
+    r66f_hist_e = base_mon + 16
+
+    async def _driver_r66f(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+        for _ in range(100):
+            if len(ws_all) >= 1 and len(ws_all[0].sub_ids) == n_all_pairs:
+                pq_66f = ld.parent.parent / "deriv_data" / "sota_ticks_1s" / "USDJPY_ticks.parquet"
+                if pq_66f.exists() and r66f_hist_e in set(_pq_d.read_table(pq_66f)["epoch"].to_pylist()):
+                    break
+            await asyncio.sleep(0.015)
+        # Deliver all 4,096 live quotes at history-only max r66f_hist_e -> MUST succeed (not reject quote #4,096)!
+        for q_i in range(2050):
+            await ws_all[0].push_tick("frxUSDJPY", r66f_hist_e, 155.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.05)
+        for q_i in range(2050, 4096):
+            await ws_all[0].push_tick("frxUSDJPY", r66f_hist_e, 155.0 + float(q_i) * 0.001)
+        await asyncio.sleep(0.05)
+        assert not loop_t.done(), "R66f history-only max consumed a live quote slot and rejected live quote #4,096!"
+        # Quote #4,097 MUST still fail closed!
+        await ws_all[0].push_tick("frxUSDJPY", r66f_hist_e, 199.0)
+        for _ in range(80):
+            if loop_t.done():
+                break
+            await asyncio.sleep(0.02)
+
+    _evs_66f, ws_66f, _hl66f, _um66f = _run_dual_scenario(
+        base_mon,
+        lambda c, w, hl: _DualPubWS(
+            c,
+            w,
+            hl,
+            fail_connect=(c >= 2),
+            history_cap_epoch=r66f_hist_e,
+            initial_quote_override=({"frxUSDJPY": (r66f_live_e, 154.0)} if c == 1 else None),
+        ),
+        _driver_r66f,
+        max_life_s=10.0,
+        stagger_s=5.0,
+        duration_s=4.5,
+        expect_error=True,
+        expect_error_substr="excessive_same_second_ticks",
+        public_tick_slots=1,
+        wall_start_offset_s=16.0,
+    )
+    assert all(w.closed for w in ws_66f if not w.fail_connect)
+
+    # Regression R66o (Pass-19 Blocking #4): Cancellation during teardown MUST NOT replace an active fatal failure
+    # across BOTH (a) inner loop finally closing_tasks AND (b) outer SotaDerivAsyncClient.__aexit__!
+    orig_grace_r66o = _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S
+    _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = 1.0  # type: ignore[misc]
+    arm_close_66o = [False]
+    close_entered_66o = asyncio.Event()
+    release_close_66o = asyncio.Event()
+
+    class _SlowCloseOnFailWS(_DualPubWS):
+        async def close(self, *a: Any, **kw: Any) -> None:
+            if self.conn_id == 1 and arm_close_66o[0]:
+                close_entered_66o.set()
+                await release_close_66o.wait()
+            await super().close(*a, **kw)
+
+    try:
+        r66o_close_seen = [False]
+        r66o_cancel_sent = [False]
+
+        async def _driver_r66o(loop_t: asyncio.Task[Any], wall: list[float], ws_all: list[_DualPubWS], _hl: list[Any], ld: Path) -> None:
+            try:
+                for _ in range(100):
+                    if len(ws_all) >= 2 and len(ws_all[1].sub_ids) == n_all_pairs:
+                        if any("public_tick_slot_ready" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                            break
+                    await asyncio.sleep(0.015)
+                ws_all[1].force_drop()
+                for _ in range(80):
+                    if any("public_tick_slot_dropped" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                    await asyncio.sleep(0.015)
+                await ws_all[0].push_error("frxAUDNZD", "MarketIsClosed", "This market is presently closed.")
+                for _ in range(80):
+                    if any("optional_pair_market_closed" in p.read_text(encoding="utf-8") for p in (ld / "sota_executor_demo").glob("*.jsonl")):
+                        break
+                    await asyncio.sleep(0.015)
+                arm_close_66o[0] = True
+                # Trigger AUDNZD reprobe with malformed history -> _fail_optional_reprobe_slot raises ExecutorError on sole Slot 0!
+                wall[0] = float(base_mon + 400)
+                await asyncio.wait_for(close_entered_66o.wait(), timeout=2.5)
+                r66o_close_seen[0] = True
+                loop_t.cancel()
+                r66o_cancel_sent[0] = True
+                await asyncio.sleep(0.03)
+            finally:
+                release_close_66o.set()
+
+        _run_dual_scenario(
+            base_mon,
+            lambda c, w, hl: _SlowCloseOnFailWS(c, w, hl, fail_connect=(c >= 3), malformed_audnzd_hist=(c == 1)),
+            _driver_r66o,
+            max_life_s=10.0,
+            stagger_s=5.0,
+            duration_s=5.0,
+            expect_error=True,
+            expect_error_substr="malformed_history",
+        )
+        assert r66o_close_seen[0] and r66o_cancel_sent[0], "R66o(a) did not exercise cancellation during close!"
+    finally:
+        release_close_66o.set()
+        _ex_d.PUBLIC_SLOT_PAIR_STALE_GRACE_S = orig_grace_r66o  # type: ignore[misc]
+
+    # R66o(b): Outer SotaDerivAsyncClient.__aexit__ preserves active non-CancelledError failure across close-time cancel
+    # AND still propagates CancelledError on normal exit!
+    async def _check_aexit_cancel_preservation() -> None:
+        for raise_fatal in (True, False):
+            cli_ax = _ex_d.SotaDerivAsyncClient("wss://example.invalid/ws")
+            entered_ax = asyncio.Event()
+            release_ax = asyncio.Event()
+            close_done_ax = [False]
+            orig_cl_ax = cli_ax.close
+
+            async def _noop_connect_ax() -> None:
+                return None
+
+            async def _slow_cl() -> None:
+                entered_ax.set()
+                await release_ax.wait()
+                await orig_cl_ax()
+                close_done_ax[0] = True
+
+            cli_ax.connect = _noop_connect_ax  # type: ignore[method-assign]
+            cli_ax.close = _slow_cl  # type: ignore[method-assign]
+
+            async def _body() -> None:
+                async with cli_ax:
+                    if raise_fatal:
+                        raise OSError("outer shutdown scrub failed")
+
+            t_ax = asyncio.create_task(_body())
+            await asyncio.wait_for(entered_ax.wait(), timeout=1.0)
+            t_ax.cancel()
+            await asyncio.sleep(0.01)
+            release_ax.set()
+            if raise_fatal:
+                try:
+                    await t_ax
+                    raise AssertionError("R66o(b) expected OSError to propagate")
+                except OSError as exc_ax:
+                    assert "outer shutdown scrub failed" in str(exc_ax)
+            else:
+                try:
+                    await t_ax
+                    raise AssertionError("R66o(b) expected CancelledError on normal exit")
+                except asyncio.CancelledError:
+                    pass
+            assert close_done_ax[0], "R66o(b) close did not finish cleanly!"
+
+    asyncio.run(_check_aexit_cancel_preservation())
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -12366,6 +17744,7 @@ def main() -> int:
         test_audnzd_5book_cutover_config_preflight_and_mvt,
         test_audnzd_5book_adversarial_hardening,
         test_app_ping_keepalive_and_bounded_outbound_log,
+        test_dual_redundant_public_tick_slots,
     ]
     for fn in tests:
         fn()
