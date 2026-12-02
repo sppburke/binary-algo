@@ -205,6 +205,28 @@ def read_tick_store_watermark(store_dir: Path) -> dict[str, Any]:
         return {}
 
 
+_TRANSIENT_HISTORY_ERROR_CODES = frozenset({"RateLimit", "RequestTimeout", "Busy", "Timeout"})
+
+
+def is_retryable_history_error(exc: BaseException) -> tuple[bool, bool]:
+    """Return (retryable, is_rate_limit) for transient ticks_history failures (disconnects take precedence)."""
+    if isinstance(exc, asyncio.TimeoutError):
+        return True, False
+    if isinstance(exc, DerivAPIError):
+        if type(exc.code) is str:
+            if exc.code in _TRANSIENT_HISTORY_ERROR_CODES:
+                return True, exc.code == "RateLimit"
+            return False, False
+        low = str(exc).lower()
+        if isinstance(exc.__cause__, OSError) or low.startswith(("connection lost", "websocket closed")):
+            return False, False
+        if "ratelimit" in low or "rate limit" in low:
+            return True, True
+        if "timeout" in low:
+            return True, False
+    return False, False
+
+
 class LiveTickBuffer:
     """In-memory + atomic-parquet 1-second mid-tick ring buffer with minute-boundary watermark."""
 
@@ -310,10 +332,10 @@ class LiveTickBuffer:
         *,
         request_spacing_s: float,
         history_request_fn: HistoryRequestFn | None = None,
+        retry_backoff_s: float | None = None,
     ) -> tuple[list[int], list[float]]:
         """Fetch one <=1000s window with explicit {start, end} via injected history_request_fn (spec §3.3)."""
         req_fn: Any = history_request_fn if history_request_fn is not None else client.request
-        backoff = 5.0
         for attempt in range(4):
             try:
                 payload = {
@@ -336,10 +358,13 @@ class LiveTickBuffer:
                 times = [t for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
                 prices = [p for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
                 return times, prices
-            except DerivAPIError as exc:
-                if (exc.code == "RateLimit" or "RateLimit" in str(exc)) and attempt < 3:
-                    await asyncio.sleep(backoff)
-                    backoff *= 2.0
+            except (DerivAPIError, asyncio.TimeoutError) as exc:
+                retryable, is_rl = is_retryable_history_error(exc)
+                if retryable and attempt < 3:
+                    base_b = float(retry_backoff_s) if retry_backoff_s is not None else (5.0 if is_rl else 2.0)
+                    delay = max(0.0, base_b) * (2**attempt)
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
                     continue
                 raise
         return [], []

@@ -94,6 +94,7 @@ from deriv_sota_tick_stream import (
     SotaFeatureError,
     build_pair_decision_snapshot,
     extract_decision_feature_row,
+    is_retryable_history_error,
     read_tick_store_watermark,
 )
 from sota_book_freeze import (
@@ -7303,15 +7304,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     )
 
                 def _is_retryable_optional_reprobe_error(exc: BaseException) -> bool:
-                    if isinstance(exc, asyncio.TimeoutError):
-                        return True
-                    if isinstance(exc, DerivAPIError):
-                        if type(exc.code) is str and exc.code in {"RateLimit", "RequestTimeout", "Busy", "Timeout"}:
-                            return True
-                        low = str(exc).lower()
-                        if "timeout" in low or "ratelimit" in low or "rate limit" in low:
-                            return True
-                    return False
+                    return is_retryable_history_error(exc)[0]
 
                 optional_pairs_set = {p for p in (tick_buf.pairs if tick_buf is not None else ()) if p not in MAJORS}
                 optional_closed_next_probe: dict[str, float] = {}
@@ -7526,7 +7519,16 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             return (None, None, None)
 
                         async def _validated_rp_hist_req(payload_h: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
-                            resp_h = await cli_rp.request_public_read(payload_h, timeout=timeout)
+                            if cli_rp.generation != gen_rp or not cli_rp.is_connected():
+                                raise DerivAPIError("connection lost during optional reprobe history")
+                            try:
+                                resp_h = await cli_rp.request_public_read(
+                                    payload_h, timeout=timeout, expected_generation=gen_rp
+                                )
+                            except ExecutorError as gen_exc:
+                                if str(gen_exc).startswith("stale transport generation "):
+                                    raise DerivAPIError("connection lost: generation rotated during optional reprobe") from None
+                                raise
                             _validate_raw_history_response(resp_h, p_rp)
                             return resp_h
 
@@ -7539,6 +7541,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     w_e_rp,
                                     request_spacing_s=HISTORY_REQUEST_SPACING_S,
                                     history_request_fn=_validated_rp_hist_req,
+                                    retry_backoff_s=(0.0 if HISTORY_REQUEST_SPACING_S <= 0.0 else None),
                                 )
                                 tw_v: list[int] = []
                                 pw_v: list[float] = []
@@ -7753,10 +7756,19 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             max_scan_floor = anchor_s - 5 * 86_400
 
                             async def _fetch_page(
-                                sym_f: str, w_s: int, w_e: int
-                            ) -> tuple[list[int], list[float], DerivAPIError | None, bool]:
+                                pair_f: str, sym_f: str, w_s: int, w_e: int
+                            ) -> tuple[list[int], list[float], DerivAPIError | None, list[str], bool]:
                                 async def _validated_pub_hist_req(payload_h: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
-                                    resp_h = await cand.request_public_read(payload_h, timeout=timeout)
+                                    if cand.generation != sub_gen or not cand.is_connected():
+                                        raise DerivAPIError("connection lost during history warmup")
+                                    try:
+                                        resp_h = await cand.request_public_read(
+                                            payload_h, timeout=timeout, expected_generation=sub_gen
+                                        )
+                                    except ExecutorError as gen_exc:
+                                        if str(gen_exc).startswith("stale transport generation "):
+                                            raise DerivAPIError("connection lost: generation rotated during history warmup") from None
+                                        raise
                                     _validate_raw_history_response(resp_h, sym_f)
                                     return resp_h
 
@@ -7768,6 +7780,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         w_e,
                                         request_spacing_s=HISTORY_REQUEST_SPACING_S,
                                         history_request_fn=_validated_pub_hist_req,
+                                        retry_backoff_s=(0.0 if HISTORY_REQUEST_SPACING_S <= 0.0 else None),
                                     )
                                     tw_v: list[int] = []
                                     pw_v: list[float] = []
@@ -7775,16 +7788,42 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         et_h, px_h = _validate_tick_values(int(t_h), float(p_h), sym_f, check_future=True)
                                         tw_v.append(et_h)
                                         pw_v.append(px_h)
-                                    return tw_v, pw_v, None, False
-                                except DerivAPIError as hist_exc:
-                                    if is_market_closed_error(hist_exc):
-                                        _inspect_public_health(cand, cand_subs)
-                                        return [], [], hist_exc, False
-                                    if _is_confirmed_transport_disconnect(hist_exc) and cand._dead is None:
-                                        c_rsn_d, _ = _inspect_public_health(cand, cand_subs)
+                                    return tw_v, pw_v, None, [], False
+                                except (DerivAPIError, asyncio.TimeoutError) as hist_exc:
+                                    if isinstance(hist_exc, DerivAPIError) and is_market_closed_error(hist_exc):
+                                        c_rsn_m, c_prs_m = _inspect_public_health(cand, cand_subs)
+                                        closed_m = sorted(set(c_prs_m) | {pair_f}) if c_rsn_m is not None else [pair_f]
+                                        return [], [], hist_exc, closed_m, False
+                                    is_disc_h = isinstance(hist_exc, DerivAPIError) and _is_confirmed_transport_disconnect(hist_exc)
+                                    is_retry_h = is_retryable_history_error(hist_exc)[0]
+                                    if (is_disc_h or is_retry_h) and cand._dead is None:
+                                        c_rsn_d, c_prs_d = _inspect_public_health(cand, cand_subs)
                                         if c_rsn_d is not None:
-                                            return [], [], DerivAPIError(c_rsn_d, code="MarketIsClosed"), False
-                                        return [], [], None, True
+                                            if _is_optional_only_closed(c_prs_d):
+                                                _detach_optional_closed_pairs(
+                                                    cand,
+                                                    cand_subs,
+                                                    closed_opt_next,
+                                                    c_prs_d,
+                                                    c_rsn_d,
+                                                    send_forget_if_healthy=True,
+                                                    expected_gen=sub_gen,
+                                                )
+                                                if pair_f in c_prs_d:
+                                                    return [], [], DerivAPIError(c_rsn_d, code="MarketIsClosed"), c_prs_d, False
+                                            else:
+                                                return [], [], DerivAPIError(c_rsn_d, code="MarketIsClosed"), c_prs_d, False
+                                        if is_retry_h and not is_disc_h:
+                                            if attempt == 0:
+                                                executor._safe_log(
+                                                    "public_warmup_history_transient_retry",
+                                                    symbol=sym_f,
+                                                    attempt=attempt + 1,
+                                                    error=str(hist_exc)[:180],
+                                                )
+                                                return [], [], None, [], True
+                                            raise
+                                        return [], [], None, [], True
                                     raise
 
                             for p in list(active_pairs):
@@ -7809,21 +7848,23 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     ):
                                         break
                                     w_start = max(forward_floor, cursor - 999)
-                                    t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor)
+                                    t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(p, sym, w_start, cursor)
                                     if h_closed is not None:
-                                        if p in optional_pairs_set:
+                                        if _is_optional_only_closed(h_closed_prs):
                                             _detach_optional_closed_pairs(
                                                 cand,
                                                 cand_subs,
                                                 closed_opt_next,
-                                                [p],
+                                                h_closed_prs,
                                                 h_closed,
                                                 send_forget_if_healthy=True,
                                                 expected_gen=sub_gen,
                                             )
-                                            opt_closed_here = True
-                                            break
-                                        return None, {}, None, h_closed, [p], {}, {}, {}, {}
+                                            if p in h_closed_prs:
+                                                opt_closed_here = True
+                                                break
+                                        else:
+                                            return None, {}, None, h_closed, h_closed_prs, {}, {}, {}, {}
                                     if h_rot:
                                         retry_fresh_socket = True
                                         break
@@ -7857,20 +7898,22 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     cursor_old = ex_min - 1
                                     while cursor_old > max_scan_floor and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS:
                                         w_start = max(max_scan_floor, cursor_old - 999)
-                                        t_w, px_w, h_closed, h_rot = await _fetch_page(sym, w_start, cursor_old)
+                                        t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(p, sym, w_start, cursor_old)
                                         if h_closed is not None:
-                                            if p in optional_pairs_set:
+                                            if _is_optional_only_closed(h_closed_prs):
                                                 _detach_optional_closed_pairs(
                                                     cand,
                                                     cand_subs,
                                                     closed_opt_next,
-                                                    [p],
+                                                    h_closed_prs,
                                                     h_closed,
                                                     send_forget_if_healthy=True,
                                                     expected_gen=sub_gen,
                                                 )
-                                                break
-                                            return None, {}, None, h_closed, [p], {}, {}, {}, {}
+                                                if p in h_closed_prs:
+                                                    break
+                                            else:
+                                                return None, {}, None, h_closed, h_closed_prs, {}, {}, {}, {}
                                         if h_rot:
                                             retry_fresh_socket = True
                                             break

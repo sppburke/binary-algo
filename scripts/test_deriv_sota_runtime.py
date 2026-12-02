@@ -18497,6 +18497,379 @@ def test_auth_ws_reconnect_identity_resilience() -> None:
 
     asyncio.run(_run_all())
 
+
+def test_public_warmup_history_request_timeout_retry() -> None:
+    """Verify transient ticks_history RequestTimeout/Busy/Timeout retry in _request_history_paced & _open_public_tick_session."""
+    import asyncio
+    import json as _json_h
+    import os as _os_h
+    import shutil as _sh_h
+    import tempfile
+    import time as _tm_h
+    from pathlib import Path
+    import websockets.exceptions as _ws_exc_h
+    import websockets.frames as _ws_fr_h
+
+    import deriv_sota_executor as _ex_h
+    import deriv_sota_tick_stream as _ts_h
+    from deriv_client import DerivAPIError
+
+    async def _test_paced_unit() -> None:
+        # 1. Transient upstream/client history errors retry cleanly and return the ticks on attempt 2!
+        for label, exc_to_raise in (
+            ("RequestTimeout", DerivAPIError("Deriv error for req_id=10: {'code': 'RequestTimeout', 'message': 'The request timed out.'}", code="RequestTimeout")),
+            ("Busy", DerivAPIError("Deriv error: Busy", code="Busy")),
+            ("Timeout", DerivAPIError("Deriv error: Timeout", code="Timeout")),
+            ("RateLimit", DerivAPIError("Deriv error: RateLimit", code="RateLimit")),
+            ("asyncio.TimeoutError", asyncio.TimeoutError()),
+            ("client_timeout_waiting", DerivAPIError("timeout waiting for req_id=10 class=public_read", code=None)),
+        ):
+            calls = 0
+
+            async def _req_ok(payload: dict[str, Any], timeout: float = 20.0, _e: BaseException = exc_to_raise) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise _e
+                return {"history": {"times": [int(payload["start"]) + 1], "prices": [150.25]}}
+
+            with tempfile.TemporaryDirectory() as td:
+                buf = _ts_h.LiveTickBuffer(pairs=["USDJPY"], store_dir=Path(td))
+                ts_o, px_o = await buf._request_history_paced(
+                    None, "frxUSDJPY", 1796200000, 1796200100, request_spacing_s=0.0, history_request_fn=_req_ok, retry_backoff_s=0.0
+                )
+                assert calls == 2 and ts_o == [1796200001] and px_o == [150.25], f"{label}: calls={calls} ts={ts_o}"
+
+        # 2. Persistent RequestTimeout exhausts after exactly 4 attempts and re-raises!
+        calls_ex = 0
+
+        async def _req_always_timeout(payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+            nonlocal calls_ex
+            calls_ex += 1
+            raise DerivAPIError("Deriv error for req_id=10: {'code': 'RequestTimeout', 'message': 'The request timed out.'}", code="RequestTimeout")
+
+        with tempfile.TemporaryDirectory() as td:
+            buf = _ts_h.LiveTickBuffer(pairs=["USDJPY"], store_dir=Path(td))
+            try:
+                await buf._request_history_paced(
+                    None, "frxUSDJPY", 1796200000, 1796200100, request_spacing_s=0.0, history_request_fn=_req_always_timeout, retry_backoff_s=0.0
+                )
+                raise AssertionError("expected RequestTimeout after 4 exhausted attempts")
+            except DerivAPIError as e_ex:
+                assert e_ex.code == "RequestTimeout" and calls_ex == 4, (e_ex.code, calls_ex)
+
+        # 3. Permanent API errors and confirmed transport disconnects MUST NOT retry (strictly 1 call)!
+        for p_label, p_exc in (
+            ("MarketIsClosed", DerivAPIError("closed", code="MarketIsClosed")),
+            ("InvalidSymbol", DerivAPIError("invalid", code="InvalidSymbol")),
+            ("InvalidSymbol_timeout_text", DerivAPIError("timeout in symbol", code="InvalidSymbol")),
+            ("InputValidationFailed", DerivAPIError("bad input", code="InputValidationFailed")),
+            ("connection_lost", DerivAPIError("connection lost: eof", code=None)),
+            ("connection_lost_rate_limit_reason", DerivAPIError("connection lost: received 1008 rate limit exceeded", code=None)),
+            ("ws_closed_timeout_reason", DerivAPIError("websocket closed before send: timeout", code=None)),
+        ):
+            p_calls = 0
+
+            async def _req_perm(payload: dict[str, Any], timeout: float = 20.0, _pe: BaseException = p_exc) -> dict[str, Any]:
+                nonlocal p_calls
+                p_calls += 1
+                raise _pe
+
+            with tempfile.TemporaryDirectory() as td:
+                buf = _ts_h.LiveTickBuffer(pairs=["USDJPY"], store_dir=Path(td))
+                try:
+                    await buf._request_history_paced(
+                        None, "frxUSDJPY", 1796200000, 1796200100, request_spacing_s=0.0, history_request_fn=_req_perm, retry_backoff_s=0.0
+                    )
+                    raise AssertionError(f"{p_label} must fail immediately")
+                except DerivAPIError:
+                    assert p_calls == 1, f"{p_label} unexpectedly retried ({p_calls} calls)"
+
+    asyncio.run(_test_paced_unit())
+
+    # 4. End-to-end run_integrated_vps_loop warmup scenarios:
+    #    (a) single RequestTimeout on ticks_history retries on socket #1 and adopts slot 0 cleanly;
+    #    (b) persistent RequestTimeout on socket #1 rotates cleanly onto fresh socket #2 and adopts slot 0;
+    #    (c) permanent InvalidSymbol fails closed immediately without retrying!
+    repo_real = Path(__file__).resolve().parent.parent
+
+    def _run_warmup_e2e(mode: str) -> tuple[list[dict[str, Any]], int, int, int, BaseException | None]:
+        seed_end = int(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc).timestamp())
+        wall_now = float(seed_end + 65)
+        pub_opens = 0
+        hist_reqs = 0
+        wm_after = 0
+        caught: BaseException | None = None
+
+        class _WarmupFakeWS:
+            def __init__(self, *, is_auth: bool, conn_idx: int = 0) -> None:
+                self._q: asyncio.Queue[str | BaseException] = asyncio.Queue()
+                self.is_auth = is_auth
+                self.conn_idx = conn_idx
+                self._closed = False
+
+            async def send(self, txt: str) -> None:
+                nonlocal hist_reqs
+                req = _json_h.loads(txt)
+                rid = req["req_id"]
+                if self.is_auth:
+                    if "balance" in req:
+                        await self._q.put(_json_h.dumps({"req_id": rid, "balance": {"loginid": "DMO55667788", "currency": "USD", "is_virtual": 1, "balance": 1000.0}}))
+                    elif "time" in req:
+                        await self._q.put(_json_h.dumps({"req_id": rid, "time": int(wall_now)}))
+                    elif "ping" in req:
+                        await self._q.put(_json_h.dumps({"req_id": rid, "ping": "pong"}))
+                    return
+                if "ticks" in req:
+                    sym = str(req["ticks"])
+                    px = 150.0 if sym == "frxUSDJPY" else 1.10
+                    await self._q.put(
+                        _json_h.dumps({"req_id": rid, "subscription": {"id": f"wsub-{self.conn_idx}-{sym}"}, "tick": {"epoch": int(wall_now), "quote": px, "symbol": sym}})
+                    )
+                    return
+                if "ticks_history" in req:
+                    hist_reqs += 1
+                    if mode == "once" and hist_reqs == 1:
+                        await self._q.put(_json_h.dumps({"req_id": rid, "error": {"code": "RequestTimeout", "message": "The request timed out."}}))
+                        return
+                    if mode == "exhaust_sock1" and self.conn_idx == 1:
+                        await self._q.put(_json_h.dumps({"req_id": rid, "error": {"code": "RequestTimeout", "message": "The request timed out."}}))
+                        return
+                    if mode == "exhaust_both":
+                        await self._q.put(_json_h.dumps({"req_id": rid, "error": {"code": "RequestTimeout", "message": "The request timed out."}}))
+                        return
+                    if mode == "opt_closed_plus_core_timeout" and self.conn_idx == 1 and str(req["ticks_history"]) == "frxEURUSD":
+                        # Push MarketIsClosed on optional AUDNZD subscription while core EURUSD history hits 4x RequestTimeout!
+                        await self._q.put(
+                            _json_h.dumps({"subscription": {"id": f"wsub-{self.conn_idx}-frxAUDNZD"}, "error": {"code": "MarketIsClosed", "message": "This market is presently closed."}})
+                        )
+                        await self._q.put(_json_h.dumps({"req_id": rid, "error": {"code": "RequestTimeout", "message": "The request timed out."}}))
+                        return
+                    if mode == "permanent_invalid":
+                        await self._q.put(_json_h.dumps({"req_id": rid, "error": {"code": "InvalidSymbol", "message": "Invalid symbol."}}))
+                        return
+                    st = int(req["start"])
+                    en = int(req["end"])
+                    px = 150.0 if str(req["ticks_history"]) == "frxUSDJPY" else 1.10
+                    await self._q.put(_json_h.dumps({"req_id": rid, "history": {"times": [st, en], "prices": [px, px]}}))
+                    return
+                if "ping" in req:
+                    await self._q.put(_json_h.dumps({"req_id": rid, "ping": "pong"}))
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            async def close(self, *a: Any, **kw: Any) -> None:
+                if not self._closed:
+                    self._closed = True
+                    await self._q.put(_ws_exc_h.ConnectionClosedOK(_ws_fr_h.Close(1000, "close"), None))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_home = root / "home"
+            f_home.mkdir()
+            f_repo = root / "repo"
+            _sh_h.copytree(repo_real / "books", f_repo / "books")
+            q_db = f_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+            q_db.parent.mkdir(parents=True, exist_ok=True)
+            log_d = f_repo / "logs" / "sota_runtime"
+            log_d.mkdir(parents=True, exist_ok=True)
+            tick_d = f_repo / "deriv_data" / "sota_ticks_1s"
+            tick_d.mkdir(parents=True, exist_ok=True)
+            rcpt = f_home / "rcpt.json"
+            rcpt.write_text(
+                _json_h.dumps({
+                    "schema": "sota-credential-isolation-receipt/v1",
+                    "account_id": "DMO55667788",
+                    "account_mode": "demo",
+                    "legacy_credentials_revoked": True,
+                    "attested_by": "test",
+                    "attested_utc": "2026-11-27T00:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            base_min = seed_end - 1649 * 60
+            seed_ep = np.arange(base_min, seed_end + 1, 60, dtype=np.int64)
+            seed_px = np.full(len(seed_ep), 150.0, dtype=np.float64)
+            use_opt = mode == "opt_closed_plus_core_timeout"
+            seed_pairs = ["USDJPY", "AUDNZD"] if use_opt else ["USDJPY"]
+            tbuf = _ts_h.LiveTickBuffer(pairs=seed_pairs, store_dir=tick_d)
+            for p in tbuf.pairs:
+                tbuf.merge_sorted_ticks(p, seed_ep, seed_px)
+            tbuf.persist_snapshot(minute_boundary_epoch=(seed_end // 60) * 60)
+            v_root = f_repo / "deriv_data" / "runtime" / "rolling_vintages"
+            c_q = _create_bound_v3_test_db(q_db, "DMO55667788")
+            if use_opt:
+                import sota_rolling_runtime as _srr_h
+                bid4 = "USDJPY.sota_roll14d_m60_up.v1"
+                bid5 = _ex_h.AUDNZD_5BOOK_ID
+                t_c3 = seed_end - 7200
+                t_c4 = seed_end - 3600
+                pol = _srr_h.load_rolling_policy(bid4, repo_root=f_repo, allow_demo_canary=True)
+                tr = _stage_test_rolling_vintage(v_root / bid4, pol, sched_ep=t_c3, pub_ep=t_c3 + 30, seed=11, trusted_root=f_repo)
+                _srr_h.verify_and_update_rolling_watermark(c_q, book_id=bid4, policy_content_id=pol.content_id, transitions=[tr], now_epoch=t_c3 + 60, persist=True)
+                c_q.commit()
+                c_q.close()
+                orig_unow = _ex_h.utc_now
+                orig_tm_s = _tm_h.time
+                try:
+                    _ex_h.utc_now = lambda: datetime.fromtimestamp(seed_end - 60, tz=timezone.utc)  # type: ignore[assignment]
+                    _tm_h.time = lambda: float(seed_end - 60)  # type: ignore[assignment]
+                    c3_iso = datetime.fromtimestamp(t_c3, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    c4_iso = datetime.fromtimestamp(t_c4, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    anc_iso = datetime.fromtimestamp(t_c4 + 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    smk_iso = datetime.fromtimestamp(seed_end - 1800, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    _ex_h.seal_3book_cohort_cutoff(queue_db=q_db, account_id="DMO55667788", account_mode="demo", cutoff_utc=c3_iso, reason="wt_c3", receipt_path=rcpt, pw_home=f_home)
+                    _ex_h.seal_4book_cohort_cutoff(queue_db=q_db, account_id="DMO55667788", account_mode="demo", cutoff_utc=c4_iso, reason="wt_c4", receipt_path=rcpt, pw_home=f_home)
+                    _ex_h.register_cohort_anchor(queue_db=q_db, account_id="DMO55667788", account_mode="demo", book_id=bid5, cohort_start_utc=anc_iso, venue_time_epoch=t_c4, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home)
+                    sm_path = root / "sm_wt.json"
+                    sm_props = [
+                        {
+                            "book_id": b_i,
+                            "pair": "AUDNZD" if b_i == bid5 else "USDJPY",
+                            "horizon_minutes": 15 if "m15" in b_i else (30 if "m30" in b_i else 60),
+                            "side": "UP",
+                            "ask": 1.0,
+                            "payout": 1.82,
+                            "payout_whole_cents_ok": True,
+                            "gate_passed_at_floor": True,
+                            "smoke_passed": True,
+                        }
+                        for b_i in _ex_h.PHASE1_5BOOK_ORDERED_BOOK_IDS
+                    ]
+                    sm_path.write_text(
+                        _json_h.dumps({
+                            "schema": "deriv-sota-vps-preflight/v1",
+                            "captured_utc": smk_iso,
+                            "account_mode": "demo",
+                            "reconciliation_only": False,
+                            "passed": True,
+                            "checks": [
+                                {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex_h.redact_account_id("DMO55667788"), "book_ids": list(_ex_h.PHASE1_5BOOK_ORDERED_BOOK_IDS)},
+                                {"check": "network_proposal_smoke", "passed": True, "proposals": sm_props},
+                            ],
+                        }),
+                        encoding="utf-8",
+                    )
+                    _ex_h.record_5book_activation(queue_db=q_db, account_id="DMO55667788", account_mode="demo", smoke_receipt_path=sm_path, receipt_path=rcpt, repo_root=f_repo, pw_home=f_home, now_epoch=seed_end - 30)
+                finally:
+                    _ex_h.utc_now = orig_unow  # type: ignore[assignment]
+                    _tm_h.time = orig_tm_s  # type: ignore[assignment]
+                cli_args = [
+                    "--run", "--phase1-policy", "--require-explicit-book-ids", "--enforce-5book-cutover",
+                    "--account-mode", "demo", "--book-ids", ",".join(_ex_h.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+                    "--rolling-vintage-dir", str(v_root),
+                    "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+                    "--tick-feed-mode", "integrated", "--public-tick-slots", "1", "--tick-store-dir", str(tick_d),
+                    "--stake", "1.0", "--queue-db", str(q_db), "--log-dir", str(log_d),
+                    "--credential-isolation-receipt", str(rcpt), "--duration-seconds", "0.35",
+                ]
+            else:
+                c_q.close()
+                cli_args = [
+                    "--run", "--phase1-policy", "--require-explicit-book-ids", "--enforce-3book-cutover",
+                    "--account-mode", "demo", "--book-ids", ",".join(_ex_h.PHASE1_ORDERED_BOOK_IDS),
+                    "--tick-feed-mode", "integrated", "--public-tick-slots", "1", "--tick-store-dir", str(tick_d),
+                    "--stake", "1.0", "--queue-db", str(q_db), "--log-dir", str(log_d),
+                    "--credential-isolation-receipt", str(rcpt), "--duration-seconds", "0.35",
+                ]
+            args = _ex_h.build_parser().parse_args(cli_args)
+
+            orig_cls = _ex_h.SotaDerivAsyncClient
+
+            class _InjCli(orig_cls):  # type: ignore[valid-type, misc]
+                def __init__(self, url: str = _ex_h.PUBLIC_WS_URL, **kw: Any) -> None:
+                    nonlocal pub_opens
+                    if url == _ex_h.PUBLIC_WS_URL:
+                        def _open_p(_u: str) -> _WarmupFakeWS:
+                            nonlocal pub_opens
+                            pub_opens += 1
+                            return _WarmupFakeWS(is_auth=False, conn_idx=pub_opens)
+                        kw["ws_opener"] = _open_p
+                    else:
+                        kw["ws_opener"] = lambda _u: _WarmupFakeWS(is_auth=True)
+                    super().__init__(url=url, **kw)
+
+            orig_t = _tm_h.time
+            orig_attrs = {
+                "SotaDerivAsyncClient": _ex_h.SotaDerivAsyncClient,
+                "request_authenticated_ws_url": _ex_h.request_authenticated_ws_url,
+                "assert_non_us_deriv_host": _ex_h.assert_non_us_deriv_host,
+                "canonical_pw_home": _ex_h.canonical_pw_home,
+                "canonical_sota_queue_path": _ex_h.canonical_sota_queue_path,
+                "canonical_rolling_vintage_root": _ex_h.canonical_rolling_vintage_root,
+                "LEXICAL_REPO_ROOT": _ex_h.LEXICAL_REPO_ROOT,
+                "HISTORY_REQUEST_SPACING_S": _ex_h.HISTORY_REQUEST_SPACING_S,
+                "LOOP_SLEEP_S": _ex_h.LOOP_SLEEP_S,
+            }
+            orig_env = {k: _os_h.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+            try:
+                _os_h.environ["DERIV_ACCOUNT_ID"] = "DMO55667788"
+                _os_h.environ["DERIV_APP_ID"] = "1089"
+                _os_h.environ["DERIV_PAT"] = "dummy-pat"
+                _tm_h.time = lambda: wall_now  # type: ignore[assignment]
+                _ex_h.SotaDerivAsyncClient = _InjCli  # type: ignore[misc]
+                _ex_h.request_authenticated_ws_url = lambda _e, _m, timeout=10.0: ("wss://api.derivws.com/trading/v1/options/ws/demo?otp=t", "options_otp")  # type: ignore[assignment]
+                _ex_h.assert_non_us_deriv_host = lambda *a, **kw: None  # type: ignore[assignment]
+                _ex_h.canonical_pw_home = lambda: f_home  # type: ignore[assignment]
+                _ex_h.canonical_sota_queue_path = lambda _m, repo_root=None: q_db  # type: ignore[assignment]
+                _ex_h.canonical_rolling_vintage_root = lambda repo_root=None: f_repo / "deriv_data" / "runtime" / "rolling_vintages"  # type: ignore[assignment]
+                _ex_h.LEXICAL_REPO_ROOT = f_repo  # type: ignore[misc]
+                _ex_h.HISTORY_REQUEST_SPACING_S = 0.0  # type: ignore[misc]
+                _ex_h.LOOP_SLEEP_S = 0.015  # type: ignore[misc]
+                try:
+                    asyncio.run(_ex_h.run_integrated_vps_loop(args))
+                except BaseException as exc_e:
+                    caught = exc_e
+            finally:
+                _tm_h.time = orig_t  # type: ignore[assignment]
+                for k_a, v_a in orig_attrs.items():
+                    setattr(_ex_h, k_a, v_a)
+                for k_e, v_e in orig_env.items():
+                    if v_e is None:
+                        _os_h.environ.pop(k_e, None)
+                    else:
+                        _os_h.environ[k_e] = v_e
+
+            wm_after = int(_ts_h.read_tick_store_watermark(tick_d).get("minute_boundary_epoch") or 0)
+            evts: list[dict[str, Any]] = []
+            for lf in sorted(log_d.rglob("*.jsonl")):
+                for ln in lf.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        evts.append(_json_h.loads(ln))
+            return evts, pub_opens, hist_reqs, wm_after, caught
+
+    want_wm = ((int(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc).timestamp()) + 65) // 60) * 60
+    ev_a, opens_a, hreqs_a, wm_a, err_a = _run_warmup_e2e("once")
+    assert err_a is None, f"single RequestTimeout crashed warmup: {err_a!r}"
+    assert opens_a == 1 and hreqs_a >= len(_ts_h.MAJORS) + 1 and wm_a == want_wm, (opens_a, hreqs_a, wm_a, want_wm)
+
+    ev_b, opens_b, hreqs_b, wm_b, err_b = _run_warmup_e2e("exhaust_sock1")
+    assert err_b is None, f"socket-1 exhausted RequestTimeout failed to rotate cleanly: {err_b!r}"
+    assert opens_b == 2 and hreqs_b >= 4 + len(_ts_h.MAJORS) and wm_b == want_wm, (opens_b, hreqs_b, wm_b, want_wm)
+    assert any(e.get("event") == "public_warmup_history_transient_retry" for e in ev_b), ev_b
+
+    _ev_c, opens_c, hreqs_c, wm_c, err_c = _run_warmup_e2e("permanent_invalid")
+    assert isinstance(err_c, DerivAPIError) and err_c.code == "InvalidSymbol", f"expected InvalidSymbol fail-closed, got {err_c!r}"
+    assert opens_c == 1 and hreqs_c == 1 and wm_c < want_wm, (opens_c, hreqs_c, wm_c)
+
+    # (d) Pass-1 NB #1: exhausting both sockets emits retry log ONCE and preserves terminal RequestTimeout DerivAPIError!
+    ev_d, opens_d, hreqs_d, wm_d, err_d = _run_warmup_e2e("exhaust_both")
+    assert isinstance(err_d, DerivAPIError) and err_d.code == "RequestTimeout", f"expected terminal RequestTimeout, got {err_d!r}"
+    assert opens_d == 2 and hreqs_d == 8 and wm_d < want_wm, (opens_d, hreqs_d, wm_d)
+    assert sum(1 for e in ev_d if e.get("event") == "public_warmup_history_transient_retry") == 1, ev_d
+
+    # (e) Pass-1 Blocking #1: optional AUDNZD MarketIsClosed + core EURUSD 4x RequestTimeout MUST NOT trigger global standby!
+    ev_e, opens_e, _hreqs_e, wm_e, err_e = _run_warmup_e2e("opt_closed_plus_core_timeout")
+    assert err_e is None, f"optional closed + core timeout failed: {err_e!r}"
+    assert opens_e == 2 and wm_e == want_wm, (opens_e, wm_e, want_wm)
+    assert not any(e.get("event") == "market_closed_standby" for e in ev_e), f"optional closure triggered global standby: {ev_e}"
+    assert any(e.get("event") == "public_warmup_history_transient_retry" for e in ev_e), ev_e
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -18527,6 +18900,7 @@ def main() -> int:
         test_app_ping_keepalive_and_bounded_outbound_log,
         test_dual_redundant_public_tick_slots,
         test_auth_ws_reconnect_identity_resilience,
+        test_public_warmup_history_request_timeout_retry,
     ]
     for fn in tests:
         fn()
