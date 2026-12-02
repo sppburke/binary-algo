@@ -6209,13 +6209,53 @@ class SotaTradeExecutor:
             self.consecutive_reconcile_errors = 0
             return
 
-        for row in open_rows:
+        poc_sem = asyncio.Semaphore(max(1, int(RECONCILE_POC_CONCURRENCY)))
+
+        async def _fetch_open_poc(w_cid: int | str) -> tuple[dict[str, Any] | None, Exception | None]:
+            async with poc_sem:
+                try:
+                    return (
+                        await self._call_typed(
+                            "account_read",
+                            {"proposal_open_contract": 1, "contract_id": w_cid},
+                            timeout=6.0,
+                        ),
+                        None,
+                    )
+                except Exception as exc_p:
+                    return None, exc_p
+
+        has_due_mult = False
+        if not self.dry_run_proposal_only and len(open_rows) > 1:
+            for r_chk in open_rows:
+                if str(r_chk["contract_family"] or "risefall") == "multiplier" and r_chk["sell_ack_cents"] is None:
+                    exp_chk = _parse_iso_utc(str(r_chk["expected_expiry_utc"]))
+                    if exp_chk is not None and now >= exp_chk:
+                        has_due_mult = True
+                        break
+
+        batched_pocs: list[tuple[dict[str, Any] | None, Exception | None]] | None = None
+        if len(open_rows) > 1 and not has_due_mult:
+            batched_pocs = list(
+                await asyncio.gather(
+                    *(_fetch_open_poc(_wire_contract_id(str(r["contract_id"]))) for r in open_rows)
+                )
+            )
+
+        for idx_row, row in enumerate(open_rows):
             cid = str(row["contract_id"])
             wire_cid = _wire_contract_id(cid)
             family = str(row["contract_family"] or "risefall")
             sold_for_cents: int | None = int(row["sell_ack_cents"]) if row["sell_ack_cents"] is not None else None
             try:
-                resp = await self._call_typed("account_read", {"proposal_open_contract": 1, "contract_id": wire_cid}, timeout=6.0)
+                resp_opt, fetch_exc = (
+                    batched_pocs[idx_row] if batched_pocs is not None else await _fetch_open_poc(wire_cid)
+                )
+                if fetch_exc is not None:
+                    raise fetch_exc
+                if not isinstance(resp_opt, dict):
+                    raise ExecutorError(f"invalid proposal_open_contract response type: {type(resp_opt).__name__}")
+                resp = resp_opt
                 poc = resp.get("proposal_open_contract") or {}
                 # BLOCKER #5: Require POC contract_id to match the requested contract_id (reject mismatched/empty v3 POC)!
                 poc_cid = str(poc.get("contract_id") or "")
@@ -6389,6 +6429,8 @@ MARKET_CLOSED_FALLBACK_PROBE_S = 300.0
 MARKET_CLOSED_LONG_PROBE_S = 1800.0
 MARKET_CLOSED_REOPEN_RETRY_S = 30.0
 RECONCILE_POLL_INTERVAL_S = 5.0
+RECONCILE_POC_CONCURRENCY = 8
+RECONCILE_PRE_BOUNDARY_YIELD_S = 2.5
 APP_PING_INTERVAL_S = 30.0
 PUBLIC_TICK_REDUNDANT_SLOTS = 2
 PUBLIC_SLOT_MAX_LIFETIME_S = 2700.0
@@ -8974,6 +9016,19 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     deadline = (time.monotonic() + args.duration_seconds) if args.duration_seconds else None
                     rolling_last_state: dict[str, tuple[str | None, str | None]] = {}
 
+                    def _skip_minute(m_close: int, reason: str, **extra: Any) -> None:
+                        nonlocal last_scored_minute
+                        last_scored_minute = int(m_close)
+                        if market_closed_standby or latched_recovery_only:
+                            return
+                        executor._safe_log(
+                            "minute_scoring_skipped",
+                            minute_close=int(m_close),
+                            decision_utc=datetime.fromtimestamp(int(m_close), tz=timezone.utc).isoformat(),
+                            reason=reason,
+                            **extra,
+                        )
+
                     while deadline is None or time.monotonic() < deadline:
                         if auth_client._background_failed.is_set():
                             raise ExecutorError(f"auth WS background failure: {auth_client._background_error}")
@@ -9064,7 +9119,16 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         shadow_next_dial_mono = 0.0
                                         shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
                                         shadow_fail_streak = 0
-                                        last_scored_minute = (int(time.time()) // 60) * 60
+                                        adopt_now_w = time.time()
+                                        adopt_min = (int(adopt_now_w) // 60) * 60
+                                        if adopt_min > last_scored_minute and not was_standby:
+                                            _skip_minute(
+                                                adopt_min,
+                                                "probe_adoption_minute_advanced",
+                                                elapsed_s=round(adopt_now_w - adopt_min, 3),
+                                            )
+                                        else:
+                                            last_scored_minute = adopt_min
                                         if closed_opt_map:
                                             executor._safe_log(
                                                 "optional_pair_market_closed",
@@ -9286,6 +9350,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             and probe_task is None
                             and not market_closed_standby
                         )
+                        awaiting_external_watermark = False
                         if not public_feed_ready and minute_close > last_scored_minute:
                             can_catch_up = (
                                 not external_ticks
@@ -9297,13 +9362,24 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             if can_catch_up:
                                 deferred_catchup_minute = minute_close
                             else:
-                                last_scored_minute = minute_close
+                                _skip_minute(
+                                    minute_close,
+                                    "public_feed_unready",
+                                    elapsed_s=round(now_wall - minute_close, 3),
+                                    probe_active=(probe_task is not None),
+                                    live_slots=len(slots),
+                                )
                         elif (
                             deferred_catchup_minute == minute_close
                             and minute_close > last_scored_minute
                             and (now_wall - minute_close) >= 4.5
                         ):
-                            last_scored_minute = minute_close
+                            _skip_minute(
+                                minute_close,
+                                "catchup_deadline_exceeded",
+                                elapsed_s=round(now_wall - minute_close, 3),
+                                live_slots=len(slots),
+                            )
                         if (
                             not latched_recovery_only
                             and public_feed_ready
@@ -9318,10 +9394,16 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                 if wm_min < minute_close:
                                     if (now_wall - minute_close) < 4.5:
                                         ready_to_score = False
+                                        awaiting_external_watermark = True
                                     else:
-                                        last_scored_minute = minute_close
                                         ready_to_score = False
                                         executor._safe_log("external_watermark_lag_skip", minute_close=minute_close, watermark_minute=wm_min)
+                                        _skip_minute(
+                                            minute_close,
+                                            "external_watermark_lag_skip",
+                                            elapsed_s=round(now_wall - minute_close, 3),
+                                            watermark_minute=wm_min,
+                                        )
                                 else:
                                     tick_buf.load_persisted()
 
@@ -9333,7 +9415,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     last_reconcile = time.monotonic()
                                 # R3 Finding #2: re-check halt, public connections, shadow closures, generations & health AFTER reconcile await!
                                 if is_safety_latch_set(conn) is not None or executor.kill_path.exists():
-                                    last_scored_minute = minute_close
+                                    _skip_minute(
+                                        minute_close,
+                                        "safety_latch_or_kill_post_reconcile",
+                                        elapsed_s=round(time.time() - minute_close, 3),
+                                    )
                                     continue
                                 if not external_ticks:
                                     cls_post = _classify_live_slots()
@@ -9362,20 +9448,35 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         _retire_shadow_task_bg()
                                         if probe_task is None:
                                             probe_task = asyncio.create_task(_open_public_tick_session())
-                                        last_scored_minute = minute_close
+                                        _skip_minute(
+                                            minute_close,
+                                            "post_reconcile_no_live_slots",
+                                            elapsed_s=round(time.time() - minute_close, 3),
+                                        )
                                         continue
                                     if not _is_feed_ready_for_scoring():
                                         if (time.time() - minute_close) < 4.5:
                                             deferred_catchup_minute = minute_close
                                         else:
-                                            last_scored_minute = minute_close
+                                            _skip_minute(
+                                                minute_close,
+                                                "post_reconcile_feed_unready_deadline",
+                                                elapsed_s=round(time.time() - minute_close, 3),
+                                                live_slots=len(slots),
+                                            )
                                         continue
                                     post_rec_wall = time.time()
                                     if (
                                         deferred_catchup_minute == minute_close
                                         or (pre_rec_wall - minute_close) < 4.5
                                     ) and (post_rec_wall - minute_close) >= 4.5:
-                                        last_scored_minute = minute_close
+                                        _skip_minute(
+                                            minute_close,
+                                            "post_reconcile_deadline_exceeded",
+                                            pre_rec_elapsed_s=round(pre_rec_wall - minute_close, 3),
+                                            post_rec_elapsed_s=round(post_rec_wall - minute_close, 3),
+                                            deferred_catchup=(deferred_catchup_minute == minute_close),
+                                        )
                                         continue
                                 last_scored_minute = minute_close
                                 snap = tick_buf.snapshot_ticks()
@@ -9540,7 +9641,24 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                 if not external_ticks:
                                     tick_buf.persist_snapshot(minute_boundary_epoch=minute_close)
 
-                        if time.monotonic() - last_reconcile >= RECONCILE_POLL_INTERVAL_S:
+                        sec_in_min_rec = now_wall - minute_close
+                        defer_periodic_reconcile = (
+                            not latched_recovery_only
+                            and public_feed_ready
+                            and tick_buf is not None
+                            and not market_closed_standby
+                            and RECONCILE_POLL_INTERVAL_S >= 2.0
+                            and (
+                                awaiting_external_watermark
+                                or sec_in_min_rec >= (60.0 - RECONCILE_PRE_BOUNDARY_YIELD_S)
+                                or (
+                                    sec_in_min_rec < 1.2
+                                    and minute_close > last_scored_minute
+                                    and minute_close > last_reconciled_minute
+                                )
+                            )
+                        )
+                        if not defer_periodic_reconcile and (time.monotonic() - last_reconcile >= RECONCILE_POLL_INTERVAL_S):
                             await executor.reconcile_open_contracts(conn)
                             last_reconcile = time.monotonic()
                         await asyncio.sleep(LOOP_SLEEP_S)

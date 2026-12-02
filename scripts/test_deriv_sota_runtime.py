@@ -18870,6 +18870,685 @@ def test_public_warmup_history_request_timeout_retry() -> None:
     assert any(e.get("event") == "public_warmup_history_transient_retry" for e in ev_e), ev_e
 
 
+def test_concurrent_reconcile_and_minute_skip_observability() -> None:
+    """Verify concurrent proposal_open_contract multiplexing, minute-boundary periodic reconcile yield, and minute_scoring_skipped logging."""
+    import json as _json_c
+    import os as _os_c
+    import shutil as _sh_c
+    import time as _tm_c
+    import websockets
+    import websockets.frames
+    import deriv_sota_executor as _ex_c
+    import deriv_sota_tick_stream as _ts_c
+
+    # 1. Real SotaDerivAsyncClient concurrent POC multiplexing + partial error isolation + semaphore bound
+    async def _case_concurrent_poc() -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q_conc.sqlite"
+            log_d = Path(td) / "logs"
+            conn = _ex_c.connect_sota_queue(db)
+            t0 = datetime(2026, 12, 2, 19, 0, tzinfo=timezone.utc)
+            for i in range(5):
+                cid = f"20000{i}"
+                _, sid = _ex_c.enqueue_sota_signal(
+                    conn,
+                    {
+                        "book_id": f"USDJPY.book{i}.v1",
+                        "pair": "USDJPY",
+                        "horizon_minutes": 30,
+                        "side": "UP",
+                        "lane": "wall",
+                        "offset_id": 0,
+                        "signal_close_utc": t0.isoformat(),
+                        "effective_floor": 0.56,
+                        "calibrated_win_prob": 0.60,
+                    },
+                )
+                conn.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid,))
+                conn.execute(
+                    "INSERT INTO sota_contracts (contract_id, signal_id, book_id, pair, horizon_minutes, side, proposal_id, buy_price_cents, payout_cents, status, opened_utc, expected_expiry_utc, raw_hash) "
+                    "VALUES (?, ?, ?, 'USDJPY', 30, 'UP', ?, 100, 182, 'open', ?, ?, 'h')",
+                    (cid, sid, f"USDJPY.book{i}.v1", f"p{i}", t0.isoformat(), (t0 + timedelta(minutes=30)).isoformat()),
+                )
+            conn.commit()
+
+            in_flight = 0
+            max_in_flight = 0
+            fail_cid_set: set[str] = {"200002"}
+            barrier_target = [5]
+            barrier_ev = [asyncio.Event()]
+            release_ev = [asyncio.Event()]
+
+            class _MuxFakeWS:
+                def __init__(self) -> None:
+                    self._q: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.closed = False
+
+                async def send(self, text: str) -> None:
+                    msg = _json_c.loads(text)
+                    rid = msg.get("req_id")
+                    if "balance" in msg:
+                        await self._q.put(_json_c.dumps({"req_id": rid, "balance": {"loginid": "DMO55667788", "currency": "USD", "balance": 1000.0}}))
+                        return
+                    if "time" in msg:
+                        await self._q.put(_json_c.dumps({"req_id": rid, "time": int(t0.timestamp())}))
+                        return
+                    if "proposal_open_contract" in msg:
+                        cid_s = str(msg["contract_id"])
+
+                        async def _reply() -> None:
+                            nonlocal in_flight, max_in_flight
+                            in_flight += 1
+                            max_in_flight = max(max_in_flight, in_flight)
+                            if in_flight >= barrier_target[0]:
+                                barrier_ev[0].set()
+                            try:
+                                await asyncio.wait_for(release_ev[0].wait(), timeout=2.0)
+                            finally:
+                                in_flight -= 1
+                            if cid_s in fail_cid_set:
+                                await self._q.put(
+                                    _json_c.dumps({"req_id": rid, "error": {"code": "RequestTimeout", "message": "poc timeout"}})
+                                )
+                            else:
+                                is_loss = cid_s.endswith("4")
+                                await self._q.put(
+                                    _json_c.dumps(
+                                        {
+                                            "req_id": rid,
+                                            "proposal_open_contract": {
+                                                "contract_id": cid_s,
+                                                "status": "lost" if is_loss else "won",
+                                                "is_sold": 1,
+                                                "sell_price": 0.0 if is_loss else 1.82,
+                                                "profit": -1.0 if is_loss else 0.82,
+                                            },
+                                        }
+                                    )
+                                )
+
+                        asyncio.create_task(_reply())
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.closed = True
+                    await self._q.put(None)
+
+                async def recv(self) -> str:
+                    item = await self._q.get()
+                    if item is None:
+                        raise websockets.exceptions.ConnectionClosedOK(None, None)
+                    return item
+
+            cli = _ex_c.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/demo?otp=test",
+                allow_buy=False,
+                expected_account_id="DMO55667788",
+                ws_opener=lambda _u: _MuxFakeWS(),
+                ping_interval=None,
+            )
+            env = _ex_c.DerivEnv(pat="dummy-pat", account_id="DMO55667788", app_id="1089")
+            ex = _ex_c.SotaTradeExecutor(
+                account_mode="demo",
+                stake_usd=1.0,
+                db_path=db,
+                log_dir=log_d,
+                risk_cfg=_ex_c.RiskBreakerConfig(),
+                env=env,
+            )
+            ex.client = cli
+            try:
+                async with cli:
+                    await ex.ensure_authenticated(timeout=3.0)
+                    t_rec5 = asyncio.create_task(ex.reconcile_open_contracts(conn, now_utc=t0 + timedelta(minutes=31)))
+                    await asyncio.wait_for(barrier_ev[0].wait(), timeout=2.0)
+                    assert in_flight == 5 and max_in_flight == 5, (in_flight, max_in_flight)
+                    release_ev[0].set()
+                    await t_rec5
+                    rows = dict(conn.execute("SELECT contract_id, status FROM sota_contracts").fetchall())
+                    assert rows == {
+                        "200000": "won",
+                        "200001": "won",
+                        "200002": "open",
+                        "200003": "won",
+                        "200004": "lost",
+                    }, rows
+                    assert ex.consecutive_reconcile_errors == 1, ex.consecutive_reconcile_errors
+
+                    # Verify RECONCILE_POC_CONCURRENCY semaphore caps in-flight concurrency while held on explicit release event
+                    for i in range(5):
+                        conn.execute("UPDATE sota_contracts SET status='open' WHERE contract_id=?", (f"20000{i}",))
+                    conn.commit()
+                    fail_cid_set.clear()
+                    in_flight = 0
+                    max_in_flight = 0
+                    barrier_target[0] = 2
+                    barrier_ev[0] = asyncio.Event()
+                    release_ev[0] = asyncio.Event()
+                    orig_conc = _ex_c.RECONCILE_POC_CONCURRENCY
+                    try:
+                        _ex_c.RECONCILE_POC_CONCURRENCY = 2
+                        t_rec2 = asyncio.create_task(ex.reconcile_open_contracts(conn, now_utc=t0 + timedelta(minutes=32)))
+                        await asyncio.wait_for(barrier_ev[0].wait(), timeout=2.0)
+                        for _ in range(5):
+                            await asyncio.sleep(0)
+                        assert in_flight == 2 and max_in_flight == 2, (in_flight, max_in_flight)
+                        release_ev[0].set()
+                        await t_rec2
+                    finally:
+                        _ex_c.RECONCILE_POC_CONCURRENCY = orig_conc
+                    assert max_in_flight == 2, f"expected semaphore cap == 2, got {max_in_flight}"
+                    assert ex.consecutive_reconcile_errors == 0
+                    assert conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status='open'").fetchone()[0] == 0
+            finally:
+                conn.close()
+
+    asyncio.run(_case_concurrent_poc())
+
+    # 1b. Blocking #1 regression: due multiplier timed sell MUST run sequentially BEFORE an unrelated row's 1001 close
+    async def _case_due_multiplier_sequential_isolation() -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q_mult.sqlite"
+            log_d = Path(td) / "logs"
+            conn = _ex_c.connect_sota_queue(db)
+            t0 = datetime(2026, 12, 2, 19, 0, tzinfo=timezone.utc)
+            for idx, (cid, fam, exp_min) in enumerate((("400001", "multiplier", 30), ("400002", "risefall", 60))):
+                _, sid = _ex_c.enqueue_sota_signal(
+                    conn,
+                    {
+                        "book_id": f"USDJPY.m{idx}.v1",
+                        "pair": "USDJPY",
+                        "horizon_minutes": exp_min,
+                        "side": "UP",
+                        "lane": "wall",
+                        "offset_id": 0,
+                        "signal_close_utc": t0.isoformat(),
+                        "effective_floor": 0.56,
+                        "calibrated_win_prob": 0.60,
+                    },
+                )
+                conn.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid,))
+                conn.execute(
+                    "INSERT INTO sota_contracts (contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family, proposal_id, buy_price_cents, payout_cents, status, opened_utc, expected_expiry_utc, raw_hash) "
+                    "VALUES (?, ?, ?, 'USDJPY', ?, 'UP', ?, ?, 100, 0, 'open', ?, ?, 'h')",
+                    (cid, sid, f"USDJPY.m{idx}.v1", exp_min, fam, f"pm{idx}", t0.isoformat(), (t0 + timedelta(minutes=exp_min)).isoformat()),
+                )
+            conn.commit()
+            wire_order: list[str] = []
+
+            class _MultCloseWS:
+                def __init__(self) -> None:
+                    self._q: asyncio.Queue[str | None] = asyncio.Queue()
+                    self._sold = False
+
+                async def send(self, text: str) -> None:
+                    msg = _json_c.loads(text)
+                    rid = msg.get("req_id")
+                    if "balance" in msg:
+                        await self._q.put(_json_c.dumps({"req_id": rid, "balance": {"loginid": "DMO55667788", "currency": "USD", "balance": 1000.0}}))
+                    elif "time" in msg:
+                        await self._q.put(_json_c.dumps({"req_id": rid, "time": int(t0.timestamp())}))
+                    elif "sell" in msg:
+                        wire_order.append(f"sell:{msg['sell']}")
+                        self._sold = True
+                        await self._q.put(_json_c.dumps({"req_id": rid, "sell": {"sold_for": 1.40}}))
+                    elif "proposal_open_contract" in msg:
+                        cid_s = str(msg["contract_id"])
+                        wire_order.append(f"poc:{cid_s}")
+                        if cid_s == "400001":
+                            if self._sold:
+                                await self._q.put(_json_c.dumps({"req_id": rid, "proposal_open_contract": {"contract_id": "400001", "status": "won", "is_sold": 1, "sell_price": 1.40, "profit": 0.40}}))
+                            else:
+                                await self._q.put(_json_c.dumps({"req_id": rid, "proposal_open_contract": {"contract_id": "400001", "status": "open", "is_sold": 0, "is_valid_to_sell": 1}}))
+                        else:
+                            # Unrelated second row encounters 1001 connection lifetime close!
+                            await self._q.put(None)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    await self._q.put(None)
+
+                async def recv(self) -> str:
+                    item = await self._q.get()
+                    if item is None:
+                        raise websockets.exceptions.ConnectionClosedError(
+                            websockets.frames.Close(1001, "connection lifetime exceeded"), None
+                        )
+                    return item
+
+            ws_count = [0]
+
+            def _open_mult_ws(_u: str) -> _MultCloseWS:
+                ws_count[0] += 1
+                return _MultCloseWS()
+
+            cli = _ex_c.SotaDerivAsyncClient(
+                "wss://api.derivws.com/trading/v1/options/ws/demo?otp=test",
+                allow_buy=True,
+                expected_account_id="DMO55667788",
+                ws_opener=_open_mult_ws,
+                ping_interval=None,
+            )
+            env = _ex_c.DerivEnv(pat="dummy-pat", account_id="DMO55667788", app_id="1089")
+            ex = _ex_c.SotaTradeExecutor(
+                account_mode="demo",
+                stake_usd=1.0,
+                db_path=db,
+                log_dir=log_d,
+                risk_cfg=_ex_c.RiskBreakerConfig(),
+                env=env,
+            )
+            ex.client = cli
+            try:
+                async with cli:
+                    await ex.ensure_authenticated(timeout=3.0)
+                    await ex.reconcile_open_contracts(conn, now_utc=t0 + timedelta(minutes=31))
+                    rows = dict(conn.execute("SELECT contract_id, status FROM sota_contracts").fetchall())
+                    assert rows == {"400001": "won", "400002": "open"}, (rows, wire_order)
+                    assert wire_order[:3] == ["poc:400001", "sell:400001", "poc:400001"], wire_order
+            finally:
+                conn.close()
+
+    asyncio.run(_case_due_multiplier_sequential_isolation())
+
+    # 2. CancelledError MUST propagate through concurrent POC gather (never swallowed as reconcile_error)
+    async def _case_cancel_propagation() -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q_cancel.sqlite"
+            conn = _ex_c.connect_sota_queue(db)
+            t0 = datetime(2026, 12, 2, 19, 0, tzinfo=timezone.utc)
+            for i in range(3):
+                _, sid = _ex_c.enqueue_sota_signal(
+                    conn,
+                    {
+                        "book_id": f"USDJPY.c{i}.v1",
+                        "pair": "USDJPY",
+                        "horizon_minutes": 30,
+                        "side": "UP",
+                        "lane": "wall",
+                        "offset_id": 0,
+                        "signal_close_utc": t0.isoformat(),
+                        "effective_floor": 0.56,
+                        "calibrated_win_prob": 0.60,
+                    },
+                )
+                conn.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid,))
+                conn.execute(
+                    "INSERT INTO sota_contracts (contract_id, signal_id, book_id, pair, horizon_minutes, side, proposal_id, buy_price_cents, payout_cents, status, opened_utc, expected_expiry_utc, raw_hash) "
+                    "VALUES (?, ?, ?, 'USDJPY', 30, 'UP', ?, 100, 182, 'open', ?, ?, 'h')",
+                    (f"30000{i}", sid, f"USDJPY.c{i}.v1", f"pc{i}", t0.isoformat(), (t0 + timedelta(minutes=30)).isoformat()),
+                )
+            conn.commit()
+            entered = asyncio.Event()
+
+            class _HangClient:
+                stats = {"reconnects": 0}
+
+                async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                    entered.set()
+                    await asyncio.sleep(10.0)
+                    return {}
+
+            ex = _ex_c.SotaTradeExecutor(
+                account_mode="demo",
+                stake_usd=1.0,
+                db_path=db,
+                log_dir=Path(td) / "logs",
+                risk_cfg=_ex_c.RiskBreakerConfig(),
+            )
+            ex.client = _HangClient()
+            task = asyncio.create_task(ex.reconcile_open_contracts(conn, now_utc=t0 + timedelta(minutes=10)))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            task.cancel()
+            got_cancel = False
+            try:
+                await task
+            except asyncio.CancelledError:
+                got_cancel = True
+            conn.close()
+            assert got_cancel, "CancelledError was swallowed during concurrent reconcile_open_contracts"
+            assert ex.consecutive_reconcile_errors == 0
+
+    asyncio.run(_case_cancel_propagation())
+
+    # 3. End-to-end run_integrated_vps_loop: pre-boundary periodic yield, post_reconcile_deadline_exceeded log, and zero standby spam
+    repo_real = Path(__file__).resolve().parents[1]
+
+    def _run_loop_case(case: str) -> tuple[list[dict[str, Any]], list[float]]:
+        seed_end = int(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc).timestamp())
+        is_ext = case in ("external_wm_ready", "external_wm_expired")
+        wall_box = [
+            float(seed_end + 58.0)
+            if case in ("boundary_yield", "external_wm_ready", "external_wm_expired")
+            else float(seed_end + 59.0)
+        ]
+        rec_walls: list[float] = []
+        pub_ws_list: list[Any] = []
+        pub_cli_cnt = [0]
+        pub_subs_cnt = [0]
+        probe2_entered = asyncio.Event()
+        probe2_release = asyncio.Event()
+
+        class _SimplePubWS:
+            def __init__(self, closed_all: bool, cli_idx: int) -> None:
+                self._q: asyncio.Queue[str | None] = asyncio.Queue()
+                self._closed_all = closed_all
+                self._cli_idx = cli_idx
+                self._sub_n = 0
+
+            async def send(self, text: str) -> None:
+                msg = _json_c.loads(text)
+                rid = msg.get("req_id")
+                sym = str(msg.get("ticks_history") or msg.get("ticks") or "")
+                if self._closed_all and ("ticks" in msg or "ticks_history" in msg):
+                    await self._q.put(_json_c.dumps({"req_id": rid, "error": {"code": "MarketIsClosed", "message": "This market is presently closed."}}))
+                    return
+                if case == "probe_adopt_skip" and self._cli_idx >= 2 and "ticks" in msg and self._sub_n == len(_ts_c.MAJORS) - 1:
+                    probe2_entered.set()
+                    await probe2_release.wait()
+                if "ticks_history" in msg:
+                    st = int(msg.get("start") or seed_end)
+                    en = int(msg.get("end") or (seed_end + 58))
+                    ts_arr = list(range(st, min(en, int(wall_box[0])) + 1, 10)) or [st]
+                    await self._q.put(_json_c.dumps({"req_id": rid, "history": {"times": ts_arr, "prices": [150.0] * len(ts_arr)}}))
+                elif "ticks" in msg:
+                    self._sub_n += 1
+                    pub_subs_cnt[0] += 1
+                    await self._q.put(
+                        _json_c.dumps(
+                            {
+                                "req_id": rid,
+                                "tick": {"symbol": sym, "epoch": int(wall_box[0]), "quote": 150.0},
+                                "subscription": {"id": f"sub_{self._cli_idx}_{self._sub_n}"},
+                            }
+                        )
+                    )
+                elif "forget" in msg:
+                    await self._q.put(_json_c.dumps({"req_id": rid, "forget": 1}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise websockets.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        class _SimpleAuthWS:
+            def __init__(self) -> None:
+                self._q: asyncio.Queue[str | None] = asyncio.Queue()
+
+            async def send(self, text: str) -> None:
+                msg = _json_c.loads(text)
+                rid = msg.get("req_id")
+                if "balance" in msg:
+                    await self._q.put(_json_c.dumps({"req_id": rid, "balance": {"loginid": "DMO55667788", "currency": "USD", "balance": 1000.0}}))
+                elif "time" in msg:
+                    await self._q.put(_json_c.dumps({"req_id": rid, "time": int(wall_box[0])}))
+                elif "proposal_open_contract" in msg:
+                    await self._q.put(_json_c.dumps({"req_id": rid, "proposal_open_contract": {"contract_id": str(msg["contract_id"]), "status": "open"}}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise websockets.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_home = root / "home"
+            f_home.mkdir()
+            f_repo = root / "repo"
+            _sh_c.copytree(repo_real / "books", f_repo / "books")
+            q_db = f_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+            q_db.parent.mkdir(parents=True, exist_ok=True)
+            log_d = f_repo / "logs" / "sota_runtime"
+            log_d.mkdir(parents=True, exist_ok=True)
+            tick_d = f_repo / "deriv_data" / "sota_ticks_1s"
+            tick_d.mkdir(parents=True, exist_ok=True)
+            rcpt = f_home / "rcpt.json"
+            rcpt.write_text(
+                _json_c.dumps(
+                    {
+                        "schema": "sota-credential-isolation-receipt/v1",
+                        "account_id": "DMO55667788",
+                        "account_mode": "demo",
+                        "legacy_credentials_revoked": True,
+                        "attested_by": "test",
+                        "attested_utc": "2026-11-27T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_min = seed_end - 1649 * 60
+            seed_ep = np.arange(base_min, seed_end + 1, 60, dtype=np.int64)
+            seed_px = np.full(len(seed_ep), 150.0, dtype=np.float64)
+            tbuf = _ts_c.LiveTickBuffer(pairs=["USDJPY"], store_dir=tick_d)
+            for p in tbuf.pairs:
+                tbuf.merge_sorted_ticks(p, seed_ep, seed_px)
+            tbuf.persist_snapshot(minute_boundary_epoch=(seed_end // 60) * 60)
+            c_q = _create_bound_v3_test_db(q_db, "DMO55667788")
+            c_q.close()
+
+            orig_cls = _ex_c.SotaDerivAsyncClient
+            orig_rec = _ex_c.SotaTradeExecutor.reconcile_open_contracts
+
+            class _InjClient(orig_cls):  # type: ignore[misc,valid-type]
+                def __init__(self, url: str = _ex_c.PUBLIC_WS_URL, **kw: Any):
+                    kw["ping_interval"] = None
+                    kw["app_ping_interval_s"] = None
+                    if "otp=" in str(url):
+                        kw["ws_opener"] = lambda _u: _SimpleAuthWS()
+                    else:
+                        pub_cli_cnt[0] += 1
+                        c_idx = pub_cli_cnt[0]
+
+                        def _open_pub_c(_u: str, ci: int = c_idx) -> _SimplePubWS:
+                            w = _SimplePubWS(closed_all=(case == "standby_no_spam"), cli_idx=ci)
+                            pub_ws_list.append(w)
+                            return w
+
+                        kw["ws_opener"] = _open_pub_c
+                    super().__init__(url=url, **kw)
+
+            async def _spy_reconcile(self_ex: Any, conn_ex: Any, *, now_utc: datetime | None = None) -> None:
+                rec_walls.append(float(wall_box[0]))
+                if case == "deadline_skip" and wall_box[0] >= seed_end + 61.0:
+                    wall_box[0] = float(seed_end + 64.7)
+                await orig_rec(self_ex, conn_ex, now_utc=now_utc)
+
+            args = _ex_c.build_parser().parse_args(
+                [
+                    "--run", "--phase1-policy", "--require-explicit-book-ids",
+                    "--account-mode", "demo", "--book-ids", "USDJPY.sota_ens5_m30_up.v1",
+                    "--max-open-contracts", "3", "--max-usd-factor-open", "3", "--max-jpy-factor-open", "3",
+                    "--tick-feed-mode", "external" if is_ext else "integrated",
+                    "--public-tick-slots", "1", "--tick-store-dir", str(tick_d),
+                    "--stake", "1.0", "--queue-db", str(q_db), "--log-dir", str(log_d),
+                    "--credential-isolation-receipt", str(rcpt),
+                    "--duration-seconds", "4.5" if case in ("boundary_yield", "external_wm_ready", "external_wm_expired") else "1.8",
+                ]
+            )
+            orig_t = _tm_c.time
+            orig_attrs = {
+                "SotaDerivAsyncClient": _ex_c.SotaDerivAsyncClient,
+                "connect_sota_queue_v3": _ex_c.connect_sota_queue_v3,
+                "request_authenticated_ws_url": _ex_c.request_authenticated_ws_url,
+                "assert_non_us_deriv_host": _ex_c.assert_non_us_deriv_host,
+                "canonical_pw_home": _ex_c.canonical_pw_home,
+                "canonical_sota_queue_path": _ex_c.canonical_sota_queue_path,
+                "LEXICAL_REPO_ROOT": _ex_c.LEXICAL_REPO_ROOT,
+                "RECONCILE_POLL_INTERVAL_S": _ex_c.RECONCILE_POLL_INTERVAL_S,
+                "HISTORY_REQUEST_SPACING_S": _ex_c.HISTORY_REQUEST_SPACING_S,
+                "LOOP_SLEEP_S": _ex_c.LOOP_SLEEP_S,
+            }
+            orig_env = {k: _os_c.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+            try:
+                _os_c.environ["DERIV_ACCOUNT_ID"] = "DMO55667788"
+                _os_c.environ["DERIV_APP_ID"] = "1089"
+                _os_c.environ["DERIV_PAT"] = "dummy-pat"
+                step_12_clock = [False]
+
+                def _wall_time() -> float:
+                    v = float(wall_box[0])
+                    if step_12_clock[0]:
+                        step_12_clock[0] = False
+                        wall_box[0] = float(seed_end + 61.2001)
+                    return v
+
+                _tm_c.time = _wall_time  # type: ignore[assignment]
+                _ex_c.SotaDerivAsyncClient = _InjClient  # type: ignore[misc]
+                _ex_c.SotaTradeExecutor.reconcile_open_contracts = _spy_reconcile  # type: ignore[method-assign]
+                _ex_c.request_authenticated_ws_url = lambda *a, **k: ("wss://api.derivws.com/trading/v1/options/ws/demo?otp=test", "options_otp")  # type: ignore[assignment]
+                _ex_c.assert_non_us_deriv_host = lambda *a, **k: None  # type: ignore[assignment]
+                _ex_c.canonical_pw_home = lambda: f_home  # type: ignore[assignment]
+                _ex_c.canonical_sota_queue_path = lambda _m, repo_root=None: q_db  # type: ignore[assignment]
+                _ex_c.LEXICAL_REPO_ROOT = f_repo  # type: ignore[misc]
+                _ex_c.RECONCILE_POLL_INTERVAL_S = 2.0 if case in ("boundary_yield", "external_wm_ready", "external_wm_expired") else 5.0
+                _ex_c.HISTORY_REQUEST_SPACING_S = 0.0
+                _ex_c.LOOP_SLEEP_S = 0.15 if case == "probe_adopt_skip" else 0.015
+
+                async def _drive() -> None:
+                    t_loop = asyncio.create_task(_ex_c.run_integrated_vps_loop(args))
+                    if case == "boundary_yield":
+                        for _ in range(100):
+                            if len(rec_walls) >= 1 and pub_subs_cnt[0] >= len(_ts_c.MAJORS):
+                                break
+                            await asyncio.sleep(0.02)
+                        await asyncio.sleep(0.08)
+                        assert len(rec_walls) == 1, f"expected exactly 1 startup reconcile, got {rec_walls}"
+                        # Hold at :58.0s past RECONCILE_POLL_INTERVAL_S=2.0s: periodic reconcile MUST defer!
+                        await asyncio.sleep(2.2)
+                        assert len(rec_walls) == 1, f"periodic reconcile fired inside pre-boundary yield window: {rec_walls}"
+                        # Hold at :00.5s: MUST still defer until :01.2s pre-score reconcile!
+                        wall_box[0] = float(seed_end + 60.5)
+                        await asyncio.sleep(0.12)
+                        assert not t_loop.done(), "loop exited prematurely before testing :01.5s boundary"
+                        assert len(rec_walls) == 1, f"periodic reconcile fired in [0.0, 1.2) pre-score window: {rec_walls}"
+                        # Cross :01.5s -> pre-score reconcile fires ONCE and scores cleanly!
+                        wall_box[0] = float(seed_end + 61.5)
+                        await asyncio.sleep(0.4)
+                        assert len(rec_walls) == 2, f"expected single pre-score reconcile at :01.5s, got {rec_walls}"
+                    elif case in ("external_wm_ready", "external_wm_expired"):
+                        for _ in range(100):
+                            if len(rec_walls) >= 1:
+                                break
+                            await asyncio.sleep(0.02)
+                        await asyncio.sleep(2.2)
+                        assert len(rec_walls) == 1, f"periodic reconcile fired inside external pre-boundary window: {rec_walls}"
+                        # Pass-2 Blocking regression: stepping +1.1999s -> +1.2001s across consecutive time() reads MUST NOT fire periodic reconcile!
+                        wall_box[0] = float(seed_end + 61.1999)
+                        step_12_clock[0] = True
+                        await asyncio.sleep(0.15)
+                        assert not t_loop.done(), "external loop exited prematurely across +1.2s handoff"
+                        assert len(rec_walls) == 1, f"periodic reconcile fired across +1.1999s/+1.2001s handoff: {rec_walls}"
+                        # At :01.3s watermark is still behind -> periodic reconcile MUST STAY deferred (Blocking #2)!
+                        wall_box[0] = float(seed_end + 61.3)
+                        await asyncio.sleep(0.15)
+                        assert not t_loop.done(), "external loop exited prematurely at +1.3s"
+                        assert len(rec_walls) == 1, f"periodic reconcile fired while awaiting external watermark: {rec_walls}"
+                        if case == "external_wm_ready":
+                            for p_e in tbuf.pairs:
+                                tbuf.merge_sorted_ticks(p_e, np.array([seed_end + 59], dtype=np.int64), np.array([150.0], dtype=np.float64))
+                            tbuf.persist_snapshot(minute_boundary_epoch=seed_end + 60)
+                            wall_box[0] = float(seed_end + 61.5)
+                            await asyncio.sleep(0.35)
+                            assert len(rec_walls) == 2, f"expected single pre-score reconcile after watermark publish: {rec_walls}"
+                        else:
+                            # Hold watermark behind past +4.5s -> expires window, logs BOTH events, releases periodic reconcile!
+                            wall_box[0] = float(seed_end + 64.6)
+                            await asyncio.sleep(0.25)
+                            assert len(rec_walls) == 2, f"periodic reconcile did not release after watermark expiry: {rec_walls}"
+                    elif case == "probe_adopt_skip":
+                        for _ in range(100):
+                            if len(rec_walls) >= 1 and pub_subs_cnt[0] >= len(_ts_c.MAJORS):
+                                break
+                            await asyncio.sleep(0.02)
+                        await asyncio.sleep(0.08)
+                        # Drop sole slot before boundary; hold replacement probe's final subscribe, complete it during 150ms loop sleep, then advance to +0.50s!
+                        await pub_ws_list[0].close()
+                        await asyncio.wait_for(probe2_entered.wait(), timeout=1.0)
+                        probe2_release.set()
+                        await asyncio.sleep(0.02)
+                        wall_box[0] = float(seed_end + 60.5)
+                        await asyncio.sleep(0.35)
+                    elif case == "deadline_skip":
+                        for _ in range(100):
+                            if len(rec_walls) >= 1 and pub_subs_cnt[0] >= len(_ts_c.MAJORS):
+                                break
+                            await asyncio.sleep(0.02)
+                        await asyncio.sleep(0.08)
+                        wall_box[0] = float(seed_end + 61.4)
+                        await asyncio.sleep(0.35)
+                    else:
+                        for _ in range(100):
+                            if any(
+                                "market_closed_standby" in p.read_text(encoding="utf-8")
+                                for p in (log_d / "sota_executor_demo").glob("*.jsonl")
+                            ):
+                                break
+                            await asyncio.sleep(0.02)
+                        wall_box[0] = float(seed_end + 66.0)
+                        await asyncio.sleep(0.25)
+                    await t_loop
+
+                asyncio.run(_drive())
+            finally:
+                _tm_c.time = orig_t  # type: ignore[assignment]
+                _ex_c.SotaTradeExecutor.reconcile_open_contracts = orig_rec  # type: ignore[method-assign]
+                for k_a, v_a in orig_attrs.items():
+                    setattr(_ex_c, k_a, v_a)
+                for k_e, v_e in orig_env.items():
+                    if v_e is None:
+                        _os_c.environ.pop(k_e, None)
+                    else:
+                        _os_c.environ[k_e] = v_e
+
+            evts: list[dict[str, Any]] = []
+            for lf in sorted(log_d.rglob("*.jsonl")):
+                for ln in lf.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        evts.append(_json_c.loads(ln))
+            return evts, rec_walls
+
+    seed_ep_ref = int(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc).timestamp())
+    ev_by, rec_by = _run_loop_case("boundary_yield")
+    assert rec_by[:2] == [float(seed_ep_ref + 58.0), float(seed_ep_ref + 61.5)], rec_by
+    assert len(rec_by) >= 2 and all(w == float(seed_ep_ref + 61.5) for w in rec_by[1:]), rec_by
+    assert any(e.get("event") == "book_scored" for e in ev_by), ev_by
+    assert not any(e.get("event") == "minute_scoring_skipped" for e in ev_by), ev_by
+
+    ev_er, rec_er = _run_loop_case("external_wm_ready")
+    assert rec_er[:2] == [float(seed_ep_ref + 58.0), float(seed_ep_ref + 61.5)], rec_er
+    assert any(e.get("event") == "book_scored" for e in ev_er), ev_er
+    assert not any(e.get("event") == "minute_scoring_skipped" for e in ev_er), ev_er
+
+    ev_ee, rec_ee = _run_loop_case("external_wm_expired")
+    assert rec_ee[:2] == [float(seed_ep_ref + 58.0), float(seed_ep_ref + 64.6)], rec_ee
+    assert not any(e.get("event") == "book_scored" for e in ev_ee), ev_ee
+    assert any(e.get("event") == "external_watermark_lag_skip" for e in ev_ee), ev_ee
+    skips_ee = [e for e in ev_ee if e.get("event") == "minute_scoring_skipped"]
+    assert len(skips_ee) == 1 and skips_ee[0]["reason"] == "external_watermark_lag_skip", skips_ee
+
+    ev_pa, _rec_pa = _run_loop_case("probe_adopt_skip")
+    assert not any(e.get("event") == "book_scored" for e in ev_pa), ev_pa
+    skips_pa = [e for e in ev_pa if e.get("event") == "minute_scoring_skipped"]
+    assert len(skips_pa) == 1 and skips_pa[0]["reason"] == "probe_adoption_minute_advanced", skips_pa
+
+    ev_ds, _rec_ds = _run_loop_case("deadline_skip")
+    assert not any(e.get("event") == "book_scored" for e in ev_ds), ev_ds
+    skips_ds = [e for e in ev_ds if e.get("event") == "minute_scoring_skipped"]
+    assert len(skips_ds) == 1, skips_ds
+    assert skips_ds[0]["reason"] == "post_reconcile_deadline_exceeded", skips_ds[0]
+    assert skips_ds[0]["pre_rec_elapsed_s"] < 4.5 and skips_ds[0]["post_rec_elapsed_s"] >= 4.5, skips_ds[0]
+
+    ev_sb, _rec_sb = _run_loop_case("standby_no_spam")
+    assert any(e.get("event") == "market_closed_standby" for e in ev_sb), ev_sb
+    assert not any(e.get("event") == "minute_scoring_skipped" for e in ev_sb), ev_sb
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -18901,6 +19580,7 @@ def main() -> int:
         test_dual_redundant_public_tick_slots,
         test_auth_ws_reconnect_identity_resilience,
         test_public_warmup_history_request_timeout_retry,
+        test_concurrent_reconcile_and_minute_skip_observability,
     ]
     for fn in tests:
         fn()
