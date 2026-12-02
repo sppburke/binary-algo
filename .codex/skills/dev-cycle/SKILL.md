@@ -256,14 +256,28 @@ Every review reports, in order:
 4. **Cleanliness** — ownership, duplication, seams, and unnecessary surface;
 5. evidence-backed findings with claim, falsifier/reproduction, shipped impact, and minimum fix.
 
-Verify every finding against the actual diff. Record `fixed | declined | deferred` with evidence and
-reason; a finding is fixed only when its affected checks pass, and effort, size, or churn is never
-a reason to decline. Fix all verified Blocking findings and rerun affected checks. After localized
-fixes, review only the unreviewed delta plus affected integration invariants. Restart full review
-only when a fix materially changes scope, architecture, authority, or a shared contract. Settle
-reviewer disagreements against the diff and the evidence; if a material question stays open and the
-reviewers are available, go back to them with the settled findings and only that question,
-including the strongest case against the emerging answer.
+Verify every finding against the actual diff and calibrate Blocking severity to concrete, realistic
+failures on the changed paths, their real callers, and binding contracts—never synthetic local
+faults, contrived test-only harness attacks, or pre-existing surfaces outside the authorized diff.
+Apply the §3 safeguard bar to review suggestions too: add a guard, wrapper, retry, or validation
+branch only for a binding contract or a demonstrated failure on this revision; do not layer
+iterative edge-case patches into defensive wrappers or expand the diff materially past the §1
+surface budget to chase hypothetical edge cases (flag unnecessary wrapper scaffolding as
+over-engineered and prune it back, or stop and consult the owner if scope genuinely must grow).
+
+Record `fixed | declined | deferred` for every finding with evidence and reason; a finding is fixed
+only when its affected checks pass, and effort or size alone is never a reason to decline a
+verified realistic defect—conversely, declining an unproven, synthetic, or out-of-scope finding
+with its rationale is required convergence discipline, not a shortcut. Fix all verified realistic
+Blocking findings in one batch and rerun affected checks. After localized fixes, review only the
+unreviewed delta plus directly affected integration invariants—never feed a fresh stateless
+reviewer the entire cumulative diff or re-open settled unchanged sections. Restart full review only
+when a fix materially changes scope, architecture, authority, or a shared contract. Once every
+verified realistic Blocking finding is fixed and tested (and any synthetic or out-of-scope items
+are recorded as declined), proceed to §7 rather than spinning extra full-diff passes to force a
+stateless approval. Settle reviewer disagreements against the diff and the evidence; if a material
+question stays open and the reviewers are available, go back to them with the settled findings and
+only that question, including the strongest case against the emerging answer.
 
 ## 7. Run the final local evidence gate
 
