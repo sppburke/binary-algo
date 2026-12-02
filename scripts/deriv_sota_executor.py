@@ -838,6 +838,22 @@ _ALL_MUTATION_KEYS = frozenset({"buy", "sell"})
 OUTBOUND_LOG_MAXLEN = 256
 _PING_REQ_ID_BASE = 1_000_000_000
 _MAX_ACTIVE_OPT_SEND_TASKS = 4
+_TRANSIENT_IDENTITY_ERR_PREFIXES = (
+    "stale transport generation ",
+    "not connected within request timeout",
+    "timeout waiting for ",
+    "timeout before send",
+    "websocket closed before send",
+    "connection lost:",
+    "connection lost during send:",
+    "connection lost during request:",
+    "transport send failed:",
+    "ws_send_timeout_uncertain:",
+)
+
+
+class _TransientAuthReconnectError(ExecutorError):
+    """Transient transport disconnect/rotation during auth identity establishment; safe to retry on replacement generation."""
 
 
 class SotaDerivAsyncClient(DerivAsyncClient):
@@ -906,6 +922,38 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         self._sub_lifecycle_lock = asyncio.Lock()
         self._pending_sub_registrations: int = 0
         self._resubscribing: bool = False
+        self._dead_ev = asyncio.Event()
+        self._state_ev = asyncio.Event()
+        self._transient_exhausted_otp_gen: int | None = None
+
+    def _notify_state_change(self) -> None:
+        ev = self._state_ev
+        self._state_ev = asyncio.Event()
+        ev.set()
+
+    def _latch_background_failure(
+        self, worker: str, error_class: str, error: str, *, mark_dead: bool = False
+    ) -> None:
+        super()._latch_background_failure(worker, error_class, error, mark_dead=mark_dead)
+        if mark_dead or self._dead is not None:
+            self._dead_ev.set()
+            self._notify_state_change()
+
+    @property
+    def is_terminal(self) -> bool:
+        return self._dead is not None or self._closing
+
+    def transient_exhausted_otp_generation(self) -> int | None:
+        if self._transient_exhausted_otp_gen is not None and self._transient_exhausted_otp_gen == self._generation:
+            return self._transient_exhausted_otp_gen
+        return None
+
+    def _mark_otp_gen_transiently_exhausted(self, gen: int) -> None:
+        if self._bootstrap_balance_used_gen != gen or self._dead is not None or self._closing:
+            return
+        self._transient_exhausted_otp_gen = gen
+        if self._generation == gen and self._ws is not None and self._ws is not self._retired_ws:
+            self._close_ws_once(self._ws, code=1012, reason="otp_bootstrap_transient_exhausted")
 
     @property
     def generation(self) -> int:
@@ -929,9 +977,67 @@ class SotaDerivAsyncClient(DerivAsyncClient):
 
     def is_identity_verified(self) -> bool:
         return (
-            self._has_verified_account_on_gen()
+            self.is_connected()
+            and self._has_verified_account_on_gen()
             and self._identity_bootstrap_complete_gen == self._generation
         )
+
+    async def wait_connected(self, *, timeout: float = 10.0, min_generation: int | None = None) -> int:
+        """Wait for an active WebSocket generation (>= min_generation if set), failing fast if closed or dead."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self._dead is not None:
+                raise DerivAPIError(f"client dead: {self._dead}")
+            if self._closing:
+                raise DerivAPIError("client closed")
+            if self._connected.is_set() and (min_generation is None or self._generation >= min_generation):
+                return self._generation
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise DerivAPIError("not connected within request timeout")
+            wait_coro = (
+                self._state_ev.wait()
+                if (min_generation is not None and self._connected.is_set())
+                else self._connected.wait()
+            )
+            conn_t = asyncio.create_task(wait_coro)
+            dead_t = asyncio.create_task(self._dead_ev.wait())
+            try:
+                done, pending = await asyncio.wait({conn_t, dead_t}, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+                for p_t in pending:
+                    p_t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except BaseException:
+                for t_c in (conn_t, dead_t):
+                    if not t_c.done():
+                        t_c.cancel()
+                await asyncio.gather(conn_t, dead_t, return_exceptions=True)
+                raise
+            if not done:
+                if self._dead is not None:
+                    raise DerivAPIError(f"client dead: {self._dead}")
+                if self._closing:
+                    raise DerivAPIError("client closed")
+                if self._connected.is_set() and (min_generation is None or self._generation >= min_generation):
+                    return self._generation
+                raise DerivAPIError("not connected within request timeout")
+
+    def _is_transient_identity_transport_error(self, exc: Exception, *, expected_gen: int) -> bool:
+        if self._dead is not None or self._closing:
+            return False
+        if isinstance(exc, _TransientAuthReconnectError):
+            return True
+        if isinstance(exc, DerivAPIError) and getattr(exc, "code", None) is not None:
+            return False
+        msg = str(exc)
+        if isinstance(exc, ExecutorError):
+            return msg.startswith("stale transport generation ")
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError, websockets.exceptions.ConnectionClosed)):
+            return True
+        if self._generation != expected_gen:
+            return True
+        return any(msg.startswith(p) for p in _TRANSIENT_IDENTITY_ERR_PREFIXES)
 
     def _invalidate_identity(self, *, clear_bootstrap_balance: bool = True) -> None:
         self._verified_generation = None
@@ -939,10 +1045,12 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         self._identity_bootstrap_complete_gen = None
         if clear_bootstrap_balance:
             self._bootstrap_balance_used_gen = None
+            self._transient_exhausted_otp_gen = None
 
     async def _open(self, *, refresh_url: bool = False) -> Any:
         self._invalidate_identity()
         self._generation += 1
+        self._notify_state_change()
         if refresh_url:
             await self._refresh_url()
         if self._ws_opener is not None:
@@ -1257,6 +1365,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
 
     async def _close_once(self) -> None:
         self._closing = True
+        self._dead_ev.set()
+        self._notify_state_change()
         self._connected.clear()
         self._invalidate_identity()
         self._frame_recv_ts.clear()
@@ -1363,6 +1473,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
 
     async def close(self) -> None:
         self._closing = True
+        self._dead_ev.set()
+        self._notify_state_change()
         self._connected.clear()
         self._invalidate_identity()
         while True:
@@ -1966,6 +2078,11 @@ class SotaDerivAsyncClient(DerivAsyncClient):
         timeout: float = 10.0,
     ) -> int:
         """Establish generation-bound identity via v3_authorize OR options_otp bootstrap balance, then venue time."""
+        if self._dead is not None:
+            raise ExecutorError(f"auth client dead: {self._dead}")
+        if self._closing:
+            raise ExecutorError("auth client closed")
+        deadline_mono = time.monotonic() + max(0.0, float(timeout))
         # Capture generation BEFORE waiting on _identity_lock so a queued OTP attempt cannot jump onto a replacement
         # generation and consume its single-use balance allowance.
         entry_gen = self._generation
@@ -1988,7 +2105,18 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             self._identity_epoch += 1
             my_epoch = self._identity_epoch
             self._invalidate_identity(clear_bootstrap_balance=False)
-        async with self._identity_lock:
+        rem_lock = deadline_mono - time.monotonic()
+        if rem_lock <= 0.0:
+            if not self._dead and not self._closing:
+                raise _TransientAuthReconnectError("auth identity handshake timed out before lock")
+            raise ExecutorError("auth identity handshake timed out before lock")
+        try:
+            await asyncio.wait_for(self._identity_lock.acquire(), timeout=rem_lock)
+        except asyncio.TimeoutError:
+            if not self._dead and not self._closing:
+                raise _TransientAuthReconnectError("auth identity lock timed out") from None
+            raise ExecutorError("auth identity lock timed out") from None
+        try:
             if share_otp:
                 assert shared_gen is not None and shared_epoch is not None
                 if (
@@ -1997,18 +2125,39 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     or not self.is_identity_verified()
                     or self._verified_account_id != account_id
                 ):
+                    if not self._dead and not self._closing and (
+                        self._generation != shared_gen
+                        or not self.is_connected()
+                        or self._transient_exhausted_otp_gen == shared_gen
+                    ):
+                        raise _TransientAuthReconnectError("shared OTP bootstrap failed or superseded")
                     raise ExecutorError("shared OTP bootstrap failed or superseded")
-                venue_ep = await self.fetch_venue_time_epoch(timeout=timeout, expected_generation=shared_gen)
+                rem_sh_t = deadline_mono - time.monotonic()
+                if rem_sh_t <= 0.0:
+                    if not self._dead and not self._closing:
+                        raise _TransientAuthReconnectError("shared OTP venue clock timed out")
+                    raise ExecutorError("shared OTP venue clock timed out")
+                try:
+                    venue_ep = await self.fetch_venue_time_epoch(timeout=rem_sh_t, expected_generation=shared_gen)
+                except Exception as exc:
+                    safe_sh_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)[:180]
+                    if self._is_transient_identity_transport_error(exc, expected_gen=shared_gen):
+                        raise _TransientAuthReconnectError(f"shared OTP venue clock failed: {safe_sh_msg}") from None
+                    raise
                 if (
                     self._generation != shared_gen
                     or self._identity_epoch != shared_epoch
                     or not self.is_identity_verified()
                     or self._verified_account_id != account_id
                 ):
+                    if not self._dead and not self._closing and (self._generation != shared_gen or not self.is_connected()):
+                        raise _TransientAuthReconnectError("shared OTP bootstrap superseded during venue clock")
                     raise ExecutorError("shared OTP bootstrap superseded during venue clock")
                 return venue_ep
             if self._generation != entry_gen:
                 self._invalidate_identity(clear_bootstrap_balance=False)
+                if not self._dead and not self._closing:
+                    raise _TransientAuthReconnectError("transport rotated while waiting for identity lock")
                 raise ExecutorError("transport rotated while waiting for identity lock")
             if my_epoch != self._identity_epoch:
                 self._invalidate_identity(clear_bootstrap_balance=False)
@@ -2018,13 +2167,20 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             if transport_kind == "options_otp":
                 self._in_flight_otp = (gen, account_id, account_mode, my_epoch)
             try:
+                rem_auth = deadline_mono - time.monotonic()
+                if rem_auth <= 0.0:
+                    if not self._dead and not self._closing:
+                        raise _TransientAuthReconnectError("auth identity handshake timed out before request")
+                    raise ExecutorError("auth identity handshake timed out before request")
                 if transport_kind == "v3_authorize":
                     try:
                         auth_resp = await self.request_identity(
-                            {"authorize": pat}, timeout=timeout, expected_generation=gen
+                            {"authorize": pat}, timeout=rem_auth, expected_generation=gen
                         )
                     except Exception as exc:
                         safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
+                        if self._is_transient_identity_transport_error(exc, expected_gen=gen):
+                            raise _TransientAuthReconnectError(f"v3_authorize failed: {safe_msg}") from None
                         raise ExecutorError(f"v3_authorize failed: {safe_msg}") from None
                     info = auth_resp.get("authorize") or {}
                     loginid = str(info.get("loginid") or "").strip()
@@ -2045,10 +2201,13 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 elif transport_kind == "options_otp":
                     try:
                         bal_resp = await self.request_identity(
-                            {"balance": 1}, timeout=timeout, expected_generation=gen
+                            {"balance": 1}, timeout=rem_auth, expected_generation=gen
                         )
                     except Exception as exc:
                         safe_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)
+                        if self._is_transient_identity_transport_error(exc, expected_gen=gen):
+                            self._mark_otp_gen_transiently_exhausted(gen)
+                            raise _TransientAuthReconnectError(f"OTP bootstrap balance failed: {safe_msg}") from None
                         raise ExecutorError(f"OTP bootstrap balance failed: {safe_msg}") from None
                     binfo = bal_resp.get("balance") or {}
                     loginid = str(binfo.get("loginid") or "").strip()
@@ -2073,12 +2232,29 @@ class SotaDerivAsyncClient(DerivAsyncClient):
 
                 if gen != self._generation or my_epoch != self._identity_epoch:
                     self._invalidate_identity(clear_bootstrap_balance=False)
+                    if gen != self._generation and not self._dead and not self._closing:
+                        raise _TransientAuthReconnectError("transport rotated or superseded during identity establishment")
                     raise ExecutorError("transport rotated or superseded during identity establishment")
                 self._verified_generation = gen
                 self._verified_account_id = account_id
                 # Fetch verified venue clock on same generation; clear verification immediately on ANY failure/cancel (MAJOR #1)!
                 try:
-                    venue_ep = await self.fetch_venue_time_epoch(timeout=timeout, expected_generation=gen)
+                    rem_time = deadline_mono - time.monotonic()
+                    if rem_time <= 0.0:
+                        if transport_kind == "options_otp":
+                            self._mark_otp_gen_transiently_exhausted(gen)
+                        if not self._dead and not self._closing:
+                            raise _TransientAuthReconnectError("venue clock bootstrap timed out")
+                        raise ExecutorError("venue clock bootstrap timed out")
+                    try:
+                        venue_ep = await self.fetch_venue_time_epoch(timeout=rem_time, expected_generation=gen)
+                    except Exception as exc:
+                        safe_t_msg = _scrub_secret_text(str(exc), pat=pat, account_id=account_id)[:180]
+                        if self._is_transient_identity_transport_error(exc, expected_gen=gen):
+                            if transport_kind == "options_otp":
+                                self._mark_otp_gen_transiently_exhausted(gen)
+                            raise _TransientAuthReconnectError(f"venue clock bootstrap failed: {safe_t_msg}") from None
+                        raise
                     if (
                         gen != self._generation
                         or my_epoch != self._identity_epoch
@@ -2086,6 +2262,12 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                         or not self.is_connected()
                     ):
                         self._invalidate_identity(clear_bootstrap_balance=False)
+                        if (gen != self._generation or not self.is_connected()) and not self._dead and not self._closing:
+                            if transport_kind == "options_otp":
+                                self._mark_otp_gen_transiently_exhausted(gen)
+                            raise _TransientAuthReconnectError(
+                                "transport rotated, invalidated, or superseded during venue clock bootstrap"
+                            )
                         raise ExecutorError("transport rotated, invalidated, or superseded during venue clock bootstrap")
                     self._identity_bootstrap_complete_gen = gen
                     return venue_ep
@@ -2095,6 +2277,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             finally:
                 if transport_kind == "options_otp" and self._in_flight_otp == (gen, account_id, account_mode, my_epoch):
                     self._in_flight_otp = None
+        finally:
+            self._identity_lock.release()
 
     def _record_stream_error(self, sub: Subscription, err_obj: Any) -> str | None:
         raw_ec = err_obj.get("code") if isinstance(err_obj, dict) else None
@@ -2560,6 +2744,8 @@ class SotaDerivAsyncClient(DerivAsyncClient):
             attempts += 1
             if self.reconnect_max_attempts is not None and attempts > self.reconnect_max_attempts:
                 self._dead = f"reconnect exhausted after {attempts - 1} attempts"
+                self._dead_ev.set()
+                self._notify_state_change()
                 self._fail_pending(DerivAPIError(self._dead))
                 self._emit("reconnect_exhausted", attempts=attempts - 1)
                 return False
@@ -2567,7 +2753,17 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                 self._ws = await self._open(refresh_url=self._url_factory is not None)
                 break
             except Exception as open_exc:
-                self._emit("reconnect_failed", attempt=attempts, error=str(open_exc)[:120])
+                open_err_s = str(open_exc)[:120]
+                if isinstance(open_exc, ExecutorError) or (
+                    self.expected_account_id is not None and bool(re.search(r"HTTP (?:401|403)\b", str(open_exc)))
+                ):
+                    self._dead = f"permanent reconnect error: {open_err_s}"
+                    self._dead_ev.set()
+                    self._notify_state_change()
+                    self._fail_pending(DerivAPIError(self._dead))
+                    self._emit("reconnect_permanent_failure", attempt=attempts, error=open_err_s)
+                    return False
+                self._emit("reconnect_failed", attempt=attempts, error=open_err_s)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self.reconnect_cap_s)
         if self._closing:
@@ -2670,6 +2866,7 @@ class SotaDerivAsyncClient(DerivAsyncClient):
                     self._sticky_non_closed_error = inc_msg
         self._last_frame_at = time.monotonic()
         self._connected.set()
+        self._notify_state_change()
         self.stats["resubscribe_latency_s"].append(round(time.monotonic() - t0, 3))
         return True
 
@@ -4949,23 +5146,79 @@ class SotaTradeExecutor:
             return await self.client.request_public_read(payload, timeout=timeout)
         return await self.client.request(payload, timeout=timeout)
 
-    async def ensure_authenticated(self) -> None:
+    async def ensure_authenticated(self, *, timeout: float = 10.0) -> None:
         """Verify server-side account loginid, USD currency, virtual/real mode & venue clock across reconnects."""
         if self.client is None or self.env is None:
             return
         if isinstance(self.client, SotaDerivAsyncClient):
             if self.client.is_identity_verified():
                 return
-            self._set_venue_time_epoch(
-                await self.client.establish_identity(
-                    account_id=self.env.account_id,
-                    account_mode=self.account_mode,
-                    transport_kind=self.transport_kind,
-                    pat=self.env.pat,
-                    timeout=10.0,
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            last_transient: _TransientAuthReconnectError | None = None
+            for attempt in range(5):
+                if self.client.is_identity_verified():
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                ex_gen = (
+                    self.client.transient_exhausted_otp_generation()
+                    if self.transport_kind == "options_otp"
+                    else None
                 )
-            )
-            return
+                try:
+                    await self.client.wait_connected(
+                        timeout=rem,
+                        min_generation=(ex_gen + 1) if ex_gen is not None else None,
+                    )
+                except DerivAPIError as exc:
+                    safe_c = _scrub_secret_text(str(exc), pat=self.env.pat, account_id=self.env.account_id)[:180]
+                    if self.client.is_terminal:
+                        raise ExecutorError(f"auth client unavailable: {safe_c}") from None
+                    last_transient = _TransientAuthReconnectError(
+                        "auth OTP bootstrap awaiting replacement generation"
+                        if ex_gen is not None
+                        else f"auth client not connected: {safe_c}"
+                    )
+                    break
+                if self.client.is_identity_verified():
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    last_transient = _TransientAuthReconnectError("auth identity handshake timed out after reconnect")
+                    break
+                gen_before = self.client.generation
+                try:
+                    self._set_venue_time_epoch(
+                        await self.client.establish_identity(
+                            account_id=self.env.account_id,
+                            account_mode=self.account_mode,
+                            transport_kind=self.transport_kind,
+                            pat=self.env.pat,
+                            timeout=rem,
+                        )
+                    )
+                    return
+                except _TransientAuthReconnectError as exc:
+                    last_transient = exc
+                    safe_r = _scrub_secret_text(str(exc), pat=self.env.pat, account_id=self.env.account_id)[:180]
+                    if self.client.is_terminal:
+                        raise ExecutorError(safe_r) from None
+                    self._safe_log(
+                        "auth_identity_reconnect_retry",
+                        attempt=attempt + 1,
+                        generation_before=gen_before,
+                        generation_now=self.client.generation,
+                        error=safe_r,
+                    )
+                    if self.client.generation == gen_before and self.client.is_connected() and (
+                        self.transport_kind != "options_otp"
+                        or self.client.transient_exhausted_otp_generation() is None
+                    ):
+                        await asyncio.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            if last_transient is not None:
+                raise last_transient
+            raise _TransientAuthReconnectError("auth identity handshake timed out during reconnect")
 
         reconnects = int(getattr(self.client, "stats", {}).get("reconnects", 0))
         if reconnects == self._authorized_reconnect_epoch:
@@ -5120,7 +5373,18 @@ class SotaTradeExecutor:
                 return {"signal_id": signal_id, "status": st_rv, "reason": rsn_rv}
 
         assert self.client is not None
-        await self.ensure_authenticated()
+        try:
+            await self.ensure_authenticated()
+        except _TransientAuthReconnectError as exc:
+            st_a = self._reject_status_for(conn, "terminal_skip")
+            _set_sig_status(st_a, "auth_reconnect_unavailable", now)
+            safe_sig_err = _scrub_secret_text(
+                str(exc),
+                pat=(self.env.pat if self.env is not None else ""),
+                account_id=(self.env.account_id if self.env is not None else ""),
+            )[:240]
+            self._safe_log("signal_auth_unavailable", signal_id=signal_id, error=safe_sig_err)
+            return {"signal_id": signal_id, "status": st_a, "reason": "auth_reconnect_unavailable"}
         expected_gen = self.client.generation if isinstance(self.client, SotaDerivAsyncClient) else None
         # MAJOR #1: Refresh same-generation venue clock on v3 before cooldown admission so cooldown never goes stale!
         if is_v3 and isinstance(self.client, SotaDerivAsyncClient):
@@ -5895,7 +6159,40 @@ class SotaTradeExecutor:
 
     async def reconcile_open_contracts(self, conn: sqlite3.Connection, *, now_utc: datetime | None = None) -> None:
         assert self.client is not None
-        await self.ensure_authenticated()
+        try:
+            await self.ensure_authenticated()
+        except _TransientAuthReconnectError as auth_exc:
+            open_cnt = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status = 'open'").fetchone()[0])
+            unk_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent', 'buy_unknown')").fetchone()[0]
+            )
+            has_exposure = (open_cnt > 0) or (unk_cnt > 0)
+            safe_rec_err = _scrub_secret_text(
+                str(auth_exc),
+                pat=(self.env.pat if self.env is not None else ""),
+                account_id=(self.env.account_id if self.env is not None else ""),
+            )[:240]
+            if has_exposure:
+                self.consecutive_reconcile_errors += 1
+                self._safe_log(
+                    "reconcile_auth_transient_error",
+                    exposed=True,
+                    open_contracts=open_cnt,
+                    buy_unknown=unk_cnt,
+                    consecutive_reconcile_errors=self.consecutive_reconcile_errors,
+                    error=safe_rec_err,
+                )
+                if self.consecutive_reconcile_errors >= 5:
+                    self.trip_kill_switch("consecutive_reconcile_errors", count=self.consecutive_reconcile_errors)
+            else:
+                self._safe_log(
+                    "reconcile_auth_transient_error",
+                    exposed=False,
+                    open_contracts=0,
+                    buy_unknown=0,
+                    error=safe_rec_err,
+                )
+            return
         is_v3 = self._is_v3_conn(conn)
         now = (now_utc or utc_now()).astimezone(timezone.utc)
         errors = await self._reconcile_uncertain_signals(conn, now)

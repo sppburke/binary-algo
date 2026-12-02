@@ -17862,6 +17862,641 @@ def test_dual_redundant_public_tick_slots() -> None:
 
     asyncio.run(_check_aexit_cancel_preservation())
 
+
+def test_auth_ws_reconnect_identity_resilience() -> None:
+    """Verify Option 1 auth-WS reconnect race fix, transient retry, flat vs exposed 5-strike KILL, and permanent fail-closed."""
+    import asyncio
+    import json as _json_a
+    import tempfile
+    import time
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    import websockets.exceptions as _ws_exc
+    import websockets.frames as _ws_fr
+
+    import deriv_sota_executor as _ex_a
+
+    class _AuthRaceFakeWS:
+        def __init__(
+            self,
+            *,
+            account_id: str = "DMO12345678",
+            currency: str = "USD",
+            is_virtual: int = 1,
+            hold_eof: asyncio.Event | None = None,
+            drop_on_balance: bool = False,
+            drop_on_authorize: bool = False,
+            drop_on_time: bool = False,
+            hang_time: bool = False,
+            api_error_code: str | None = None,
+            settle_poc: bool = False,
+        ) -> None:
+            self._q: asyncio.Queue[str | BaseException] = asyncio.Queue()
+            self.account_id = account_id
+            self.currency = currency
+            self.is_virtual = is_virtual
+            self.hold_eof = hold_eof
+            self.drop_on_balance = drop_on_balance
+            self.drop_on_authorize = drop_on_authorize
+            self.drop_on_time = drop_on_time
+            self.hang_time = hang_time
+            self.api_error_code = api_error_code
+            self.settle_poc = settle_poc
+            self.sent: list[dict[str, Any]] = []
+            self._closed = False
+
+        async def send(self, txt: str) -> None:
+            m = _json_a.loads(txt)
+            self.sent.append(m)
+            rid = m["req_id"]
+            if self.api_error_code is not None and ("balance" in m or "authorize" in m):
+                await self._q.put(_json_a.dumps({"req_id": rid, "error": {"code": self.api_error_code, "message": "denied"}}))
+                return
+            if "balance" in m:
+                if self.drop_on_balance:
+                    await self._q.put(_ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None))
+                    return
+                await self._q.put(
+                    _json_a.dumps(
+                        {
+                            "req_id": rid,
+                            "balance": {
+                                "loginid": self.account_id,
+                                "currency": self.currency,
+                                "is_virtual": self.is_virtual,
+                                "balance": 1000.0,
+                            },
+                        }
+                    )
+                )
+            elif "authorize" in m:
+                if self.drop_on_authorize:
+                    await self._q.put(_ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None))
+                    return
+                await self._q.put(
+                    _json_a.dumps(
+                        {
+                            "req_id": rid,
+                            "authorize": {
+                                "loginid": self.account_id,
+                                "currency": self.currency,
+                                "is_virtual": self.is_virtual,
+                            },
+                        }
+                    )
+                )
+            elif "time" in m:
+                if self.drop_on_time:
+                    await self._q.put(_ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None))
+                    return
+                if self.hang_time:
+                    return
+                await self._q.put(_json_a.dumps({"req_id": rid, "time": 1796200000}))
+            elif "proposal_open_contract" in m:
+                cid = m["contract_id"]
+                poc: dict[str, Any] = {
+                    "contract_id": cid,
+                    "status": "won" if self.settle_poc else "open",
+                    "is_sold": 1 if self.settle_poc else 0,
+                    "buy_price": 1.0,
+                    "sell_price": 1.82 if self.settle_poc else None,
+                    "profit": 0.82 if self.settle_poc else 0.0,
+                }
+                await self._q.put(_json_a.dumps({"req_id": rid, "proposal_open_contract": poc}))
+
+        async def recv(self) -> str:
+            if self.hold_eof is not None:
+                await self.hold_eof.wait()
+                raise _ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None)
+            item = await self._q.get()
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        async def close(self, *a: Any, **kw: Any) -> None:
+            if not self._closed:
+                self._closed = True
+                await self._q.put(_ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "close"), None))
+
+    def _mk_exec(td_p: Path, *, acct: str = "DMO12345678", tk: str = "options_otp") -> tuple[Any, Any]:
+        db = td_p / "q.sqlite"
+        conn = _ex_a.connect_sota_queue(db)
+        env = _ex_a.DerivEnv(pat="fake-pat-secret", app_id="1089", account_id=acct)
+        ex_i = _ex_a.SotaTradeExecutor(
+            account_mode="demo",
+            stake_usd=1.0,
+            db_path=db,
+            log_dir=td_p / "logs",
+            risk_cfg=_ex_a.RiskBreakerConfig(),
+            env=env,
+        )
+        ex_i.transport_kind = tk
+        return conn, ex_i
+
+    async def _run_all() -> None:
+        # 1. Exact 2026-12-01T17:57:25Z incident reproducer: gen-1 disconnected while reconnecting to gen-2!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex1 = _mk_exec(Path(td))
+            try:
+                hold_eof = asyncio.Event()
+                socks1: list[_AuthRaceFakeWS] = []
+
+                def _open1(_u: str) -> _AuthRaceFakeWS:
+                    ws = _AuthRaceFakeWS(hold_eof=hold_eof if not socks1 else None)
+                    socks1.append(ws)
+                    return ws
+
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=_open1,
+                    reconnect_base_s=0.02,
+                    app_ping_interval_s=None,
+                ) as cli1:
+                    ex1.client = cli1
+                    cli1._connected.clear()
+                    rec_t = asyncio.create_task(ex1.reconcile_open_contracts(conn))
+                    await asyncio.sleep(0.02)
+                    hold_eof.set()
+                    await rec_t
+                    assert cli1.generation == 2 and cli1.is_identity_verified()
+                    assert ex1.last_venue_time_epoch == 1796200000
+                    assert ex1.consecutive_reconcile_errors == 0
+                    assert sum(1 for m in socks1[0].sent if "balance" in m) == 0
+                    assert sum(1 for m in socks1[1].sent if "balance" in m) == 1
+                    # Also verify is_identity_verified() requires is_connected()!
+                    cli1._connected.clear()
+                    assert not cli1.is_identity_verified()
+                    cli1._connected.set()
+                    assert cli1.is_identity_verified()
+            finally:
+                conn.close()
+
+        # 2. Mid-handshake disconnect during options_otp balance, options_otp time, and v3_authorize retries onto gen-2!
+        for mode_label, tk, acct, kw1 in (
+            ("otp_drop_balance", "options_otp", "DMO12345678", {"drop_on_balance": True}),
+            ("otp_drop_time", "options_otp", "DMO12345678", {"drop_on_time": True}),
+            ("v3_drop_authorize", "v3_authorize", "VRTC123456", {"drop_on_authorize": True}),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                conn, ex2 = _mk_exec(Path(td), acct=acct, tk=tk)
+                try:
+                    socks2: list[_AuthRaceFakeWS] = []
+
+                    def _open2(_u: str, _acct: str = acct, _kw1: dict[str, Any] = kw1) -> _AuthRaceFakeWS:
+                        ws = _AuthRaceFakeWS(account_id=_acct, **(_kw1 if not socks2 else {}))
+                        socks2.append(ws)
+                        return ws
+
+                    url2 = (
+                        "wss://ws.derivws.com/websockets/v3?app_id=1089"
+                        if tk == "v3_authorize"
+                        else "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok"
+                    )
+                    async with _ex_a.SotaDerivAsyncClient(
+                        url2,
+                        allow_buy=False,
+                        expected_account_id=acct,
+                        ws_opener=_open2,
+                        reconnect_base_s=0.01,
+                        app_ping_interval_s=None,
+                    ) as cli2:
+                        ex2.client = cli2
+                        await ex2.ensure_authenticated(timeout=3.0)
+                        assert cli2.generation == 2 and cli2.is_identity_verified(), f"{mode_label} failed: gen={cli2.generation}"
+                        assert ex2.last_venue_time_epoch == 1796200000
+                        if tk == "options_otp":
+                            assert sum(1 for m in socks2[1].sent if "balance" in m) == 1
+                finally:
+                    conn.close()
+
+        # 3. Half-verified options_otp (balance ok on gen-1, time hangs without disconnect): MUST NOT re-send balance on gen-1!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex3 = _mk_exec(Path(td))
+            try:
+                ws3 = _AuthRaceFakeWS(hang_time=True)
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws3,
+                    app_ping_interval_s=None,
+                ) as cli3:
+                    ex3.client = cli3
+                    try:
+                        await ex3.ensure_authenticated(timeout=0.12)
+                        raise AssertionError("expected _TransientAuthReconnectError when venue time hangs")
+                    except _ex_a._TransientAuthReconnectError:
+                        pass
+                    assert not cli3.is_identity_verified()
+                    assert sum(1 for m in ws3.sent if "balance" in m) == 1
+            finally:
+                conn.close()
+
+        # 4. Permanent refusals MUST fail closed as plain ExecutorError (NOT _TransientAuthReconnectError) in reconcile & signal!
+        for perm_label, ws_kw in (
+            ("mismatched_loginid", {"account_id": "DMO99999999"}),
+            ("non_usd_ccy", {"currency": "EUR"}),
+            ("conflicting_is_virtual", {"is_virtual": 0}),
+            ("invalid_token_api_err", {"api_error_code": "InvalidToken"}),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                conn, ex4 = _mk_exec(Path(td))
+                try:
+                    ws4 = _AuthRaceFakeWS(**ws_kw)
+                    async with _ex_a.SotaDerivAsyncClient(
+                        "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                        allow_buy=False,
+                        expected_account_id="DMO12345678",
+                        ws_opener=lambda _u, _w=ws4: _w,
+                        app_ping_interval_s=None,
+                    ) as cli4:
+                        ex4.client = cli4
+                        try:
+                            await ex4.reconcile_open_contracts(conn)
+                            raise AssertionError(f"{perm_label} must fail closed in reconcile_open_contracts")
+                        except _ex_a.ExecutorError as exc_p:
+                            assert not isinstance(exc_p, _ex_a._TransientAuthReconnectError), (
+                                f"{perm_label} misclassified as transient: {exc_p}"
+                            )
+                        assert sum(1 for m in ws4.sent if "balance" in m) == 1
+                finally:
+                    conn.close()
+
+        # 4b. Permanent HTTP 401 during OTP URL refresh marks client dead immediately & fails closed out of reconcile!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex4b = _mk_exec(Path(td))
+            try:
+                hold_401 = asyncio.Event()
+                ws4b = _AuthRaceFakeWS(hold_eof=hold_401)
+                refresh_calls = 0
+
+                async def _bad_otp_url() -> str:
+                    nonlocal refresh_calls
+                    refresh_calls += 1
+                    raise _ex_a.DerivAPIError("OTP request failed: HTTP 401: Unauthorized")
+
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws4b,
+                    url_factory=_bad_otp_url,
+                    reconnect_base_s=0.01,
+                    app_ping_interval_s=None,
+                ) as cli4b:
+                    ex4b.client = cli4b
+                    cli4b._connected.clear()
+                    hold_401.set()
+                    try:
+                        await ex4b.reconcile_open_contracts(conn)
+                        raise AssertionError("HTTP 401 OTP refresh must fail closed")
+                    except _ex_a.ExecutorError as exc_401:
+                        assert not isinstance(exc_401, _ex_a._TransientAuthReconnectError), str(exc_401)
+                    assert cli4b._dead is not None and refresh_calls == 1
+            finally:
+                conn.close()
+
+        # 5. Prolonged transient disconnect in reconcile_open_contracts: FLAT survives; EXPOSED trips KILL on strike 5; recovery resets counter!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex5 = _mk_exec(Path(td))
+            try:
+                ws5 = _AuthRaceFakeWS(settle_poc=True)
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws5,
+                    app_ping_interval_s=None,
+                ) as cli5:
+                    ex5.client = cli5
+                    # Override ensure_authenticated timeout via tiny wrapper so test runs in <0.5s.
+                    orig_ensure = ex5.ensure_authenticated
+
+                    async def _fast_ensure() -> None:
+                        await orig_ensure(timeout=0.06)
+
+                    ex5.ensure_authenticated = _fast_ensure  # type: ignore[method-assign]
+                    cli5._connected.clear()
+                    # (a) FLAT: 6 consecutive transient disconnects do NOT crash or trip KILL!
+                    for _ in range(6):
+                        await ex5.reconcile_open_contracts(conn)
+                    assert ex5.consecutive_reconcile_errors == 0
+                    assert not ex5.kill_path.exists()
+
+                    # (b) EXPOSED: insert 1 open contract -> 3 transient strikes increment counter, reconnect on 4th settles & resets to 0!
+                    now5 = datetime.now(timezone.utc)
+                    _, sid_r1 = _ex_a.enqueue_sota_signal(
+                        conn,
+                        {
+                            "book_id": "USDJPY.sota_ens5_m15_up.v1",
+                            "pair": "USDJPY",
+                            "horizon_minutes": 15,
+                            "side": "UP",
+                            "lane": "wall",
+                            "offset_id": 0,
+                            "signal_close_utc": now5.isoformat(),
+                            "effective_floor": 0.56,
+                            "calibrated_win_prob": 0.60,
+                        },
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO sota_contracts (
+                            contract_id, signal_id, book_id, pair, horizon_minutes, side,
+                            proposal_id, buy_price_cents, payout_cents, status,
+                            opened_utc, expected_expiry_utc, raw_hash, signal_close_utc, contract_family
+                        ) VALUES ('c-rec-1', ?, 'USDJPY.sota_ens5_m15_up.v1', 'USDJPY', 15, 'UP',
+                            'p-1', 100, 182, 'open', ?, ?, 'h', ?, 'risefall')
+                        """,
+                        (sid_r1, now5.isoformat(), (now5 + timedelta(minutes=15)).isoformat(), now5.isoformat()),
+                    )
+                    conn.commit()
+                    for k in range(1, 4):
+                        await ex5.reconcile_open_contracts(conn)
+                        assert ex5.consecutive_reconcile_errors == k
+                        assert not ex5.kill_path.exists()
+                    cli5._connected.set()
+                    await ex5.reconcile_open_contracts(conn)
+                    assert ex5.consecutive_reconcile_errors == 0
+                    assert conn.execute("SELECT status FROM sota_contracts WHERE contract_id='c-rec-1'").fetchone()[0] == "won"
+
+                    # (c) EXPOSED: 5 consecutive transient strikes MUST trip KILL!
+                    now5b = now5 + timedelta(minutes=1)
+                    _, sid_r2 = _ex_a.enqueue_sota_signal(
+                        conn,
+                        {
+                            "book_id": "USDJPY.sota_ens5_m15_up.v1",
+                            "pair": "USDJPY",
+                            "horizon_minutes": 15,
+                            "side": "UP",
+                            "lane": "wall",
+                            "offset_id": 0,
+                            "signal_close_utc": now5b.isoformat(),
+                            "effective_floor": 0.56,
+                            "calibrated_win_prob": 0.60,
+                        },
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO sota_contracts (
+                            contract_id, signal_id, book_id, pair, horizon_minutes, side,
+                            proposal_id, buy_price_cents, payout_cents, status,
+                            opened_utc, expected_expiry_utc, raw_hash, signal_close_utc, contract_family
+                        ) VALUES ('c-rec-2', ?, 'USDJPY.sota_ens5_m15_up.v1', 'USDJPY', 15, 'UP',
+                            'p-2', 100, 182, 'open', ?, ?, 'h', ?, 'risefall')
+                        """,
+                        (sid_r2, now5b.isoformat(), (now5b + timedelta(minutes=15)).isoformat(), now5b.isoformat()),
+                    )
+                    conn.commit()
+                    cli5._invalidate_identity()
+                    cli5._connected.clear()
+                    for k in range(1, 6):
+                        await ex5.reconcile_open_contracts(conn)
+                        assert ex5.consecutive_reconcile_errors == k
+                    assert ex5.kill_path.exists(), "5 consecutive transient auth errors while exposed MUST trip KILL"
+            finally:
+                conn.close()
+
+        # 6. process_one_signal rejects cleanly with auth_reconnect_unavailable on transient outage (no crash)!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex6 = _mk_exec(Path(td))
+            try:
+                ws6 = _AuthRaceFakeWS()
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws6,
+                    app_ping_interval_s=None,
+                ) as cli6:
+                    ex6.client = cli6
+                    orig_ensure6 = ex6.ensure_authenticated
+
+                    async def _fast_ensure6() -> None:
+                        await orig_ensure6(timeout=0.06)
+
+                    ex6.ensure_authenticated = _fast_ensure6  # type: ignore[method-assign]
+                    cli6._connected.clear()
+                    # Fixed in-NY-session timestamp (Wednesday 10:30 EDT = 14:30 UTC) so session gate passes!
+                    now6 = datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc)
+                    sig6 = {
+                        "book_id": "USDJPY.sota_ens5_m15_up.v1",
+                        "pair": "USDJPY",
+                        "horizon_minutes": 15,
+                        "side": "UP",
+                        "lane": "wall",
+                        "offset_id": 0,
+                        "signal_close_utc": now6.isoformat(),
+                        "effective_floor": 0.56,
+                        "calibrated_win_prob": 0.60,
+                    }
+                    _, sid6 = _ex_a.enqueue_sota_signal(conn, sig6)
+                    res6 = await ex6.process_one_signal(conn, sid6, sig6, now_utc=now6)
+                    assert res6["status"] == "terminal_skip" and res6["reason"] == "auth_reconnect_unavailable", res6
+                    persisted6 = conn.execute("SELECT status, reason FROM sota_signals WHERE signal_id=?", (sid6,)).fetchone()
+                    assert persisted6 is not None and tuple(persisted6) == ("terminal_skip", "auth_reconnect_unavailable"), persisted6
+            finally:
+                conn.close()
+
+        # 7. (Pass-1/2 Blocking #1) Half-spent options_otp generation (balance OK, time hangs while socket stays open)
+        # MUST NOT crash on next poll AND MUST self-close gen-1 to auto-rotate onto gen-2 without manual close!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex7 = _mk_exec(Path(td))
+            try:
+                socks7: list[_AuthRaceFakeWS] = []
+
+                async def _open7(_u: str) -> _AuthRaceFakeWS:
+                    if socks7:
+                        await asyncio.sleep(0.12)
+                    ws = _AuthRaceFakeWS(hang_time=(not socks7))
+                    socks7.append(ws)
+                    return ws
+
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=_open7,
+                    reconnect_base_s=0.01,
+                    app_ping_interval_s=None,
+                ) as cli7:
+                    ex7.client = cli7
+                    orig_ensure7 = ex7.ensure_authenticated
+
+                    async def _fast_ensure7() -> None:
+                        await orig_ensure7(timeout=0.04)
+
+                    ex7.ensure_authenticated = _fast_ensure7  # type: ignore[method-assign]
+                    # Poll 1: balance ok on gen-1, time hangs -> transient return, gen-1 self-closed for rotation
+                    await ex7.reconcile_open_contracts(conn)
+                    assert sum(1 for m in socks7[0].sent if "balance" in m) == 1
+                    # Poll 2 while gen-2 is still dialing (0.12s): MUST NOT raise "already consumed"!
+                    await ex7.reconcile_open_contracts(conn)
+                    assert sum(1 for m in socks7[0].sent if "balance" in m) == 1
+                    # Poll 3 (no manual close!): client auto-rotates onto gen-2 and verifies cleanly!
+                    await orig_ensure7(timeout=1.5)
+                    assert cli7.generation == 2 and cli7.is_identity_verified()
+                    assert cli7.transient_exhausted_otp_generation() is None
+                    assert sum(1 for m in socks7[1].sent if "balance" in m) == 1
+            finally:
+                conn.close()
+
+        # 8. (Pass-1 Blocking #2) Send-side ConnectionClosed ("connection lost during send:") and send timeout
+        # ("ws_send_timeout_uncertain:") retry cleanly onto replacement gen-2 instead of escaping as plain ExecutorError!
+        for s_mode in ("send_close", "send_timeout"):
+            with tempfile.TemporaryDirectory() as td:
+                conn, ex8 = _mk_exec(Path(td))
+                try:
+                    socks8: list[_AuthRaceFakeWS] = []
+
+                    class _SendFailWS(_AuthRaceFakeWS):
+                        async def send(self, txt: str) -> None:
+                            if s_mode == "send_close":
+                                await self._q.put(_ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None))
+                                raise _ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "rollover"), None)
+                            await asyncio.sleep(0.25)
+
+                    def _open8(_u: str) -> _AuthRaceFakeWS:
+                        ws = _SendFailWS() if not socks8 else _AuthRaceFakeWS()
+                        socks8.append(ws)
+                        return ws
+
+                    async with _ex_a.SotaDerivAsyncClient(
+                        "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                        allow_buy=False,
+                        expected_account_id="DMO12345678",
+                        ws_opener=_open8,
+                        reconnect_base_s=0.01,
+                        app_ping_interval_s=None,
+                    ) as cli8:
+                        ex8.client = cli8
+                        if s_mode == "send_close":
+                            await ex8.ensure_authenticated(timeout=1.5)
+                            assert cli8.generation == 2 and cli8.is_identity_verified()
+                        else:
+                            # ws_send_timeout_uncertain classified as _TransientAuthReconnectError (not plain ExecutorError)!
+                            try:
+                                await ex8.ensure_authenticated(timeout=0.08)
+                                raise AssertionError("expected transient timeout on hung ws.send")
+                            except _ex_a._TransientAuthReconnectError:
+                                pass
+                finally:
+                    conn.close()
+
+        # 9. (Pass-1 Blocking #3) Brief replacement gen-2 opening & closing before waiter resumes keeps waiting under budget for gen-3!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex9 = _mk_exec(Path(td))
+            try:
+                hold_g1_9 = asyncio.Event()
+                socks9: list[_AuthRaceFakeWS] = []
+
+                class _ImmediateCloseWS(_AuthRaceFakeWS):
+                    async def recv(self) -> str:
+                        raise _ws_exc.ConnectionClosedOK(_ws_fr.Close(1000, "flap"), None)
+
+                def _open9(_u: str) -> _AuthRaceFakeWS:
+                    idx = len(socks9)
+                    if idx == 0:
+                        ws = _AuthRaceFakeWS(hold_eof=hold_g1_9)
+                    elif idx == 1:
+                        ws = _ImmediateCloseWS()
+                    else:
+                        ws = _AuthRaceFakeWS()
+                    socks9.append(ws)
+                    return ws
+
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=_open9,
+                    reconnect_base_s=0.015,
+                    app_ping_interval_s=None,
+                ) as cli9:
+                    ex9.client = cli9
+                    cli9._connected.clear()
+                    t_wait9 = asyncio.create_task(ex9.ensure_authenticated(timeout=1.5))
+                    await asyncio.sleep(0.01)
+                    hold_g1_9.set()
+                    await t_wait9
+                    assert cli9.generation == 3 and cli9.is_identity_verified()
+            finally:
+                conn.close()
+
+        # 10. (Pass-1 Blocking #4) Single absolute deadline across balance + venue time (no per-request budget renewal)!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex10 = _mk_exec(Path(td))
+            try:
+                class _SlowPairWS(_AuthRaceFakeWS):
+                    async def send(self, txt: str) -> None:
+                        m = _json_a.loads(txt)
+                        self.sent.append(m)
+                        rid = m["req_id"]
+                        if "balance" in m:
+                            await asyncio.sleep(0.14)
+                            await self._q.put(
+                                _json_a.dumps({"req_id": rid, "balance": {"loginid": "DMO12345678", "currency": "USD", "is_virtual": 1, "balance": 1000.0}})
+                            )
+                        elif "time" in m:
+                            await asyncio.sleep(0.14)
+                            await self._q.put(_json_a.dumps({"req_id": rid, "time": 1796200000}))
+
+                ws10 = _SlowPairWS()
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws10,
+                    app_ping_interval_s=None,
+                ) as cli10:
+                    ex10.client = cli10
+                    t0_10 = time.monotonic()
+                    try:
+                        await ex10.ensure_authenticated(timeout=0.20)
+                        raise AssertionError("expected single absolute 0.20s deadline to abort 0.14s+0.14s handshake")
+                    except _ex_a._TransientAuthReconnectError:
+                        pass
+                    elapsed10 = time.monotonic() - t0_10
+                    assert elapsed10 < 0.28, f"handshake renewed budget across requests: elapsed={elapsed10:.3f}s"
+                    assert not cli10.is_identity_verified()
+            finally:
+                conn.close()
+
+        # 11. (Pass-1 NB #1) Inherited _latch_background_failure(..., mark_dead=True) wakes wait_connected() immediately!
+        with tempfile.TemporaryDirectory() as td:
+            conn, ex11 = _mk_exec(Path(td))
+            try:
+                ws11 = _AuthRaceFakeWS()
+                async with _ex_a.SotaDerivAsyncClient(
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=tok",
+                    allow_buy=False,
+                    expected_account_id="DMO12345678",
+                    ws_opener=lambda _u: ws11,
+                    app_ping_interval_s=None,
+                ) as cli11:
+                    ex11.client = cli11
+                    cli11._connected.clear()
+
+                    async def _kill_bg() -> None:
+                        await asyncio.sleep(0.02)
+                        cli11._latch_background_failure("reader", "RuntimeError", "boom", mark_dead=True)
+
+                    t_kill11 = asyncio.create_task(_kill_bg())
+                    t0_11 = time.monotonic()
+                    try:
+                        await ex11.ensure_authenticated(timeout=2.0)
+                        raise AssertionError("dead worker must fail closed")
+                    except _ex_a.ExecutorError as exc11:
+                        assert not isinstance(exc11, _ex_a._TransientAuthReconnectError), str(exc11)
+                    await t_kill11
+                    assert (time.monotonic() - t0_11) < 0.25, "wait_connected did not wake promptly on worker death"
+            finally:
+                conn.close()
+
+    asyncio.run(_run_all())
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -17891,6 +18526,7 @@ def main() -> int:
         test_audnzd_5book_adversarial_hardening,
         test_app_ping_keepalive_and_bounded_outbound_log,
         test_dual_redundant_public_tick_slots,
+        test_auth_ws_reconnect_identity_resilience,
     ]
     for fn in tests:
         fn()
