@@ -277,8 +277,8 @@ def extract_nystroem_lgb_stack_arrays(
     *,
     blend_weight: float = 0.5,
 ) -> dict[str, np.ndarray]:
-    if len(ny_estimators) != 5 or len(sgd_estimators) != 5:
-        raise SotaBookError("nystroem-lgb-stack requires exact 5 Nystroem/SGD seed pairs")
+    if not ny_estimators or len(ny_estimators) != len(sgd_estimators) or len(ny_estimators) > 32:
+        raise SotaBookError("nystroem-lgb-stack requires 1..32 Nystroem/SGD seed pairs")
     bw = float(blend_weight)
     if not math.isfinite(bw) or bw != 0.5:
         raise SotaBookError(f"nystroem-lgb-stack requires exact blend_weight==0.5, got {blend_weight!r}")

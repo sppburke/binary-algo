@@ -27,6 +27,31 @@
       "allowed_sides": [
         "UP"
       ],
+      "content_id": "42215fc94eecf26a",
+      "horizon_minutes": 30,
+      "id": "AUDNZD.sota_stack30_m30_up.v1",
+      "lifecycle_status": "demo_venue_settled_canary",
+      "manifest": "books/AUDNZD.sota_stack30_m30_up.v1/AUDNZD.sota_stack30_m30_up.v1.manifest.json",
+      "metrics": {
+        "annual_floor_log_growth_p10": 0.031,
+        "annual_floor_log_growth_p10_at_180": 0.0021,
+        "annual_floor_log_growth_p10_at_182": 0.0355,
+        "cpcv_mean_ev": 0.0567,
+        "cpcv_mean_wr": 0.5871,
+        "cpcv_p10_ev": 0.0033,
+        "cpcv_p10_ev_at_1818": 0.0133,
+        "cpcv_p10_wr": 0.5574,
+        "cpcv_paths_clear": "14/15",
+        "decision5_per_trade_30m_payout_reading": "unavailable",
+        "est_trades_per_year": 676
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "AUDNZD"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
       "content_id": "456b095585e5696b",
       "horizon_minutes": 15,
       "id": "USDJPY.sota_c2nysabs_m15_up.v1",

@@ -244,8 +244,8 @@ def _validate_weights_npz(
         if "n_seeds" not in weights_npz or weights_npz["n_seeds"].size != 1 or weights_npz["n_seeds"].dtype.kind not in {"i", "u"}:
             raise SotaBookError(f"{book_id}: nystroem-lgb-stack requires scalar integer 'n_seeds'")
         n_seeds = int(weights_npz["n_seeds"].reshape(-1)[0])
-        if n_seeds != 5:
-            raise SotaBookError(f"{book_id}: nystroem-lgb-stack requires exact n_seeds=5, got {n_seeds}")
+        if n_seeds < 1 or n_seeds > 32:
+            raise SotaBookError(f"{book_id}: nystroem-lgb-stack n_seeds={n_seeds} outside [1, 32]")
         if "blend_weight" not in weights_npz or weights_npz["blend_weight"].size != 1 or weights_npz["blend_weight"].dtype != np.float64:
             raise SotaBookError(f"{book_id}: nystroem-lgb-stack requires scalar float64 'blend_weight'")
         bw = float(weights_npz["blend_weight"].reshape(-1)[0])

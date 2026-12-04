@@ -45,11 +45,14 @@ from deriv_runtime_core_v2 import (
 )
 from deriv_sota_executor import (
     AUDNZD_5BOOK_ID,
+    AUDNZD_6BOOK_ID,
     SotaDerivAsyncClient,
     acquire_ordered_locks,
     assert_4book_cutover_cutoff_sealed,
     assert_5book_cutover_activated,
     assert_5book_cutover_cutoff_sealed,
+    assert_6book_cutover_activated,
+    assert_6book_cutover_cutoff_sealed,
     check_exact_rational_quote_floor,
     connect_sota_queue,
     default_queue_db_path,
@@ -507,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--enforce-3book-cutover", action="store_true")
     ap.add_argument("--enforce-4book-cutover", action="store_true")
     ap.add_argument("--enforce-5book-cutover", action="store_true")
+    ap.add_argument("--enforce-6book-cutover", action="store_true")
     ap.add_argument("--strict-rolling-vintage-state", action="store_true")
     ap.add_argument("--account-mode", choices=("demo", "live"), default=os.environ.get("DERIV_ACCOUNT_MODE", "demo"))
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
@@ -603,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             enforce_3book_cutover=bool(args.enforce_3book_cutover),
             enforce_4book_cutover=bool(args.enforce_4book_cutover),
             enforce_5book_cutover=bool(args.enforce_5book_cutover),
+            enforce_6book_cutover=bool(args.enforce_6book_cutover),
             rolling_vintage_dir_raw=args.rolling_vintage_dir,
             require_explicit_book_ids=True,
             fixture_home=Path(args.fixture_home) if using_fixture else None,
@@ -630,7 +635,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.allow_unprovisioned_queue and using_fixture and not cfg.queue_db.exists():
                 record("sqlite_v3_queue", True, status="unprovisioned_fixture_allowed", db_path=str(cfg.queue_db))
-                if cfg.enforce_5book_cutover:
+                if cfg.enforce_6book_cutover:
+                    record("five_book_cohort_cutoff_sealed", False, error="unprovisioned_queue_missing_5book_cohort_cutoff")
+                    if args.offline_only:
+                        record("six_book_activation_recorded", False, error="unprovisioned_queue_missing_6book_activation")
+                elif cfg.enforce_5book_cutover:
                     record("four_book_cohort_cutoff_sealed", False, error="unprovisioned_queue_missing_4book_cohort_cutoff")
                     if args.offline_only:
                         record("five_book_activation_recorded", False, error="unprovisioned_queue_missing_5book_activation")
@@ -648,7 +657,32 @@ def main(argv: list[str] | None = None) -> int:
                             if args.live_smoke:
                                 raise RuntimeError("live-smoke refused on latched or KILL queue")
                         record("sqlite_v3_queue", True, db_path=str(cfg.queue_db), bound_account_sha256=redact_account_id(binding["account_id"]), latched=latch is not None)
-                        if cfg.enforce_5book_cutover:
+                        if cfg.enforce_6book_cutover:
+                            try:
+                                cut5_rec = assert_6book_cutover_cutoff_sealed(ro, expected_account_id=cfg.account_id)
+                                record("five_book_cohort_cutoff_sealed", True, cutoff_utc=cut5_rec["cutoff_utc"])
+                            except Exception as cut_exc:
+                                record("five_book_cohort_cutoff_sealed", False, error=str(cut_exc))
+                            if args.offline_only:
+                                try:
+                                    an6_chk_b = load_enabled_sota_books(
+                                        repo_root=cfg.repo_root, account_mode="demo", book_ids=[AUDNZD_6BOOK_ID]
+                                    )[0]
+                                    act6_rec = assert_6book_cutover_activated(
+                                        ro,
+                                        expected_account_id=cfg.account_id,
+                                        expected_audnzd_content_id=an6_chk_b.content_id,
+                                        expected_audnzd_effective_floor=float(an6_chk_b.effective_floor("UP")),
+                                    )
+                                    record(
+                                        "six_book_activation_recorded",
+                                        True,
+                                        activated_utc=act6_rec["activated_utc"],
+                                        ny_smoke_captured_utc=act6_rec["ny_smoke_captured_utc"],
+                                    )
+                                except Exception as act_exc:
+                                    record("six_book_activation_recorded", False, error=str(act_exc))
+                        elif cfg.enforce_5book_cutover:
                             try:
                                 cut4_rec = assert_5book_cutover_cutoff_sealed(ro, expected_account_id=cfg.account_id)
                                 record("four_book_cohort_cutoff_sealed", True, cutoff_utc=cut4_rec["cutoff_utc"])
@@ -690,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
         books: list[Any] = []
         try:
             idx = load_sota_index(repo_root=cfg.repo_root)
-            if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover:
+            if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover:
                 r_idx = load_rolling_index(repo_root=cfg.repo_root)
                 books = load_enabled_sota_books_any(
                     repo_root=cfg.repo_root,

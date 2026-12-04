@@ -1,0 +1,128 @@
+{
+  "allowed_sides": [
+    "UP"
+  ],
+  "artifacts": [
+    {
+      "bytes": 898493,
+      "file": "AUDNZD.sota_stack30_m30_up.v1_lgb_s0.txt",
+      "sha256": "f91c90ea757e54396db30b69dcbf7a02b69d836bded0505583f5cf52e9518e1a"
+    },
+    {
+      "bytes": 1977,
+      "file": "AUDNZD.sota_stack30_m30_up.v1_strategy.json",
+      "sha256": "a08aa4bbf70ee3d6e9bd206497d637ba6cbab95a67db759bb480c157133c7274"
+    },
+    {
+      "bytes": 64395547,
+      "file": "AUDNZD.sota_stack30_m30_up.v1_weights.npz",
+      "sha256": "93f698129dd2423bb5918eba6d79b521959fce38333f39c5a7727f7946e75d83"
+    }
+  ],
+  "content_id": "42215fc94eecf26a",
+  "created_utc": "2026-12-04T14:14:59Z",
+  "env": {
+    "libs": {
+      "lightgbm": "4.6.0",
+      "numpy": "2.4.6",
+      "pandas": "3.0.3",
+      "pyarrow": "24.0.0",
+      "scikit-learn": "1.8.0",
+      "scipy": "1.17.1"
+    },
+    "python": "/home/sean/binary-algo-venv/bin/python",
+    "python_version": "3.12.3"
+  },
+  "evidence_binding": {
+    "audnzd_dev_ticks_sha256": "63bb42c2261e3cfaf1b26b21c86398117428087d4d6ce86f89767b3e3eeda44b",
+    "dossier_path": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+    "dossier_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065"
+  },
+  "gate_certificates": {
+    "G1_cpcv": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+      "evidence_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065",
+      "forward_mean_ev": 0.086217,
+      "mean_wr": 0.587078,
+      "p10_wr": 0.557393,
+      "passed": true,
+      "paths_clear": 14,
+      "paths_counted": 15,
+      "strict_certificate_status": "certified",
+      "validity_note": "Strict [0.47, 0.53] moved band, per-path [0.45, 0.55] tripwire, runtime-aligned 1860s cooldown, 4/4 forward folds, & disjoint 30-seed + LGB-142 sensitivity satisfied on native 1s Deriv ticks"
+    },
+    "G2_placebo": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+      "evidence_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065",
+      "mean_excess_hour_vol": 0.079345,
+      "passed": true,
+      "paths_positive": 15,
+      "verdict": "SKILL BEYOND DRIFT TIMING"
+    },
+    "G3_entry_delay": {
+      "d4_p10_wr": 0.548615,
+      "d4_paths_clear": 15,
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+      "evidence_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065",
+      "passed": true,
+      "verdict_delay": "OPERATIONALLY ROBUST",
+      "verdict_staleness": "NOT A STALE-FEED ARTIFACT"
+    },
+    "G4_sign_null": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+      "evidence_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065",
+      "null_max_p10": 0.519523,
+      "null_passes": 0,
+      "passed": true,
+      "real_p10_rank": "17/17",
+      "verdict": "SIGNIFICANT vs sign-null replay"
+    },
+    "G5_payout": {
+      "annual_floor_log_growth_p10": 0.002105,
+      "annual_floor_log_growth_p10_at_1818": 0.030994,
+      "annual_floor_log_growth_p10_at_1820": 0.035477,
+      "classification": "fixed_ratio_dev_sensitivity_only_not_decision5",
+      "decision5_per_trade_30m_payout_reading": "unavailable",
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_stack30_m30_up_v1_result.json",
+      "evidence_sha256": "d3539e09fec9c735cc0a1d22bbde4658413f1b9eed054cad84d5661f5047f065",
+      "mean_ev": 0.05674,
+      "p10_ev": 0.003308,
+      "passed": true,
+      "paths_counted": 15,
+      "paths_ev_positive": 14,
+      "quoted_payout_ratio": 1.8,
+      "verdict": "PAYOUT-CLEARED"
+    },
+    "G6_holdout_or_prospective": {
+      "mode": "prospective_demo_venue_settled",
+      "passed": false,
+      "reason": "Sealed >= 2026-08-01 holdout preserved untouched; promote after >=50 Demo VENUE_SETTLED trades with EV CI95_lo > 0 via scripts/deriv_live_pnl_ledger.py."
+    }
+  },
+  "horizon_minutes": 30,
+  "id": "AUDNZD.sota_stack30_m30_up.v1",
+  "lifecycle_status": "demo_venue_settled_canary",
+  "metrics": {
+    "annual_floor_log_growth_p10": 0.031,
+    "annual_floor_log_growth_p10_at_180": 0.0021,
+    "annual_floor_log_growth_p10_at_182": 0.0355,
+    "cpcv_mean_ev": 0.0567,
+    "cpcv_mean_wr": 0.5871,
+    "cpcv_p10_ev": 0.0033,
+    "cpcv_p10_ev_at_1818": 0.0133,
+    "cpcv_p10_wr": 0.5574,
+    "cpcv_paths_clear": "14/15",
+    "decision5_per_trade_30m_payout_reading": "unavailable",
+    "est_trades_per_year": 676
+  },
+  "model_kind": "nystroem-lgb-stack",
+  "pair": "AUDNZD",
+  "schema": "sota-book-manifest/v1",
+  "settlement_substrate": "deriv_1s_ticks",
+  "source": {
+    "git_sha": "2414ad7046e747cfa2c42fadbd5da64e669c59cd",
+    "script": "scripts/freeze_sota_audnzd_stack30_m30.py",
+    "source_sha256": "84482a858b3fd01750f9ed7bdd259605cbfc2ba06c5f847a5de096a3f231a68d"
+  },
+  "summary": "[AUDNZD\u00b730m\u00b7UP] SOTA nystroem-lgb-stack (50/50 30-seed 500-comp RBF Nystroem + single-booster LightGBM) on 70 native 1s-tick features (cov=0.050, cooldown=1860s, floor=1.80). Passed canonical strict_certificate & G1 (14/15, p10=0.5574, mean=0.5871, moved_up=0.5190, 4/4 fwd), disjoint seeds 30..59 + LGB-142 (p10=0.5504, +4s=0.5601), G2 (+0.0793 hour x vol placebo), G3 (+4s p10=0.5486, +29s p10=0.5560), G4 (per-group donor-purged rank 17/17, null_max=0.5195), and G5 fixed-ratio DEV sensitivity (R=1.80 14/15 p10_ev=+0.0033, R=1.818 g*_p10=0.0310/yr, R=1.82 g*_p10=0.0355/yr)."
+}

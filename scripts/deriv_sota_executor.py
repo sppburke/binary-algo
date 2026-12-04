@@ -145,6 +145,8 @@ PHASE1_5BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = (
     "USDJPY.sota_roll14d_m60_up.v1",
     "AUDNZD.sota_ens30_m15_up.v1",
 )
+AUDNZD_6BOOK_ID = "AUDNZD.sota_stack30_m30_up.v1"
+PHASE1_6BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_5BOOK_ORDERED_BOOK_IDS + (AUDNZD_6BOOK_ID,)
 SQLITE_INT64_MIN = -(1 << 63)
 SQLITE_INT64_MAX = (1 << 63) - 1
 _STRICT_DEC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
@@ -651,6 +653,7 @@ class ValidatedSotaRuntimeConfig:
     rolling_vintage_dir: Path | None = None
     enforce_4book_cutover: bool = False
     enforce_5book_cutover: bool = False
+    enforce_6book_cutover: bool = False
 
 
 def resolve_and_validate_sota_runtime_config(
@@ -674,6 +677,7 @@ def resolve_and_validate_sota_runtime_config(
     enforce_3book_cutover: bool = False,
     enforce_4book_cutover: bool = False,
     enforce_5book_cutover: bool = False,
+    enforce_6book_cutover: bool = False,
     rolling_vintage_dir_raw: str | None = None,
     require_explicit_book_ids: bool = True,
     fixture_home: Path | None = None,
@@ -685,10 +689,12 @@ def resolve_and_validate_sota_runtime_config(
     pw_home = fh if fh is not None else canonical_pw_home()
     repo_root = fr if fr is not None else LEXICAL_REPO_ROOT
 
-    cutover_flags_on = sum((bool(enforce_3book_cutover), bool(enforce_4book_cutover), bool(enforce_5book_cutover)))
+    cutover_flags_on = sum(
+        (bool(enforce_3book_cutover), bool(enforce_4book_cutover), bool(enforce_5book_cutover), bool(enforce_6book_cutover))
+    )
     if cutover_flags_on > 1:
         raise ExecutorError(
-            "--enforce-3book-cutover, --enforce-4book-cutover, and --enforce-5book-cutover are mutually exclusive"
+            "--enforce-3book-cutover, --enforce-4book-cutover, --enforce-5book-cutover, and --enforce-6book-cutover are mutually exclusive"
         )
 
     mode = str(account_mode).strip().lower()
@@ -705,8 +711,19 @@ def resolve_and_validate_sota_runtime_config(
     if require_explicit_book_ids and not parsed_books:
         raise ExecutorError("explicit non-empty --book-ids is required")
     assert parsed_books is not None
-    # Rolling 4th-book and AUDNZD 5th-book admission are strictly gated on their respective cutover flags!
-    if enforce_5book_cutover:
+    # Rolling 4th-book and AUDNZD 5th/6th-book admission are strictly gated on their respective cutover flags!
+    if enforce_6book_cutover:
+        if tuple(parsed_books) != PHASE1_6BOOK_ORDERED_BOOK_IDS:
+            raise ExecutorError(
+                f"--enforce-6book-cutover requires exact ordered 6 books {PHASE1_6BOOK_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
+            )
+        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (6, 4, 4):
+            raise ExecutorError(
+                f"--enforce-6book-cutover requires 6/4/4 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
+            )
+        open_cap_upper = 6
+        factor_cap_upper = 4
+    elif enforce_5book_cutover:
         if tuple(parsed_books) != PHASE1_5BOOK_ORDERED_BOOK_IDS:
             raise ExecutorError(
                 f"--enforce-5book-cutover requires exact ordered 5 books {PHASE1_5BOOK_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
@@ -822,6 +839,7 @@ def resolve_and_validate_sota_runtime_config(
         rolling_vintage_dir=v_path,
         enforce_4book_cutover=bool(enforce_4book_cutover),
         enforce_5book_cutover=bool(enforce_5book_cutover),
+        enforce_6book_cutover=bool(enforce_6book_cutover),
     )
 
 
@@ -4349,6 +4367,42 @@ def seal_3book_cohort_cutoff(
             conn.close()
 
 
+def _validate_cohort_cutoff_record(
+    rec: Any,
+    *,
+    label: str,
+    expected_schema: str,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate a durable cohort cutoff record (typed schema, account binding, cutoff <= sealed_utc <= now)."""
+    if not isinstance(rec, dict):
+        raise ExecutorError(f"invalid {label}: not a JSON object")
+    if rec.get("schema") != expected_schema:
+        raise ExecutorError(f"invalid {label} schema: {rec.get('schema')!r}")
+    if rec.get("account_id") != expected_account_id:
+        raise ExecutorError(f"{label} account_id mismatch")
+    reason = rec.get("reason")
+    if type(reason) is not str or not reason.strip():
+        raise ExecutorError(f"{label} missing non-empty reason")
+    cut_ep = rec.get("cutoff_epoch")
+    if type(cut_ep) is not int or cut_ep <= 0:
+        raise ExecutorError(f"{label} invalid cutoff_epoch")
+    cut_dt = _parse_iso_utc(rec.get("cutoff_utc"))
+    if cut_dt is None or cut_dt.microsecond != 0 or int(cut_dt.timestamp()) != cut_ep:
+        raise ExecutorError(f"{label} cutoff_utc mismatch")
+    sealed_dt = _parse_iso_utc(rec.get("sealed_utc"))
+    if sealed_dt is None:
+        raise ExecutorError(f"{label} invalid sealed_utc")
+    sealed_ep = int(sealed_dt.timestamp())
+    if cut_ep > sealed_ep:
+        raise ExecutorError(f"{label} cutoff_epoch exceeds sealed_utc")
+    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if sealed_ep > ref_now or cut_ep > ref_now:
+        raise ExecutorError(f"{label} is future-dated relative to current clock")
+    return rec
+
+
 def validate_4book_cohort_cutoff_record(
     rec: Any,
     *,
@@ -4356,34 +4410,33 @@ def validate_4book_cohort_cutoff_record(
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Validate durable phase1_4book_cohort_cutoff record (typed schema, account binding, cutoff <= sealed_utc <= now)."""
-    if not isinstance(rec, dict):
-        raise ExecutorError("invalid phase1_4book_cohort_cutoff: not a JSON object")
-    if rec.get("schema") != "sota-4book-cohort-cutoff/v1":
-        raise ExecutorError(f"invalid phase1_4book_cohort_cutoff schema: {rec.get('schema')!r}")
-    if rec.get("account_id") != expected_account_id:
-        raise ExecutorError("phase1_4book_cohort_cutoff account_id mismatch")
-    reason = rec.get("reason")
-    if type(reason) is not str or not reason.strip():
-        raise ExecutorError("phase1_4book_cohort_cutoff missing non-empty reason")
-    cut_ep = rec.get("cutoff_epoch")
-    if type(cut_ep) is not int or cut_ep <= 0:
-        raise ExecutorError("phase1_4book_cohort_cutoff invalid cutoff_epoch")
-    cut_dt = _parse_iso_utc(rec.get("cutoff_utc"))
-    if cut_dt is None or cut_dt.microsecond != 0 or int(cut_dt.timestamp()) != cut_ep:
-        raise ExecutorError("phase1_4book_cohort_cutoff cutoff_utc mismatch")
-    sealed_dt = _parse_iso_utc(rec.get("sealed_utc"))
-    if sealed_dt is None:
-        raise ExecutorError("phase1_4book_cohort_cutoff invalid sealed_utc")
-    sealed_ep = int(sealed_dt.timestamp())
-    if cut_ep > sealed_ep:
-        raise ExecutorError("phase1_4book_cohort_cutoff cutoff_epoch exceeds sealed_utc")
-    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
-    if sealed_ep > ref_now or cut_ep > ref_now:
-        raise ExecutorError("phase1_4book_cohort_cutoff is future-dated relative to current clock")
-    return rec
+    return _validate_cohort_cutoff_record(
+        rec,
+        label="phase1_4book_cohort_cutoff",
+        expected_schema="sota-4book-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
+
+
+def validate_5book_cohort_cutoff_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate durable phase1_5book_cohort_cutoff record (typed schema, account binding, cutoff <= sealed_utc <= now)."""
+    return _validate_cohort_cutoff_record(
+        rec,
+        label="phase1_5book_cohort_cutoff",
+        expected_schema="sota-5book-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
 
 
 PHASE1_5BOOK_ACTIVATION_KEY = "phase1_5book_activation"
+PHASE1_6BOOK_ACTIVATION_KEY = "phase1_6book_activation"
 AUDNZD_5BOOK_ID = "AUDNZD.sota_ens30_m15_up.v1"
 NY_TZ_EXEC = ZoneInfo("America/New_York")
 MAX_5BOOK_SMOKE_RECEIPT_AGE_S = 3600
@@ -4416,6 +4469,107 @@ def _latest_settled_contract_close_epoch(conn: sqlite3.Connection) -> int | None
     return latest_ep
 
 
+def _validate_staged_activation_record(
+    rec: Any,
+    *,
+    label: str,
+    expected_schema: str,
+    book_id_field: str,
+    content_id_field: str,
+    cutoff_epoch_field: str,
+    anchor_start_field: str,
+    expected_account_id: str,
+    expected_book_id: str,
+    expected_cut_epoch: int,
+    expected_book_content_id: str,
+    expected_book_effective_floor: float,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate a durable staged cutover activation record (cutoff, added book content_id, prospective anchor, fresh NY whole-cent smoke)."""
+    if not isinstance(rec, dict):
+        raise ExecutorError(f"invalid {label}: not a JSON object")
+    if rec.get("schema") != expected_schema:
+        raise ExecutorError(f"invalid {label} schema: {rec.get('schema')!r}")
+    if rec.get("account_id") != expected_account_id:
+        raise ExecutorError(f"{label} account_id mismatch")
+    if rec.get(book_id_field) != expected_book_id:
+        raise ExecutorError(f"{label} {book_id_field} mismatch: {rec.get(book_id_field)!r}")
+    if rec.get(content_id_field) != expected_book_content_id:
+        raise ExecutorError(f"{label} {content_id_field} mismatch vs frozen book")
+    if rec.get(cutoff_epoch_field) != int(expected_cut_epoch):
+        raise ExecutorError(f"{label} {cutoff_epoch_field} mismatch")
+    act_dt = _parse_iso_utc(rec.get("activated_utc"))
+    if act_dt is None:
+        raise ExecutorError(f"{label} invalid activated_utc")
+    act_ep = int(act_dt.timestamp())
+    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if act_ep > ref_now or act_ep < int(expected_cut_epoch):
+        raise ExecutorError(f"{label} activated_utc out of order")
+    anc_coh_dt = _parse_iso_utc(rec.get(anchor_start_field))
+    if anc_coh_dt is None or int(anc_coh_dt.timestamp()) < int(expected_cut_epoch):
+        raise ExecutorError(f"{label} anchor cohort_start_utc precedes prior cutoff")
+    smoke_dt = _parse_iso_utc(rec.get("ny_smoke_captured_utc"))
+    if smoke_dt is None:
+        raise ExecutorError(f"{label} missing valid ny_smoke_captured_utc")
+    smoke_ep = int(smoke_dt.timestamp())
+    if smoke_ep > ref_now or smoke_ep > act_ep or (act_ep - smoke_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or not _is_ny_quote_window_utc(smoke_dt):
+        raise ExecutorError(f"{label} ny_smoke_captured_utc stale, future, or outside weekday NY session")
+    smoke_sha = rec.get("ny_smoke_receipt_sha256")
+    if type(smoke_sha) is not str or len(smoke_sha) != 64 or any(c not in "0123456789abcdef" for c in smoke_sha):
+        raise ExecutorError(f"{label} missing valid lowercase 64-hex ny_smoke_receipt_sha256")
+    smoke_ask_c = rec.get("ny_smoke_ask_cents")
+    smoke_pay_c = rec.get("ny_smoke_payout_cents")
+    if type(smoke_ask_c) is not int or type(smoke_pay_c) is not int or smoke_ask_c != 100 or smoke_pay_c <= smoke_ask_c:
+        raise ExecutorError(f"{label} invalid whole-cent NY smoke ask/payout (must be 100c stake)")
+    if Fraction(smoke_pay_c, smoke_ask_c) < Fraction("1.80"):
+        raise ExecutorError(f"{label} NY smoke payout ratio below 1.80 floor")
+    if not (math.isfinite(float(expected_book_effective_floor)) and 0.0 < float(expected_book_effective_floor) < 1.0):
+        raise ExecutorError("invalid expected_book_effective_floor")
+    if Fraction(smoke_ask_c, smoke_pay_c) >= Fraction(str(float(expected_book_effective_floor))):
+        raise ExecutorError(f"{label} NY smoke breakeven does not strictly clear added book effective_floor")
+    if rec.get("drained_prior_cohort_verified") is not True:
+        raise ExecutorError(f"{label} missing drained_prior_cohort_verified=true")
+    return rec
+
+
+_STAGED_ACTIVATION_SPECS: dict[str, dict[str, Any]] = {
+    "5book": {
+        "stage_prefix": "5book",
+        "stage_label": "5-book",
+        "cli_flag": "--record-5book-activation",
+        "activation_key": PHASE1_5BOOK_ACTIVATION_KEY,
+        "schema": "sota-5book-activation/v1",
+        "ordered_book_ids": PHASE1_5BOOK_ORDERED_BOOK_IDS,
+        "added_book_id": AUDNZD_5BOOK_ID,
+        "expected_pair": "AUDNZD",
+        "expected_horizon_minutes": 15,
+        "expected_side": "UP",
+        "book_id_field": "audnzd_book_id",
+        "content_id_field": "audnzd_book_content_id",
+        "cutoff_epoch_field": "four_book_cutoff_epoch",
+        "cutoff_utc_field": "four_book_cutoff_utc",
+        "anchor_start_field": "audnzd_anchor_cohort_start_utc",
+    },
+    "6book": {
+        "stage_prefix": "6book",
+        "stage_label": "6-book",
+        "cli_flag": "--record-6book-activation",
+        "activation_key": PHASE1_6BOOK_ACTIVATION_KEY,
+        "schema": "sota-6book-activation/v1",
+        "ordered_book_ids": PHASE1_6BOOK_ORDERED_BOOK_IDS,
+        "added_book_id": AUDNZD_6BOOK_ID,
+        "expected_pair": "AUDNZD",
+        "expected_horizon_minutes": 30,
+        "expected_side": "UP",
+        "book_id_field": "added_book_id",
+        "content_id_field": "added_book_content_id",
+        "cutoff_epoch_field": "five_book_cutoff_epoch",
+        "cutoff_utc_field": "five_book_cutoff_utc",
+        "anchor_start_field": "added_book_anchor_cohort_start_utc",
+    },
+}
+
+
 def validate_5book_activation_record(
     rec: Any,
     *,
@@ -4426,50 +4580,94 @@ def validate_5book_activation_record(
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Validate durable phase1_5book_activation record (cutoff, AUDNZD content_id, prospective anchor, fresh NY whole-cent smoke)."""
-    if not isinstance(rec, dict):
-        raise ExecutorError("invalid phase1_5book_activation: not a JSON object")
-    if rec.get("schema") != "sota-5book-activation/v1":
-        raise ExecutorError(f"invalid phase1_5book_activation schema: {rec.get('schema')!r}")
-    if rec.get("account_id") != expected_account_id:
-        raise ExecutorError("phase1_5book_activation account_id mismatch")
-    if rec.get("audnzd_book_id") != AUDNZD_5BOOK_ID:
-        raise ExecutorError(f"phase1_5book_activation audnzd_book_id mismatch: {rec.get('audnzd_book_id')!r}")
-    if rec.get("audnzd_book_content_id") != expected_audnzd_content_id:
-        raise ExecutorError("phase1_5book_activation audnzd_book_content_id mismatch vs frozen book")
-    if rec.get("four_book_cutoff_epoch") != int(expected_cut4_epoch):
-        raise ExecutorError("phase1_5book_activation four_book_cutoff_epoch mismatch")
-    act_dt = _parse_iso_utc(rec.get("activated_utc"))
-    if act_dt is None:
-        raise ExecutorError("phase1_5book_activation invalid activated_utc")
-    act_ep = int(act_dt.timestamp())
-    ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
-    if act_ep > ref_now or act_ep < int(expected_cut4_epoch):
-        raise ExecutorError("phase1_5book_activation activated_utc out of order")
-    anc_coh_dt = _parse_iso_utc(rec.get("audnzd_anchor_cohort_start_utc"))
-    if anc_coh_dt is None or int(anc_coh_dt.timestamp()) < int(expected_cut4_epoch):
-        raise ExecutorError("phase1_5book_activation anchor cohort_start_utc precedes 4-book cutoff")
-    smoke_dt = _parse_iso_utc(rec.get("ny_smoke_captured_utc"))
-    if smoke_dt is None:
-        raise ExecutorError("phase1_5book_activation missing valid ny_smoke_captured_utc")
-    smoke_ep = int(smoke_dt.timestamp())
-    if smoke_ep > ref_now or smoke_ep > act_ep or (act_ep - smoke_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or not _is_ny_quote_window_utc(smoke_dt):
-        raise ExecutorError("phase1_5book_activation ny_smoke_captured_utc stale, future, or outside weekday NY session")
-    smoke_sha = rec.get("ny_smoke_receipt_sha256")
-    if type(smoke_sha) is not str or len(smoke_sha) != 64 or any(c not in "0123456789abcdef" for c in smoke_sha):
-        raise ExecutorError("phase1_5book_activation missing valid lowercase 64-hex ny_smoke_receipt_sha256")
-    smoke_ask_c = rec.get("ny_smoke_ask_cents")
-    smoke_pay_c = rec.get("ny_smoke_payout_cents")
-    if type(smoke_ask_c) is not int or type(smoke_pay_c) is not int or smoke_ask_c != 100 or smoke_pay_c <= smoke_ask_c:
-        raise ExecutorError("phase1_5book_activation invalid whole-cent NY smoke ask/payout (must be 100c stake)")
-    if Fraction(smoke_pay_c, smoke_ask_c) < Fraction("1.80"):
-        raise ExecutorError("phase1_5book_activation NY smoke payout ratio below 1.80 floor")
-    if not (math.isfinite(float(expected_audnzd_effective_floor)) and 0.0 < float(expected_audnzd_effective_floor) < 1.0):
-        raise ExecutorError("invalid expected_audnzd_effective_floor")
-    if Fraction(smoke_ask_c, smoke_pay_c) >= Fraction(str(float(expected_audnzd_effective_floor))):
-        raise ExecutorError("phase1_5book_activation NY smoke breakeven does not strictly clear AUDNZD effective_floor")
-    if rec.get("drained_prior_cohort_verified") is not True:
-        raise ExecutorError("phase1_5book_activation missing drained_prior_cohort_verified=true")
-    return rec
+    sp = _STAGED_ACTIVATION_SPECS["5book"]
+    return _validate_staged_activation_record(
+        rec, label=sp["activation_key"], expected_schema=sp["schema"],
+        book_id_field=sp["book_id_field"], content_id_field=sp["content_id_field"],
+        cutoff_epoch_field=sp["cutoff_epoch_field"], anchor_start_field=sp["anchor_start_field"],
+        expected_account_id=expected_account_id, expected_book_id=sp["added_book_id"],
+        expected_cut_epoch=expected_cut4_epoch, expected_book_content_id=expected_audnzd_content_id,
+        expected_book_effective_floor=expected_audnzd_effective_floor, now_epoch=now_epoch,
+    )
+
+
+def validate_6book_activation_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    expected_cut5_epoch: int,
+    expected_audnzd_content_id: str,
+    expected_audnzd_effective_floor: float,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate durable phase1_6book_activation record (5-book cutoff, AUDNZD 30m content_id, prospective anchor, fresh NY whole-cent smoke)."""
+    sp = _STAGED_ACTIVATION_SPECS["6book"]
+    return _validate_staged_activation_record(
+        rec, label=sp["activation_key"], expected_schema=sp["schema"],
+        book_id_field=sp["book_id_field"], content_id_field=sp["content_id_field"],
+        cutoff_epoch_field=sp["cutoff_epoch_field"], anchor_start_field=sp["anchor_start_field"],
+        expected_account_id=expected_account_id, expected_book_id=sp["added_book_id"],
+        expected_cut_epoch=expected_cut5_epoch, expected_book_content_id=expected_audnzd_content_id,
+        expected_book_effective_floor=expected_audnzd_effective_floor, now_epoch=now_epoch,
+    )
+
+
+def _assert_staged_cutover_activated(
+    conn: sqlite3.Connection,
+    *,
+    stage: str,
+    require_cutoff_fn: Callable[..., dict[str, Any]],
+    expected_account_id: str,
+    expected_book_content_id: str,
+    expected_book_effective_floor: float,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    sp = _STAGED_ACTIVATION_SPECS[stage]
+    stage_prefix = sp["stage_prefix"]
+    activation_key = sp["activation_key"]
+    anchor_start_field = sp["anchor_start_field"]
+    added_book_id = sp["added_book_id"]
+    cut_rec = require_cutoff_fn(conn, expected_account_id=expected_account_id)
+    cut_ep = int(cut_rec["cutoff_epoch"])
+    anc_key = f"g6_cohort_anchor:{expected_account_id}:{added_book_id}:{expected_book_content_id}"
+    anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
+    if anc_row is None:
+        raise ExecutorError(f"{stage_prefix}_cutover_requires_registered_audnzd_g6_anchor")
+    try:
+        anc_obj = json.loads(str(anc_row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"{stage_prefix}_cutover_corrupt_audnzd_g6_anchor: {exc}") from exc
+    anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc")) if isinstance(anc_obj, dict) else None
+    anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc")) if isinstance(anc_obj, dict) else None
+    if (
+        not isinstance(anc_obj, dict)
+        or anc_obj.get("account_id") != expected_account_id
+        or anc_obj.get("book_id") != added_book_id
+        or anc_obj.get("book_content_id") != expected_book_content_id
+        or anc_reg_dt is None
+        or anc_coh_dt is None
+        or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp())
+        or int(anc_coh_dt.timestamp()) < cut_ep
+    ):
+        raise ExecutorError(f"{stage_prefix}_cutover_invalid_audnzd_g6_anchor")
+    act_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (activation_key,)).fetchone()
+    if act_row is None:
+        raise ExecutorError(f"{stage_prefix}_cutover_requires_recorded_{stage_prefix}_activation")
+    try:
+        act_obj = json.loads(str(act_row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"{stage_prefix}_cutover_corrupt_{stage_prefix}_activation: {exc}") from exc
+    act_valid = _validate_staged_activation_record(
+        act_obj, label=activation_key, expected_schema=sp["schema"],
+        book_id_field=sp["book_id_field"], content_id_field=sp["content_id_field"],
+        cutoff_epoch_field=sp["cutoff_epoch_field"], anchor_start_field=anchor_start_field,
+        expected_account_id=expected_account_id, expected_book_id=added_book_id,
+        expected_cut_epoch=cut_ep, expected_book_content_id=expected_book_content_id,
+        expected_book_effective_floor=expected_book_effective_floor, now_epoch=now_epoch,
+    )
+    if act_valid.get(anchor_start_field) != anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"):
+        raise ExecutorError(f"{activation_key} {anchor_start_field} mismatch vs registered anchor")
+    return act_valid
 
 
 def assert_5book_cutover_activated(
@@ -4481,59 +4679,43 @@ def assert_5book_cutover_activated(
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Verify valid 3-book/4-book cutoffs, prospective AUDNZD G6 anchor, AND durable phase1_5book_activation record."""
-    cut4 = assert_5book_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
-    cut4_ep = int(cut4["cutoff_epoch"])
-    anc_key = f"g6_cohort_anchor:{expected_account_id}:{AUDNZD_5BOOK_ID}:{expected_audnzd_content_id}"
-    anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
-    if anc_row is None:
-        raise ExecutorError("5book_cutover_requires_registered_audnzd_g6_anchor")
-    try:
-        anc_obj = json.loads(str(anc_row[0]))
-    except Exception as exc:
-        raise ExecutorError(f"5book_cutover_corrupt_audnzd_g6_anchor: {exc}") from exc
-    anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc")) if isinstance(anc_obj, dict) else None
-    anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc")) if isinstance(anc_obj, dict) else None
-    if (
-        not isinstance(anc_obj, dict)
-        or anc_obj.get("account_id") != expected_account_id
-        or anc_obj.get("book_id") != AUDNZD_5BOOK_ID
-        or anc_obj.get("book_content_id") != expected_audnzd_content_id
-        or anc_reg_dt is None
-        or anc_coh_dt is None
-        or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp())
-        or int(anc_coh_dt.timestamp()) < cut4_ep
-    ):
-        raise ExecutorError("5book_cutover_invalid_audnzd_g6_anchor")
-    act_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (PHASE1_5BOOK_ACTIVATION_KEY,)).fetchone()
-    if act_row is None:
-        raise ExecutorError("5book_cutover_requires_recorded_5book_activation")
-    try:
-        act_obj = json.loads(str(act_row[0]))
-    except Exception as exc:
-        raise ExecutorError(f"5book_cutover_corrupt_5book_activation: {exc}") from exc
-    act_valid = validate_5book_activation_record(
-        act_obj,
-        expected_account_id=expected_account_id,
-        expected_cut4_epoch=cut4_ep,
-        expected_audnzd_content_id=expected_audnzd_content_id,
-        expected_audnzd_effective_floor=expected_audnzd_effective_floor,
-        now_epoch=now_epoch,
+    return _assert_staged_cutover_activated(
+        conn, stage="5book", require_cutoff_fn=assert_5book_cutover_cutoff_sealed,
+        expected_account_id=expected_account_id, expected_book_content_id=expected_audnzd_content_id,
+        expected_book_effective_floor=expected_audnzd_effective_floor, now_epoch=now_epoch,
     )
-    if act_valid.get("audnzd_anchor_cohort_start_utc") != anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"):
-        raise ExecutorError("phase1_5book_activation audnzd_anchor_cohort_start_utc mismatch vs registered anchor")
-    return act_valid
 
 
-def _validate_ny_smoke_receipt_for_5book(
-    smoke_receipt_path: Path,
+def assert_6book_cutover_activated(
+    conn: sqlite3.Connection,
     *,
     expected_account_id: str,
-    expected_audnzd_min_payout_ratio: float,
+    expected_audnzd_content_id: str,
     expected_audnzd_effective_floor: float,
-    expected_cut4_epoch: int,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Verify valid 3/4/5-book cutoffs, prospective AUDNZD 30m G6 anchor, AND durable phase1_6book_activation record."""
+    return _assert_staged_cutover_activated(
+        conn, stage="6book", require_cutoff_fn=assert_6book_cutover_cutoff_sealed,
+        expected_account_id=expected_account_id, expected_book_content_id=expected_audnzd_content_id,
+        expected_book_effective_floor=expected_audnzd_effective_floor, now_epoch=now_epoch,
+    )
+
+
+def _validate_ny_smoke_receipt_for_cutover(
+    smoke_receipt_path: Path,
+    *,
+    stage: str,
+    expected_account_id: str,
+    expected_book_min_payout_ratio: float,
+    expected_book_effective_floor: float,
+    expected_cut_epoch: int,
     now_epoch: int,
 ) -> dict[str, Any]:
-    """Verify non-symlink --live-smoke JSON receipt confirming fresh NY-session 5-book smoke & AUDNZD effective_floor clearance."""
+    """Verify non-symlink --live-smoke JSON receipt confirming fresh NY-session ordered smoke & added-book effective_floor clearance."""
+    sp = _STAGED_ACTIVATION_SPECS[stage]
+    ordered_book_ids = sp["ordered_book_ids"]
+    added_book_id = sp["added_book_id"]
     if smoke_receipt_path.is_symlink():
         raise ExecutorError(f"symlinked smoke receipt refused: {smoke_receipt_path}")
     fd = os.open(str(smoke_receipt_path), os.O_RDONLY | os.O_NOFOLLOW)
@@ -4562,7 +4744,7 @@ def _validate_ny_smoke_receipt_for_5book(
     if cap_dt is None:
         raise ExecutorError("smoke receipt missing valid captured_utc")
     cap_ep = int(cap_dt.timestamp())
-    if cap_ep > now_epoch or (now_epoch - cap_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or cap_ep < (expected_cut4_epoch - MAX_5BOOK_SMOKE_RECEIPT_AGE_S):
+    if cap_ep > now_epoch or (now_epoch - cap_ep) > MAX_5BOOK_SMOKE_RECEIPT_AGE_S or cap_ep < (expected_cut_epoch - MAX_5BOOK_SMOKE_RECEIPT_AGE_S):
         raise ExecutorError("smoke receipt captured_utc stale, future, or outside valid 60-minute cutover window")
     if not _is_ny_quote_window_utc(cap_dt):
         raise ExecutorError("smoke receipt captured_utc is outside weekday NY session (08:00-16:35 America/New_York)")
@@ -4573,15 +4755,15 @@ def _validate_ny_smoke_receipt_for_5book(
         not isinstance(cfg_chk, dict)
         or cfg_chk.get("passed") is not True
         or cfg_chk.get("account_id_sha256") != want_acct_sha
-        or tuple(cfg_chk.get("book_ids") or ()) != PHASE1_5BOOK_ORDERED_BOOK_IDS
+        or tuple(cfg_chk.get("book_ids") or ()) != ordered_book_ids
     ):
-        raise ExecutorError("smoke receipt account or 5-book configuration binding mismatch")
+        raise ExecutorError(f"smoke receipt account or {len(ordered_book_ids)}-book configuration binding mismatch")
     sm_chk = next((c for c in checks if isinstance(c, dict) and c.get("check") == "network_proposal_smoke"), None)
     if not isinstance(sm_chk, dict) or sm_chk.get("passed") is not True:
         raise ExecutorError("smoke receipt missing passed network_proposal_smoke check")
     props = sm_chk.get("proposals") or []
-    if not isinstance(props, list) or len(props) != len(PHASE1_5BOOK_ORDERED_BOOK_IDS):
-        raise ExecutorError("smoke receipt must include proposal results for all 5 ordered books")
+    if not isinstance(props, list) or len(props) != len(ordered_book_ids):
+        raise ExecutorError(f"smoke receipt must include proposal results for all {len(ordered_book_ids)} ordered books")
     props_by_id: dict[str, dict[str, Any]] = {}
     for p_ent in props:
         if (
@@ -4597,28 +4779,150 @@ def _validate_ny_smoke_receipt_for_5book(
         if p_ask != 100 or p_pay <= p_ask:
             raise ExecutorError(f"smoke receipt invalid stake/payout cents for {p_ent.get('book_id')!r}")
         props_by_id[p_ent["book_id"]] = p_ent
-    if tuple(p.get("book_id") for p in props) != PHASE1_5BOOK_ORDERED_BOOK_IDS:
-        raise ExecutorError("smoke receipt proposals do not match exact ordered PHASE1_5BOOK_ORDERED_BOOK_IDS")
-    an_prop = props_by_id.get(AUDNZD_5BOOK_ID)
+    if tuple(p.get("book_id") for p in props) != ordered_book_ids:
+        raise ExecutorError("smoke receipt proposals do not match exact ordered book IDs")
+    an_prop = props_by_id.get(added_book_id)
     if (
         not isinstance(an_prop, dict)
-        or an_prop.get("pair") != "AUDNZD"
-        or an_prop.get("horizon_minutes") != 15
-        or an_prop.get("side") != "UP"
+        or an_prop.get("pair") != sp["expected_pair"]
+        or an_prop.get("horizon_minutes") != sp["expected_horizon_minutes"]
+        or an_prop.get("side") != sp["expected_side"]
     ):
-        raise ExecutorError(f"smoke receipt missing valid {AUDNZD_5BOOK_ID} proposal metadata")
+        raise ExecutorError(f"smoke receipt missing valid {added_book_id} proposal metadata")
     ask_c = parse_exact_whole_cents(an_prop.get("ask"), allow_zero=False, allow_negative=False)
     pay_c = parse_exact_whole_cents(an_prop.get("payout"), allow_zero=False, allow_negative=False)
-    if Fraction(pay_c, ask_c) < Fraction(str(expected_audnzd_min_payout_ratio)):
-        raise ExecutorError("smoke receipt AUDNZD payout ratio below configured min_payout_ratio")
-    if Fraction(ask_c, pay_c) >= Fraction(str(float(expected_audnzd_effective_floor))):
-        raise ExecutorError("smoke receipt AUDNZD live breakeven does not strictly clear AUDNZD effective_floor")
+    if Fraction(pay_c, ask_c) < Fraction(str(expected_book_min_payout_ratio)):
+        raise ExecutorError(f"smoke receipt {added_book_id} payout ratio below configured min_payout_ratio")
+    if Fraction(ask_c, pay_c) >= Fraction(str(float(expected_book_effective_floor))):
+        raise ExecutorError(f"smoke receipt {added_book_id} live breakeven does not strictly clear effective_floor")
     return {
         "captured_utc": cap_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "receipt_sha256": receipt_sha,
         "ask_cents": ask_c,
         "payout_cents": pay_c,
     }
+
+
+def _validate_ny_smoke_receipt_for_5book(
+    smoke_receipt_path: Path,
+    *,
+    expected_account_id: str,
+    expected_audnzd_min_payout_ratio: float,
+    expected_audnzd_effective_floor: float,
+    expected_cut4_epoch: int,
+    now_epoch: int,
+) -> dict[str, Any]:
+    return _validate_ny_smoke_receipt_for_cutover(
+        smoke_receipt_path, stage="5book", expected_account_id=expected_account_id,
+        expected_book_min_payout_ratio=expected_audnzd_min_payout_ratio,
+        expected_book_effective_floor=expected_audnzd_effective_floor,
+        expected_cut_epoch=expected_cut4_epoch, now_epoch=now_epoch,
+    )
+
+
+def _record_staged_activation(
+    *,
+    stage: str,
+    require_cutoff_fn: Callable[..., dict[str, Any]],
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    smoke_receipt_path: Path,
+    receipt_path: Path,
+    repo_root: Path = LEXICAL_REPO_ROOT,
+    pw_home: Path | None = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    sp = _STAGED_ACTIVATION_SPECS[stage]
+    activation_key = sp["activation_key"]
+    added_book_id = sp["added_book_id"]
+    if account_mode != "demo" or not is_valid_demo_account_id(account_id):
+        raise ExecutorError(f"{sp['cli_flag']} requires a concrete demo account")
+    validate_credential_isolation_receipt(
+        receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
+    )
+    an_book = load_sota_book(added_book_id, repo_root=repo_root, allow_demo_canary=True)
+    an_min_pay = float(an_book.min_payout_ratio if an_book.min_payout_ratio is not None else 1.80)
+    an_eff_floor = float(an_book.effective_floor(sp["expected_side"]))
+    locks = canonical_sota_lock_paths(queue_db, pw_home=pw_home)
+    with acquire_ordered_locks([(locks["acct"], True, True), (locks["queue"], True, True)]):
+        conn = connect_sota_queue_v3(queue_db, expected_account_id=account_id, expected_account_mode=account_mode)
+        try:
+            ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
+            cut_rec = require_cutoff_fn(conn, expected_account_id=account_id)
+            cut_ep = int(cut_rec["cutoff_epoch"])
+            ex_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (activation_key,)).fetchone()
+            if ex_row is not None:
+                ex_obj = json.loads(str(ex_row[0]))
+                _validate_staged_activation_record(
+                    ex_obj, label=activation_key, expected_schema=sp["schema"],
+                    book_id_field=sp["book_id_field"], content_id_field=sp["content_id_field"],
+                    cutoff_epoch_field=sp["cutoff_epoch_field"], anchor_start_field=sp["anchor_start_field"],
+                    expected_account_id=account_id, expected_book_id=added_book_id,
+                    expected_cut_epoch=cut_ep, expected_book_content_id=an_book.content_id,
+                    expected_book_effective_floor=an_eff_floor, now_epoch=ref_now,
+                )
+                return {"status": "idempotent_existing_activation", "activation": ex_obj}
+            unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
+            open_c = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status IN ('open','unknown')").fetchone()[0])
+            if unresolved > 0 or open_c > 0:
+                raise ExecutorError(f"cannot activate {sp['stage_label']} while prior cohort undrained (unresolved={unresolved}, open/unknown={open_c})")
+            latest_settled_ep = _latest_settled_contract_close_epoch(conn)
+            if latest_settled_ep is not None and latest_settled_ep > cut_ep:
+                raise ExecutorError(
+                    f"cannot activate {sp['stage_label']}: settled contract close ({latest_settled_ep}) post-dates sealed cutoff ({cut_ep})"
+                )
+            anc_key = f"g6_cohort_anchor:{account_id}:{added_book_id}:{an_book.content_id}"
+            anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
+            if anc_row is None:
+                raise ExecutorError(f"missing registered prospective G6 anchor for {added_book_id} ({an_book.content_id})")
+            anc_obj = json.loads(str(anc_row[0]))
+            anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc"))
+            anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc"))
+            if anc_reg_dt is None or anc_coh_dt is None or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp()) or int(anc_coh_dt.timestamp()) < cut_ep:
+                raise ExecutorError(f"{added_book_id} G6 anchor must be strictly prospective and >= prior cutoff")
+            smoke_meta = _validate_ny_smoke_receipt_for_cutover(
+                smoke_receipt_path, stage=stage, expected_account_id=account_id,
+                expected_book_min_payout_ratio=an_min_pay, expected_book_effective_floor=an_eff_floor,
+                expected_cut_epoch=cut_ep, now_epoch=ref_now,
+            )
+            act_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec = {
+                "schema": sp["schema"],
+                "account_id": account_id,
+                sp["book_id_field"]: added_book_id,
+                sp["content_id_field"]: an_book.content_id,
+                sp["cutoff_epoch_field"]: cut_ep,
+                sp["cutoff_utc_field"]: cut_rec["cutoff_utc"],
+                sp["anchor_start_field"]: anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "ny_smoke_captured_utc": smoke_meta["captured_utc"],
+                "ny_smoke_receipt_sha256": smoke_meta["receipt_sha256"],
+                "ny_smoke_ask_cents": smoke_meta["ask_cents"],
+                "ny_smoke_payout_cents": smoke_meta["payout_cents"],
+                "drained_prior_cohort_verified": True,
+                "activated_utc": act_iso,
+            }
+            _validate_staged_activation_record(
+                rec, label=activation_key, expected_schema=sp["schema"],
+                book_id_field=sp["book_id_field"], content_id_field=sp["content_id_field"],
+                cutoff_epoch_field=sp["cutoff_epoch_field"], anchor_start_field=sp["anchor_start_field"],
+                expected_account_id=account_id, expected_book_id=added_book_id,
+                expected_cut_epoch=cut_ep, expected_book_content_id=an_book.content_id,
+                expected_book_effective_floor=an_eff_floor, now_epoch=ref_now,
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                    (activation_key, json.dumps(rec, sort_keys=True), act_iso),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return {"status": "activated", "activation": rec}
+        finally:
+            conn.close()
 
 
 def record_5book_activation(
@@ -4633,96 +4937,32 @@ def record_5book_activation(
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Durably record 5-book activation under acct+queue locks after verifying drain, cutoffs, AUDNZD anchor, and fresh NY smoke receipt."""
-    if account_mode != "demo" or not is_valid_demo_account_id(account_id):
-        raise ExecutorError("--record-5book-activation requires a concrete demo account")
-    validate_credential_isolation_receipt(
-        receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
+    return _record_staged_activation(
+        stage="5book", require_cutoff_fn=assert_5book_cutover_cutoff_sealed,
+        queue_db=queue_db, account_id=account_id, account_mode=account_mode,
+        smoke_receipt_path=smoke_receipt_path, receipt_path=receipt_path,
+        repo_root=repo_root, pw_home=pw_home, now_epoch=now_epoch,
     )
-    an_book = load_sota_book(AUDNZD_5BOOK_ID, repo_root=repo_root, allow_demo_canary=True)
-    an_min_pay = float(an_book.min_payout_ratio if an_book.min_payout_ratio is not None else 1.80)
-    an_eff_floor = float(an_book.effective_floor("UP"))
-    locks = canonical_sota_lock_paths(queue_db, pw_home=pw_home)
-    with acquire_ordered_locks([(locks["acct"], True, True), (locks["queue"], True, True)]):
-        conn = connect_sota_queue_v3(queue_db, expected_account_id=account_id, expected_account_mode=account_mode)
-        try:
-            ref_now = int(time.time()) if now_epoch is None else int(now_epoch)
-            cut4 = assert_5book_cutover_cutoff_sealed(conn, expected_account_id=account_id)
-            cut4_ep = int(cut4["cutoff_epoch"])
-            ex_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (PHASE1_5BOOK_ACTIVATION_KEY,)).fetchone()
-            if ex_row is not None:
-                ex_obj = json.loads(str(ex_row[0]))
-                validate_5book_activation_record(
-                    ex_obj,
-                    expected_account_id=account_id,
-                    expected_cut4_epoch=cut4_ep,
-                    expected_audnzd_content_id=an_book.content_id,
-                    expected_audnzd_effective_floor=an_eff_floor,
-                    now_epoch=ref_now,
-                )
-                return {"status": "idempotent_existing_activation", "activation": ex_obj}
-            unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
-            open_c = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status IN ('open','unknown')").fetchone()[0])
-            if unresolved > 0 or open_c > 0:
-                raise ExecutorError(f"cannot activate 5-book while prior cohort undrained (unresolved={unresolved}, open/unknown={open_c})")
-            latest_settled_ep = _latest_settled_contract_close_epoch(conn)
-            if latest_settled_ep is not None and latest_settled_ep > cut4_ep:
-                raise ExecutorError(
-                    f"cannot activate 5-book: settled contract close ({latest_settled_ep}) post-dates sealed 4-book cutoff ({cut4_ep})"
-                )
-            anc_key = f"g6_cohort_anchor:{account_id}:{AUDNZD_5BOOK_ID}:{an_book.content_id}"
-            anc_row = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (anc_key,)).fetchone()
-            if anc_row is None:
-                raise ExecutorError(f"missing registered prospective G6 anchor for {AUDNZD_5BOOK_ID} ({an_book.content_id})")
-            anc_obj = json.loads(str(anc_row[0]))
-            anc_reg_dt = _parse_iso_utc(anc_obj.get("registered_utc"))
-            anc_coh_dt = _parse_iso_utc(anc_obj.get("cohort_start_utc"))
-            if anc_reg_dt is None or anc_coh_dt is None or int(anc_reg_dt.timestamp()) >= int(anc_coh_dt.timestamp()) or int(anc_coh_dt.timestamp()) < cut4_ep:
-                raise ExecutorError("AUDNZD G6 anchor must be strictly prospective and >= phase1_4book_cohort_cutoff")
-            smoke_meta = _validate_ny_smoke_receipt_for_5book(
-                smoke_receipt_path,
-                expected_account_id=account_id,
-                expected_audnzd_min_payout_ratio=an_min_pay,
-                expected_audnzd_effective_floor=an_eff_floor,
-                expected_cut4_epoch=cut4_ep,
-                now_epoch=ref_now,
-            )
-            act_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            rec = {
-                "schema": "sota-5book-activation/v1",
-                "account_id": account_id,
-                "audnzd_book_id": AUDNZD_5BOOK_ID,
-                "audnzd_book_content_id": an_book.content_id,
-                "four_book_cutoff_epoch": cut4_ep,
-                "four_book_cutoff_utc": cut4["cutoff_utc"],
-                "audnzd_anchor_cohort_start_utc": anc_coh_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "ny_smoke_captured_utc": smoke_meta["captured_utc"],
-                "ny_smoke_receipt_sha256": smoke_meta["receipt_sha256"],
-                "ny_smoke_ask_cents": smoke_meta["ask_cents"],
-                "ny_smoke_payout_cents": smoke_meta["payout_cents"],
-                "drained_prior_cohort_verified": True,
-                "activated_utc": act_iso,
-            }
-            validate_5book_activation_record(
-                rec,
-                expected_account_id=account_id,
-                expected_cut4_epoch=cut4_ep,
-                expected_audnzd_content_id=an_book.content_id,
-                expected_audnzd_effective_floor=an_eff_floor,
-                now_epoch=ref_now,
-            )
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
-                    (PHASE1_5BOOK_ACTIVATION_KEY, json.dumps(rec, sort_keys=True), act_iso),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            return {"status": "activated", "activation": rec}
-        finally:
-            conn.close()
+
+
+def record_6book_activation(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    smoke_receipt_path: Path,
+    receipt_path: Path,
+    repo_root: Path = LEXICAL_REPO_ROOT,
+    pw_home: Path | None = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Durably record 6-book activation under acct+queue locks after verifying drain, cutoffs, AUDNZD 30m anchor, and fresh NY smoke receipt."""
+    return _record_staged_activation(
+        stage="6book", require_cutoff_fn=assert_6book_cutover_cutoff_sealed,
+        queue_db=queue_db, account_id=account_id, account_mode=account_mode,
+        smoke_receipt_path=smoke_receipt_path, receipt_path=receipt_path,
+        repo_root=repo_root, pw_home=pw_home, now_epoch=now_epoch,
+    )
 
 
 def assert_5book_cutover_cutoff_sealed(
@@ -4747,8 +4987,37 @@ def assert_5book_cutover_cutoff_sealed(
     return cut4
 
 
-def seal_4book_cohort_cutoff(
+def assert_6book_cutover_cutoff_sealed(
+    conn: sqlite3.Connection,
     *,
+    expected_account_id: str,
+) -> dict[str, Any]:
+    """Verify canonical v3 queue contains valid account-bound 3/4/5-book cohort cutoffs before 6-book activation."""
+    cut4 = assert_5book_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
+    row = conn.execute(
+        "SELECT value_json FROM sota_risk_state WHERE key='phase1_5book_cohort_cutoff'"
+    ).fetchone()
+    if row is None:
+        raise ExecutorError("6book_cutover_requires_sealed_5book_cohort_cutoff")
+    try:
+        obj = json.loads(str(row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"6book_cutover_corrupt_5book_cohort_cutoff: {exc}") from exc
+    cut5 = validate_5book_cohort_cutoff_record(obj, expected_account_id=expected_account_id)
+    if int(cut5["cutoff_epoch"]) < int(cut4["cutoff_epoch"]):
+        raise ExecutorError("6book_cutover_5book_cutoff_precedes_4book_cutoff")
+    return cut5
+
+
+def _seal_cohort_cutoff(
+    *,
+    cli_flag: str,
+    state_key: str,
+    schema: str,
+    cohort_label: str,
+    prior_key_label: str,
+    require_prior_fn: Callable[..., dict[str, Any]],
+    validate_fn: Callable[..., dict[str, Any]],
     queue_db: Path,
     account_id: str,
     account_mode: str,
@@ -4757,11 +5026,10 @@ def seal_4book_cohort_cutoff(
     receipt_path: Path,
     pw_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Durably seal the 4-book (4/4/4) observation cutoff in sota_risk_state prior to any 5-book cutover."""
     if account_mode != "demo" or not is_valid_demo_account_id(account_id):
-        raise ExecutorError("--seal-4book-cohort-cutoff requires a concrete demo account")
+        raise ExecutorError(f"{cli_flag} requires a concrete demo account")
     if not str(reason or "").strip():
-        raise ExecutorError("--seal-4book-cohort-cutoff requires non-empty --reason")
+        raise ExecutorError(f"{cli_flag} requires non-empty --reason")
     validate_credential_isolation_receipt(
         receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
     )
@@ -4778,55 +5046,42 @@ def seal_4book_cohort_cutoff(
     with acquire_ordered_locks([(locks["acct"], True, True), (locks["queue"], True, True)]):
         conn = connect_sota_queue_v3(queue_db, expected_account_id=account_id, expected_account_mode=account_mode)
         try:
-            cut3 = assert_4book_cutover_cutoff_sealed(conn, expected_account_id=account_id)
-            if cut_ep < int(cut3["cutoff_epoch"]):
-                raise ExecutorError("4-book cutoff_utc cannot precede sealed phase1_3book_cohort_cutoff")
-            ex = conn.execute("SELECT value_json FROM sota_risk_state WHERE key='phase1_4book_cohort_cutoff'").fetchone()
+            prior_cut = require_prior_fn(conn, expected_account_id=account_id)
+            if cut_ep < int(prior_cut["cutoff_epoch"]):
+                raise ExecutorError(f"{cohort_label} cutoff_utc cannot precede sealed {prior_key_label}")
+            ex = conn.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (state_key,)).fetchone()
             if ex is not None:
                 ex_obj = json.loads(str(ex[0]))
-                validate_4book_cohort_cutoff_record(ex_obj, expected_account_id=account_id)
+                validate_fn(ex_obj, expected_account_id=account_id)
                 if ex_obj.get("cutoff_epoch") == cut_ep:
                     return {"status": "idempotent_existing_cutoff", "cutoff": ex_obj}
-                raise ExecutorError("conflicting phase1_4book_cohort_cutoff already sealed")
+                raise ExecutorError(f"conflicting {state_key} already sealed")
             unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
             open_c = int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status IN ('open','unknown')").fetchone()[0])
             if unresolved > 0 or open_c > 0:
-                raise ExecutorError(f"cannot seal 4-book cutoff while unresolved={unresolved} or open/unknown={open_c}")
-            # Reject backdating cutoff_utc earlier than any already-settled contract's true numeric close time!
-            settled_rows = conn.execute(
-                "SELECT venue_end_epoch, closed_utc FROM sota_contracts WHERE status IN ('won','lost','sold','expired','cancelled')"
-            ).fetchall()
-            latest_settled_ep: int | None = None
-            for ve_raw, cls_raw in settled_rows:
-                if ve_raw is not None:
-                    ve_i = int(ve_raw)
-                    latest_settled_ep = ve_i if latest_settled_ep is None else max(latest_settled_ep, ve_i)
-                if cls_raw is not None:
-                    cls_dt = _parse_iso_utc(cls_raw)
-                    if cls_dt is not None:
-                        cls_ep = int(math.ceil(cls_dt.timestamp()))
-                        latest_settled_ep = cls_ep if latest_settled_ep is None else max(latest_settled_ep, cls_ep)
+                raise ExecutorError(f"cannot seal {cohort_label} cutoff while unresolved={unresolved} or open/unknown={open_c}")
+            latest_settled_ep = _latest_settled_contract_close_epoch(conn)
             if latest_settled_ep is not None and cut_ep < latest_settled_ep:
                 raise ExecutorError(
-                    f"cannot backdate 4-book cutoff ({cut_ep}) earlier than latest settled contract ({latest_settled_ep})"
+                    f"cannot backdate {cohort_label} cutoff ({cut_ep}) earlier than latest settled contract ({latest_settled_ep})"
                 )
             sealed_dt = utc_now().astimezone(timezone.utc)
             if cut_ep > int(sealed_dt.timestamp()):
                 raise ExecutorError(f"cutoff_utc {cutoff_utc!r} exceeds sealing clock")
             rec = {
-                "schema": "sota-4book-cohort-cutoff/v1",
+                "schema": schema,
                 "account_id": account_id,
                 "cutoff_utc": cut_iso,
                 "cutoff_epoch": cut_ep,
                 "reason": str(reason).strip(),
                 "sealed_utc": utc_iso(sealed_dt),
             }
-            validate_4book_cohort_cutoff_record(rec, expected_account_id=account_id)
+            validate_fn(rec, expected_account_id=account_id)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_4book_cohort_cutoff', ?, ?)",
-                    (json.dumps(rec, sort_keys=True), rec["sealed_utc"]),
+                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                    (state_key, json.dumps(rec, sort_keys=True), rec["sealed_utc"]),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -4835,6 +5090,64 @@ def seal_4book_cohort_cutoff(
             return {"status": "sealed", "cutoff": rec}
         finally:
             conn.close()
+
+
+def seal_4book_cohort_cutoff(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    cutoff_utc: str,
+    reason: str,
+    receipt_path: Path,
+    pw_home: Path | None = None,
+) -> dict[str, Any]:
+    """Durably seal the 4-book (4/4/4) observation cutoff in sota_risk_state prior to any 5-book cutover."""
+    return _seal_cohort_cutoff(
+        cli_flag="--seal-4book-cohort-cutoff",
+        state_key="phase1_4book_cohort_cutoff",
+        schema="sota-4book-cohort-cutoff/v1",
+        cohort_label="4-book",
+        prior_key_label="phase1_3book_cohort_cutoff",
+        require_prior_fn=assert_4book_cutover_cutoff_sealed,
+        validate_fn=validate_4book_cohort_cutoff_record,
+        queue_db=queue_db,
+        account_id=account_id,
+        account_mode=account_mode,
+        cutoff_utc=cutoff_utc,
+        reason=reason,
+        receipt_path=receipt_path,
+        pw_home=pw_home,
+    )
+
+
+def seal_5book_cohort_cutoff(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    cutoff_utc: str,
+    reason: str,
+    receipt_path: Path,
+    pw_home: Path | None = None,
+) -> dict[str, Any]:
+    """Durably seal the 5-book (5/4/4) observation cutoff in sota_risk_state prior to any 6-book cutover."""
+    return _seal_cohort_cutoff(
+        cli_flag="--seal-5book-cohort-cutoff",
+        state_key="phase1_5book_cohort_cutoff",
+        schema="sota-5book-cohort-cutoff/v1",
+        cohort_label="5-book",
+        prior_key_label="phase1_4book_cohort_cutoff",
+        require_prior_fn=assert_5book_cutover_cutoff_sealed,
+        validate_fn=validate_5book_cohort_cutoff_record,
+        queue_db=queue_db,
+        account_id=account_id,
+        account_mode=account_mode,
+        cutoff_utc=cutoff_utc,
+        reason=reason,
+        receipt_path=receipt_path,
+        pw_home=pw_home,
+    )
 
 
 def clear_stale_legacy_lock(*, account_id: str, account_mode: str = "demo", lock_root: Path | None = None) -> dict[str, Any]:
@@ -4887,6 +5200,7 @@ def check_risk_and_exposure(
     now_utc: datetime | None = None,
     signal_close_utc: str | None = None,
     venue_time_epoch: int | None = None,
+    ignore_portfolio_limits: bool = False,
 ) -> str | None:
     """Return rejection reason if latch, unresolved buy, cooldown, currency-leg cap, or unbounded-int risk cap trips."""
     now = (now_utc or utc_now()).astimezone(timezone.utc)
@@ -4905,6 +5219,8 @@ def check_risk_and_exposure(
     )
     if uncertain_sigs > 0 or unknown_contracts > 0:
         return "unresolved_buy_uncertainty_halt"
+    if ignore_portfolio_limits:
+        return None
 
     open_rows = conn.execute(
         "SELECT book_id, pair, horizon_minutes, side, opened_utc FROM sota_contracts WHERE status = 'open'"
@@ -5094,6 +5410,7 @@ class SotaTradeExecutor:
         ev_margin: float = 0.005,
         dry_run_proposal_only: bool = False,
         demo_ignore_payout_gate: bool = False,
+        demo_ignore_risk_limits: bool = False,
         max_signal_age_s: float = 45.0,
         max_buy_dispatch_delay_s: float = 4.0,
         env: DerivEnv | None = None,
@@ -5105,6 +5422,11 @@ class SotaTradeExecutor:
         if self.demo_ignore_payout_gate and self.account_mode != "demo":
             raise ExecutorError(
                 f"demo_ignore_payout_gate is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
+            )
+        self.demo_ignore_risk_limits = bool(demo_ignore_risk_limits)
+        if self.demo_ignore_risk_limits and self.account_mode != "demo":
+            raise ExecutorError(
+                f"demo_ignore_risk_limits is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
             )
         self.portfolio_cohort_mode = str(portfolio_cohort_mode)
         self.stake_usd = float(stake_usd)
@@ -5146,6 +5468,15 @@ class SotaTradeExecutor:
         if self.last_venue_time_mono is None:
             return float(self.last_venue_time_epoch)
         return float(self.last_venue_time_epoch) + max(0.0, time.monotonic() - self.last_venue_time_mono)
+
+    def _open_contract_counts(self, conn: sqlite3.Connection, book_id: str, pair: str) -> dict[str, int]:
+        rows = conn.execute("SELECT book_id, pair FROM sota_contracts WHERE status = 'open'").fetchall()
+        pair_u = str(pair).upper()
+        return {
+            "open_contracts_total": len(rows),
+            "open_contracts_same_book": sum(1 for r in rows if str(r[0]) == book_id),
+            "open_contracts_same_pair": sum(1 for r in rows if str(r[1]).upper() == pair_u),
+        }
 
     def _safe_log(self, event: str, **fields: Any) -> None:
         if self.logger is None:
@@ -5473,6 +5804,7 @@ class SotaTradeExecutor:
             now_utc=now,
             signal_close_utc=str(payload["signal_close_utc"]),
             venue_time_epoch=self.last_venue_time_epoch,
+            ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
         )
         if risk_reason is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -5573,7 +5905,17 @@ class SotaTradeExecutor:
                 else "proposal_failed"
             )
             _set_sig_status(st_f, rsn_pf, now)
-            self._safe_log("proposal_failed", **{**payload, "signal_id": signal_id, "error": str(exc)[:240]})
+            err_code_p = getattr(exc, "code", None)
+            self._safe_log(
+                "proposal_failed",
+                **{
+                    **payload,
+                    "signal_id": signal_id,
+                    "error_code": str(err_code_p) if err_code_p else None,
+                    "error": str(exc)[:240],
+                    **self._open_contract_counts(conn, str(payload["book_id"]), pair),
+                },
+            )
             return {"signal_id": signal_id, "status": st_f, "reason": rsn_pf}
 
         prop = prop_resp.get("proposal") or {}
@@ -5785,6 +6127,7 @@ class SotaTradeExecutor:
             now_utc=post_now,
             signal_close_utc=str(payload["signal_close_utc"]),
             venue_time_epoch=self.last_venue_time_epoch,
+            ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
         )
         if post_quote_risk is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -5881,6 +6224,44 @@ class SotaTradeExecutor:
             _set_sig_status(st_pre, f"pre_send_refused:{str(exc)[:120]}", post_now, prop_id=str(proposal_id))
             self._safe_log("buy_refused_pre_send", signal_id=signal_id, error=str(exc)[:240])
             return {"signal_id": signal_id, "status": st_pre, "reason": "pre_send_refused"}
+        except DerivAPIError as exc:
+            err_code_b = getattr(exc, "code", None)
+            open_cnts = self._open_contract_counts(conn, str(payload["book_id"]), pair)
+            if (
+                self.demo_ignore_risk_limits
+                and self.account_mode == "demo"
+                and isinstance(err_code_b, str)
+                and err_code_b.strip()
+            ):
+                # Explicit structured broker rejection (not a transport drop/timeout): record exact open-trade count and keep collecting!
+                st_rej = self._reject_status_for(conn, "terminal_skip")
+                rsn_rej = f"broker_buy_rejected:{err_code_b.strip()[:80]}"
+                _set_sig_status(st_rej, rsn_rej, post_now, prop_id=str(proposal_id))
+                self._safe_log(
+                    "broker_buy_rejected",
+                    **{
+                        **payload,
+                        "signal_id": signal_id,
+                        "proposal_id": str(proposal_id),
+                        "error_code": err_code_b.strip(),
+                        "error": str(exc)[:240],
+                        **open_cnts,
+                    },
+                )
+                return {"signal_id": signal_id, "status": st_rej, "reason": rsn_rej}
+            _set_sig_status("buy_unknown", f"proposal_id:{proposal_id}|buy_transport_uncertain", post_now, prop_id=str(proposal_id))
+            self._safe_log(
+                "buy_unknown",
+                **{
+                    **payload,
+                    "signal_id": signal_id,
+                    "proposal_id": str(proposal_id),
+                    "error_code": str(err_code_b) if err_code_b else None,
+                    "error": str(exc)[:240],
+                    **open_cnts,
+                },
+            )
+            return {"signal_id": signal_id, "status": "buy_unknown", "reason": "buy_transport_uncertain"}
         except Exception as exc:
             _set_sig_status("buy_unknown", f"proposal_id:{proposal_id}|buy_transport_uncertain", post_now, prop_id=str(proposal_id))
             self._safe_log("buy_unknown", **{**payload, "signal_id": signal_id, "proposal_id": str(proposal_id), "error": str(exc)[:240]})
@@ -6051,6 +6432,7 @@ class SotaTradeExecutor:
                 "calibrated_ev": cal_ev_logged,
                 "account_mode": self.account_mode,
                 "latch_reason": latch_reason,
+                **self._open_contract_counts(conn, str(payload["book_id"]), pair),
             },
         )
         return {"signal_id": signal_id, "status": "bought", "contract_id": str(contract_id)}
@@ -6349,14 +6731,26 @@ class SotaTradeExecutor:
                 else "SELECT contract_id, buy_price_cents, payout_cents, sell_price_cents, sell_ack_cents, expected_expiry_utc, contract_family, 0 AS cost_unknown FROM sota_contracts WHERE status = 'open'"
             )
         ).fetchall()
+        if self.demo_ignore_risk_limits and open_rows:
+            # Under unlimited Demo collection, skip polling unexpired Rise/Fall contracts until within 10s of expiry to stay well inside venue rate limits.
+            due_rows = []
+            for r_open in open_rows:
+                fam_o = str(r_open["contract_family"] or "risefall")
+                exp_o = _parse_iso_utc(str(r_open["expected_expiry_utc"] or ""))
+                if fam_o != "risefall" or exp_o is None or now >= (exp_o - timedelta(seconds=10)):
+                    due_rows.append(r_open)
+            open_rows = due_rows
         if not open_rows and errors == 0:
             self.consecutive_reconcile_errors = 0
             return
 
-        poc_sem = asyncio.Semaphore(max(1, int(RECONCILE_POC_CONCURRENCY)))
+        backlog_paced = bool(self.demo_ignore_risk_limits and len(open_rows) > 8)
+        poc_sem = asyncio.Semaphore(min(4, max(1, int(RECONCILE_POC_CONCURRENCY))) if backlog_paced else max(1, int(RECONCILE_POC_CONCURRENCY)))
 
         async def _fetch_open_poc(w_cid: int | str) -> tuple[dict[str, Any] | None, Exception | None]:
             async with poc_sem:
+                if backlog_paced:
+                    await asyncio.sleep(0.25)
                 try:
                     return (
                         await self._call_typed(
@@ -6663,6 +7057,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
         raise ExecutorError(
             f"--demo-ignore-payout-gate is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
         )
+    if getattr(args, "demo_ignore_risk_limits", False) and str(getattr(args, "account_mode", "")).strip().lower() != "demo":
+        raise ExecutorError(
+            f"--demo-ignore-risk-limits is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
+        )
     env = DerivEnv.from_env()
     if getattr(args, "fixture_home", None) or getattr(args, "fixture_repo_root", None):
         raise ExecutorError("--fixture-home/--fixture-repo-root are forbidden on deriv_sota_executor.py")
@@ -6688,6 +7086,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
         enforce_3book_cutover=bool(args.enforce_3book_cutover),
         enforce_4book_cutover=bool(args.enforce_4book_cutover),
         enforce_5book_cutover=bool(args.enforce_5book_cutover),
+        enforce_6book_cutover=bool(getattr(args, "enforce_6book_cutover", False)),
         rolling_vintage_dir_raw=args.rolling_vintage_dir,
         require_explicit_book_ids=True,
         allow_fixture=False,
@@ -6695,7 +7094,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     if cfg.lock_paths["hold"].exists():
         raise ExecutorError(f"activation hold present: {cfg.lock_paths['hold']}")
     _check_no_legacy_buyers_proc()
-    if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover:
+    if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover:
         books = load_enabled_sota_books_any(
             repo_root=cfg.repo_root,
             account_mode="demo",
@@ -6738,7 +7137,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     with acquire_ordered_locks([(lock_paths["acct"], True, True), (lock_paths["queue"], True, True)]):
         conn = connect_sota_queue_v3(db_path, expected_account_id=env.account_id, expected_account_mode=args.account_mode)
         try:
-            if cfg.enforce_5book_cutover:
+            if cfg.enforce_6book_cutover:
+                an6_b = next((b for b in books if b.book_id == AUDNZD_6BOOK_ID), None)
+                if an6_b is None:
+                    raise ExecutorError(f"6book_cutover_missing_loaded_{AUDNZD_6BOOK_ID}")
+                assert_6book_cutover_activated(
+                    conn,
+                    expected_account_id=env.account_id,
+                    expected_audnzd_content_id=an6_b.content_id,
+                    expected_audnzd_effective_floor=float(an6_b.effective_floor("UP")),
+                )
+            elif cfg.enforce_5book_cutover:
                 an_b = next((b for b in books if b.book_id == AUDNZD_5BOOK_ID), None)
                 if an_b is None:
                     raise ExecutorError(f"5book_cutover_missing_loaded_{AUDNZD_5BOOK_ID}")
@@ -6762,13 +7171,18 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 ev_margin=cfg.ev_margin,
                 dry_run_proposal_only=args.dry_run_proposal_only,
                 demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
+                demo_ignore_risk_limits=bool(getattr(args, "demo_ignore_risk_limits", False)),
                 max_buy_dispatch_delay_s=cfg.max_buy_dispatch_delay_s,
                 env=env,
                 rolling_handles=rolling_handles,
                 portfolio_cohort_mode=(
-                    "5book"
-                    if cfg.enforce_5book_cutover
-                    else ("4book" if cfg.enforce_4book_cutover else "3book")
+                    "6book"
+                    if cfg.enforce_6book_cutover
+                    else (
+                        "5book"
+                        if cfg.enforce_5book_cutover
+                        else ("4book" if cfg.enforce_4book_cutover else "3book")
+                    )
                 ),
             )
             executor.transport_kind = transport_kind
@@ -9792,6 +10206,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                 "spot_ref": frow.spot_ref,
                                                 "book_content_id": scoring_book.content_id,
                                                 "portfolio_mode": executor.portfolio_cohort_mode,
+                                                **(
+                                                    {"demo_risk_limits_ignored": True}
+                                                    if executor.demo_ignore_risk_limits
+                                                    else {}
+                                                ),
                                             }
                                             if active_transition is not None:
                                                 sig["book_mode"] = ROLLING_BOOK_MODE
@@ -9864,7 +10283,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--register-cohort-anchor", action="store_true")
     ap.add_argument("--seal-3book-cohort-cutoff", action="store_true")
     ap.add_argument("--seal-4book-cohort-cutoff", action="store_true")
+    ap.add_argument("--seal-5book-cohort-cutoff", action="store_true")
     ap.add_argument("--record-5book-activation", action="store_true")
+    ap.add_argument("--record-6book-activation", action="store_true")
     ap.add_argument("--smoke-receipt", default="")
     ap.add_argument("--clear-stale-legacy-lock", action="store_true")
     ap.add_argument("--request-stop-latch", action="store_true")
@@ -9874,6 +10295,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--enforce-3book-cutover", action="store_true")
     ap.add_argument("--enforce-4book-cutover", action="store_true")
     ap.add_argument("--enforce-5book-cutover", action="store_true")
+    ap.add_argument("--enforce-6book-cutover", action="store_true")
     ap.add_argument("--account-mode", choices=("demo", "live"), default=os.environ.get("DERIV_ACCOUNT_MODE", "demo"))
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
     ap.add_argument("--book-id", default="")
@@ -9896,6 +10318,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-buy-dispatch-delay-s", type=float, default=float(os.environ.get("DERIV_SOTA_MAX_BUY_DISPATCH_DELAY_S", "4.0")))
     ap.add_argument("--dry-run-proposal-only", action="store_true")
     ap.add_argument("--demo-ignore-payout-gate", action="store_true")
+    ap.add_argument("--demo-ignore-risk-limits", action="store_true")
     ap.add_argument("--queue-db", default=os.environ.get("DERIV_SOTA_QUEUE_DB", ""))
     ap.add_argument("--rolling-vintage-dir", default=os.environ.get("DERIV_SOTA_ROLLING_VINTAGE_DIR", str(DEFAULT_ROLLING_VINTAGE_DIR_REL)))
     ap.add_argument("--tick-store-dir", default=os.environ.get("DERIV_SOTA_TICK_STORE_DIR", str(DEFAULT_SOTA_TICK_STORE)))
@@ -9931,7 +10354,9 @@ def main(argv: list[str] | None = None) -> int:
             ("--register-cohort-anchor", args.register_cohort_anchor),
             ("--seal-3book-cohort-cutoff", args.seal_3book_cohort_cutoff),
             ("--seal-4book-cohort-cutoff", args.seal_4book_cohort_cutoff),
+            ("--seal-5book-cohort-cutoff", args.seal_5book_cohort_cutoff),
             ("--record-5book-activation", args.record_5book_activation),
+            ("--record-6book-activation", args.record_6book_activation),
             ("--clear-stale-legacy-lock", args.clear_stale_legacy_lock),
             ("--request-stop-latch", args.request_stop_latch),
         )
@@ -9945,6 +10370,13 @@ def main(argv: list[str] | None = None) -> int:
         if str(args.account_mode).strip().lower() != "demo":
             raise ExecutorError(
                 f"--demo-ignore-payout-gate is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
+            )
+    if args.demo_ignore_risk_limits:
+        if not args.run:
+            raise ExecutorError("--demo-ignore-risk-limits is permitted only with --run")
+        if str(args.account_mode).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-ignore-risk-limits is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
             )
     if len(actions) == 0:
         build_parser().print_help()
@@ -10131,11 +10563,52 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(pub_out, indent=2, sort_keys=True))
         return 0
 
+    if args.seal_5book_cohort_cutoff:
+        if not all((args.cutoff_utc, args.reason, args.credential_isolation_receipt)):
+            raise ExecutorError("--seal-5book-cohort-cutoff requires --cutoff-utc, --reason, and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = seal_5book_cohort_cutoff(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            cutoff_utc=args.cutoff_utc,
+            reason=args.reason,
+            receipt_path=Path(args.credential_isolation_receipt),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("cutoff"), dict):
+            co = {k: v for k, v in pub_out["cutoff"].items() if k != "account_id"}
+            if "account_id" in pub_out["cutoff"]:
+                co["account_id_sha256"] = redact_account_id(str(pub_out["cutoff"]["account_id"]))
+            pub_out["cutoff"] = co
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
     if args.record_5book_activation:
         if not all((args.smoke_receipt, args.credential_isolation_receipt)):
             raise ExecutorError("--record-5book-activation requires --smoke-receipt and --credential-isolation-receipt")
         env = DerivEnv.from_env()
         out = record_5book_activation(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            smoke_receipt_path=Path(args.smoke_receipt),
+            receipt_path=Path(args.credential_isolation_receipt),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("activation"), dict):
+            ac = {k: v for k, v in pub_out["activation"].items() if k != "account_id"}
+            if "account_id" in pub_out["activation"]:
+                ac["account_id_sha256"] = redact_account_id(str(pub_out["activation"]["account_id"]))
+            pub_out["activation"] = ac
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
+    if args.record_6book_activation:
+        if not all((args.smoke_receipt, args.credential_isolation_receipt)):
+            raise ExecutorError("--record-6book-activation requires --smoke-receipt and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = record_6book_activation(
             queue_db=q_db,
             account_id=env.account_id,
             account_mode=args.account_mode,

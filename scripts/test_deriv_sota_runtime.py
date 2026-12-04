@@ -5674,7 +5674,7 @@ def test_rolling_policy_index_journal_and_watermark() -> None:
     # 1. Static loader remains completely isolated from SOTA_ROLLING_INDEX.json
     static_books = load_enabled_sota_books(repo_root=repo_real, account_mode="demo")
     static_ids = {b.book_id for b in static_books}
-    assert bid not in static_ids and "AUDNZD.sota_ens30_m15_up.v1" in static_ids and len(static_books) == 6
+    assert bid not in static_ids and "AUDNZD.sota_ens30_m15_up.v1" in static_ids and "AUDNZD.sota_stack30_m30_up.v1" in static_ids and len(static_books) == 7
 
     # 2. Tracked rolling policy loads in demo, unconditionally refused in live
     r_idx = _srr.load_rolling_index(repo_root=repo_real)
@@ -12538,7 +12538,12 @@ def test_dual_redundant_public_tick_slots() -> None:
         f_home.mkdir()
         f_repo = root / "repo"
         src_root = Path(__file__).resolve().parent.parent
-        _shutil_d.copytree(src_root / "books", f_repo / "books")
+        dst_books = f_repo / "books"
+        dst_books.mkdir(parents=True)
+        for idx_name in ("SOTA_INDEX.json", "SOTA_ROLLING_INDEX.json"):
+            _shutil_d.copy2(src_root / "books" / idx_name, dst_books / idx_name)
+        for bid_cp in _ex_d.PHASE1_5BOOK_ORDERED_BOOK_IDS:
+            _shutil_d.copytree(src_root / "books" / bid_cp, dst_books / bid_cp)
         (f_repo / "deriv_data" / "runtime").mkdir(parents=True)
         v_root = f_repo / "deriv_data" / "runtime" / "rolling_vintages"
         log_d = f_repo / "logs" / "sota_runtime"
@@ -20486,6 +20491,448 @@ def test_warm_bridge_demo_payout_bypass_and_utc_rotation() -> None:
                 _os31.environ["DERIV_ACCOUNT_ID"] = orig_acct_pf
 
 
+def test_audnzd_6book_cutover_and_demo_ignore_risk_limits() -> None:
+    """Suite 32: 30-seed nystroem-lgb-stack, 6-book cutover/activation/preflight/MVT, & Demo-only --demo-ignore-risk-limits."""
+    import asyncio as _aio32
+    import contextlib as _ctx32
+    import io as _io32
+    import json as _json32
+    import os as _os32
+    import shutil as _sh32
+    from datetime import timedelta as _td32
+    import deriv_live_pnl_ledger as _pnl32
+    import deriv_sota_executor as _ex32
+    import sota_book_freeze as _fr32
+    import sota_book_runtime as _rt32
+    import vps_preflight as _pf32
+
+    repo_real = Path(__file__).resolve().parent.parent
+    bid6 = _ex32.AUDNZD_6BOOK_ID
+    assert bid6 == "AUDNZD.sota_stack30_m30_up.v1"
+    assert _ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS == _ex32.PHASE1_5BOOK_ORDERED_BOOK_IDS + (bid6,)
+
+    # ------------------------------------------------------------------
+    # Part 1: 30-seed nystroem-lgb-stack bounds & real frozen AUDNZD 30m book
+    # ------------------------------------------------------------------
+    b6 = _rt32.load_sota_book(bid6, repo_root=repo_real, allow_demo_canary=True)
+    assert b6.model_kind == "nystroem-lgb-stack"
+    assert b6.pair == "AUDNZD" and b6.horizon_minutes == 30 and b6.allowed_sides == ("UP",)
+    assert len(b6.feature_cols) == 70 and b6.min_payout_ratio == 1.80
+    assert b6.weights_npz is not None and int(b6.weights_npz["n_seeds"].reshape(-1)[0]) == 30
+    assert b6.boosters is not None and len(b6.boosters) == 1
+    assert abs(b6.effective_floor("UP") - (0.557393 - 0.005)) < 1e-6
+    sc6 = b6.score_row(pd.Series(0.0, index=b6.feature_cols), int(datetime(2026, 7, 1, 14, 0, tzinfo=timezone.utc).timestamp()))
+    assert math.isfinite(sc6.proba_up_raw) and 0.0 <= sc6.proba_up_raw <= 1.0
+    try:
+        _rt32.load_sota_book(bid6, repo_root=repo_real, allow_demo_canary=False)
+        raise AssertionError("live mode must refuse demo_venue_settled_canary 6th book")
+    except _rt32.SotaBookError:
+        pass
+    for bad_n in (0, 33):
+        try:
+            _rt32._validate_weights_npz(bid6, "nystroem-lgb-stack", {"n_seeds": np.array([bad_n], dtype=np.int64)}, 70)
+            raise AssertionError(f"n_seeds={bad_n} must fail")
+        except _rt32.SotaBookError:
+            pass
+    try:
+        _fr32.extract_nystroem_lgb_stack_arrays(np.zeros(2), np.zeros(2), np.ones(2), [], [], blend_weight=0.5)
+        raise AssertionError("empty estimators must fail")
+    except _rt32.SotaBookError:
+        pass
+    try:
+        _fr32.extract_nystroem_lgb_stack_arrays(np.zeros(2), np.zeros(2), np.ones(2), [None] * 33, [None] * 33, blend_weight=0.5)
+        raise AssertionError("33 estimators must fail")
+    except _rt32.SotaBookError:
+        pass
+
+    # ------------------------------------------------------------------
+    # Part 2: 6-book config, cutoff, activation, preflight, & ops drop-in
+    # ------------------------------------------------------------------
+    conf6_lines = (repo_real / "ops" / "deriv-sota-6book-cutover.conf").read_text(encoding="utf-8").splitlines()
+    pre6 = [ln for ln in conf6_lines if ln.startswith("ExecStartPre=") and ln != "ExecStartPre="]
+    run6 = [ln for ln in conf6_lines if ln.startswith("ExecStart=") and ln != "ExecStart="]
+    assert len(pre6) == 1 and "--enforce-6book-cutover" in pre6[0] and "--max-open-contracts 6" in pre6[0]
+    assert "--demo-ignore-payout-gate" not in pre6[0] and "--demo-ignore-risk-limits" not in pre6[0]
+    assert len(run6) == 1 and "--enforce-6book-cutover" in run6[0] and "--max-open-contracts 6" in run6[0]
+    assert "--demo-ignore-payout-gate" in run6[0] and "--demo-ignore-risk-limits" in run6[0]
+    assert ",".join(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS) in pre6[0]
+    assert ",".join(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS) in run6[0]
+
+    with tempfile.TemporaryDirectory() as td6:
+        root6 = Path(td6)
+        f_home6 = root6 / "home"
+        f_home6.mkdir()
+        f_repo6 = root6 / "repo"
+        _sh32.copytree(repo_real / "books", f_repo6 / "books")
+        q6 = f_repo6 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q6.parent.mkdir(parents=True, exist_ok=True)
+        log6 = f_repo6 / "logs" / "sota_runtime"
+        log6.mkdir(parents=True, exist_ok=True)
+        v6 = f_repo6 / "deriv_data" / "runtime" / "rolling_vintages"
+        v6.mkdir(parents=True, exist_ok=True)
+        rcpt6 = f_home6 / "rcpt.json"
+        rcpt6.write_text(
+            _json32.dumps(
+                {
+                    "schema": "sota-credential-isolation-receipt/v1",
+                    "account_id": "DMO32666666",
+                    "account_mode": "demo",
+                    "legacy_credentials_revoked": True,
+                    "attested_by": "test",
+                    "attested_utc": "2026-11-27T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Mutual exclusion & cap checks
+        try:
+            _ex32.resolve_and_validate_sota_runtime_config(
+                account_mode="demo", account_id="DMO32666666",
+                book_ids_raw=",".join(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS),
+                stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+                max_open_contracts=6, max_usd_factor_open=4, max_jpy_factor_open=4,
+                absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+                queue_db_raw=str(q6), log_dir_raw=str(log6), credential_isolation_receipt_raw=str(rcpt6),
+                enforce_5book_cutover=True, enforce_6book_cutover=True,
+                fixture_home=f_home6, fixture_repo_root=f_repo6, allow_fixture=True,
+            )
+            raise AssertionError("mutual exclusion 5book + 6book must fail")
+        except _ex32.ExecutorError:
+            pass
+        try:
+            _ex32.resolve_and_validate_sota_runtime_config(
+                account_mode="demo", account_id="DMO32666666",
+                book_ids_raw=",".join(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS),
+                stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+                max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4,
+                absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+                queue_db_raw=str(q6), log_dir_raw=str(log6), credential_isolation_receipt_raw=str(rcpt6),
+                enforce_6book_cutover=True,
+                fixture_home=f_home6, fixture_repo_root=f_repo6, allow_fixture=True,
+            )
+            raise AssertionError("6book with 5/4/4 caps must fail")
+        except _ex32.ExecutorError:
+            pass
+
+        c6 = _create_bound_v3_test_db(q6, "DMO32666666")
+        t_c3 = int(datetime(2026, 6, 30, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c4 = int(datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c5 = int(datetime(2026, 7, 2, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        c3_iso = datetime.fromtimestamp(t_c3, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c4_iso = datetime.fromtimestamp(t_c4, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c5_iso = datetime.fromtimestamp(t_c5, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c5_anc_iso = datetime.fromtimestamp(t_c5 + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c6.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_3book_cohort_cutoff', ?, ?)",
+            (_json32.dumps({"schema": "sota-3book-cohort-cutoff/v1", "account_id": "DMO32666666", "reason": "t3", "cutoff_epoch": t_c3, "cutoff_utc": c3_iso, "sealed_utc": c3_iso}), c3_iso),
+        )
+        c6.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_4book_cohort_cutoff', ?, ?)",
+            (_json32.dumps({"schema": "sota-4book-cohort-cutoff/v1", "account_id": "DMO32666666", "reason": "t4", "cutoff_epoch": t_c4, "cutoff_utc": c4_iso, "sealed_utc": c4_iso}), c4_iso),
+        )
+        c6.commit()
+        c6.close()
+
+        # Seal 5-book cutoff cleanly
+        seal_res = _ex32.seal_5book_cohort_cutoff(
+            queue_db=q6, account_id="DMO32666666", account_mode="demo",
+            cutoff_utc=c5_iso, reason="cutover_to_6book", receipt_path=rcpt6, pw_home=f_home6,
+        )
+        assert seal_res["status"] == "sealed"
+        # Register prospective anchor for 6th book + create weekday NY smoke receipt
+        c6 = _ex32.connect_sota_queue_v3(q6, expected_account_id="DMO32666666", expected_account_mode="demo")
+        c6.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+            (
+                f"g6_cohort_anchor:DMO32666666:{bid6}:{b6.content_id}",
+                _json32.dumps({
+                    "schema": "sota-g6-cohort-anchor/v1", "account_id": "DMO32666666",
+                    "book_id": bid6, "book_content_id": b6.content_id,
+                    "cohort_start_utc": c5_anc_iso, "cohort_start_epoch": t_c5 + 60,
+                    "registered_utc": c5_iso, "registered_epoch": t_c5,
+                }),
+                c5_iso,
+            ),
+        )
+        c6.commit()
+        c6.close()
+
+        sm6_path = root6 / "ny_smoke_6book.json"
+        sm6_props = []
+        for b_i in _ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS:
+            pair_i = "AUDNZD" if b_i.startswith("AUDNZD.") else "USDJPY"
+            hm_i = 15 if "_m15_" in b_i else (60 if "_m60_" in b_i else 30)
+            sm6_props.append({
+                "book_id": b_i, "pair": pair_i, "horizon_minutes": hm_i, "side": "UP",
+                "ask": "1.00", "payout": "1.82", "smoke_passed": True,
+                "gate_passed_at_floor": True, "payout_whole_cents_ok": True,
+            })
+        sm6_path.write_text(
+            _json32.dumps({
+                "schema": "deriv-sota-vps-preflight/v1",
+                "captured_utc": c5_iso,
+                "account_mode": "demo",
+                "passed": True,
+                "checks": [
+                    {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex32.redact_account_id("DMO32666666"), "book_ids": list(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS)},
+                    {"check": "network_proposal_smoke", "passed": True, "proposals": sm6_props},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        argv6 = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--enforce-6book-cutover",
+            "--account-mode", "demo", "--book-ids", ",".join(_ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS),
+            "--rolling-vintage-dir", str(v6), "--stake", "1.0",
+            "--max-open-contracts", "6", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+            "--queue-db", str(q6), "--log-dir", str(log6),
+            "--credential-isolation-receipt", str(rcpt6),
+            "--fixture-home", str(f_home6), "--fixture-repo-root", str(f_repo6),
+        ]
+        orig_acct6 = _os32.environ.get("DERIV_ACCOUNT_ID")
+        try:
+            _os32.environ["DERIV_ACCOUNT_ID"] = "DMO32666666"
+            buf_pre = _io32.StringIO()
+            with _ctx32.redirect_stdout(buf_pre):
+                rc_pre = _pf32.main(argv6)
+            assert rc_pre != 0 and _json32.loads(buf_pre.getvalue())["passed"] is False, buf_pre.getvalue()
+
+            act6 = _ex32.record_6book_activation(
+                queue_db=q6, account_id="DMO32666666", account_mode="demo",
+                smoke_receipt_path=sm6_path, receipt_path=rcpt6,
+                repo_root=f_repo6, pw_home=f_home6, now_epoch=t_c5 + 30,
+            )
+            assert act6["status"] == "activated"
+            # Idempotent retry
+            act6_idem = _ex32.record_6book_activation(
+                queue_db=q6, account_id="DMO32666666", account_mode="demo",
+                smoke_receipt_path=sm6_path, receipt_path=rcpt6,
+                repo_root=f_repo6, pw_home=f_home6, now_epoch=t_c5 + 30,
+            )
+            assert act6_idem["status"] == "idempotent_existing_activation"
+
+            buf_ok6 = _io32.StringIO()
+            with _ctx32.redirect_stdout(buf_ok6):
+                rc_ok6 = _pf32.main(argv6)
+            assert rc_ok6 == 0 and _json32.loads(buf_ok6.getvalue())["passed"] is True, buf_ok6.getvalue()
+        finally:
+            if orig_acct6 is None:
+                _os32.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os32.environ["DERIV_ACCOUNT_ID"] = orig_acct6
+
+        # ------------------------------------------------------------------
+        # Part 3: Demo-only --demo-ignore-risk-limits & smart Rise/Fall reconcile skip
+        # ------------------------------------------------------------------
+        try:
+            _ex32.SotaTradeExecutor(
+                account_mode="live", stake_usd=1.0, db_path=q6, log_dir=log6,
+                risk_cfg=_ex32.RiskBreakerConfig(), demo_ignore_risk_limits=True,
+            )
+            raise AssertionError("live mode must refuse demo_ignore_risk_limits=True")
+        except _ex32.ExecutorError:
+            pass
+        for bad_cli in (
+            ["--demo-ignore-risk-limits"],
+            ["--run", "--account-mode", "live", "--demo-ignore-risk-limits"],
+        ):
+            try:
+                _ex32.main(bad_cli)
+                raise AssertionError(f"CLI {bad_cli} must refuse --demo-ignore-risk-limits")
+            except _ex32.ExecutorError:
+                pass
+
+        c_r = _ex32.connect_sota_queue_v3(q6, expected_account_id="DMO32666666", expected_account_mode="demo")
+        now_r = datetime(2026, 7, 2, 14, 10, 0, tzinfo=timezone.utc)
+        now_r_ep = int(now_r.timestamp())
+        # Insert 1 open contract on same book + 1 huge loss contract to trip open/same-book/cooldown/leg/daily/drawdown caps
+        c_r.execute(
+            "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("s32_open", bid6, "AUDNZD", 30, "UP", "wall", 0, "2026-07-02T14:09:00Z", 0.55, "{}", "bought", "2026-07-02T14:09:00Z", "2026-07-02T14:09:00Z"),
+        )
+        c_r.execute(
+            "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, signal_close_utc, status, expected_expiry_utc, opened_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("c32_open", "s32_open", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 182, 1, now_r_ep - 60, now_r_ep + 1740, "2026-07-02T14:09:00Z", "open", "2026-07-02T14:39:00Z", "2026-07-02T14:09:01Z", "2026-07-02T14:09:01Z"),
+        )
+        c_r.execute(
+            "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("s32_due", bid6, "AUDNZD", 30, "UP", "wall", 0, "2026-07-02T13:40:00Z", 0.55, "{}", "bought", "2026-07-02T13:40:00Z", "2026-07-02T13:40:00Z"),
+        )
+        c_r.execute(
+            "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, signal_close_utc, status, expected_expiry_utc, opened_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("c32_due", "s32_due", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 182, 1, now_r_ep - 1800, now_r_ep + 5, "2026-07-02T13:40:00Z", "open", "2026-07-02T14:10:05Z", "2026-07-02T13:40:01Z", "2026-07-02T13:40:01Z"),
+        )
+        c_r.execute(
+            "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("s32_loss", bid6, "AUDNZD", 30, "UP", "wall", 0, "2026-07-02T12:00:00Z", 0.55, "{}", "bought", "2026-07-02T12:00:00Z", "2026-07-02T12:00:00Z"),
+        )
+        c_r.execute(
+            "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, signal_close_utc, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("c32_loss", "s32_loss", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 6000, 10000, 0, -6000, 1, now_r_ep - 7200, now_r_ep - 5400, "2026-07-02T12:00:00Z", "lost", "2026-07-02T12:30:00Z", "2026-07-02T12:00:01Z", "2026-07-02T12:30:01Z", "2026-07-02T12:30:01Z"),
+        )
+        c_r.commit()
+        strict_rcfg = _ex32.RiskBreakerConfig(max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0, max_open_contracts=1, max_usd_factor_open=1, max_jpy_factor_open=1)
+        # Default strict mode blocks
+        assert _ex32.check_risk_and_exposure(
+            c_r, book_id=bid6, pair="AUDNZD", horizon_minutes=30, side="UP", stake_usd=1.0,
+            cfg=strict_rcfg, now_utc=now_r, signal_close_utc="2026-07-02T14:10:00Z", venue_time_epoch=now_r_ep,
+            ignore_portfolio_limits=False,
+        ) == "max_open_contracts_reached"
+        # Unlimited Demo mode bypasses open/same-book/cooldown/daily/drawdown limits
+        assert _ex32.check_risk_and_exposure(
+            c_r, book_id=bid6, pair="AUDNZD", horizon_minutes=30, side="UP", stake_usd=1.0,
+            cfg=strict_rcfg, now_utc=now_r, signal_close_utc="2026-07-02T14:10:00Z", venue_time_epoch=now_r_ep,
+            ignore_portfolio_limits=True,
+        ) is None
+        # Safety invariants STILL enforced even when ignore_portfolio_limits=True
+        assert _ex32.check_risk_and_exposure(
+            c_r, book_id=bid6, pair="AUDNZD", horizon_minutes=30, side="UP", stake_usd=10.0,
+            cfg=strict_rcfg, now_utc=now_r, signal_close_utc="2026-07-02T14:10:00Z", venue_time_epoch=now_r_ep,
+            ignore_portfolio_limits=True,
+        ) == "stake_exceeds_max_stake_usd"
+
+        # Smart reconcile skip: only polls c32_due (within 10s of expiry), skips c32_open (29m left)!
+        poc_calls: list[str] = []
+
+        class _FakeClient32:
+            reconnect_count = 0
+            generation = 1
+
+            async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                cid_req = str(payload["contract_id"])
+                poc_calls.append(cid_req)
+                return {
+                    "proposal_open_contract": {
+                        "contract_id": cid_req,
+                        "status": "won",
+                        "is_sold": 1,
+                        "buy_price": "1.00",
+                        "payout": "1.82",
+                        "sell_price": "1.82",
+                        "profit": "0.82",
+                        "date_start": now_r_ep - 1800,
+                        "date_expiry": now_r_ep + 5,
+                        "underlying": "frxAUDNZD",
+                        "contract_type": "CALL",
+                    }
+                }
+
+        ex_unlim = _ex32.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=q6, log_dir=log6,
+            risk_cfg=strict_rcfg, demo_ignore_risk_limits=True,
+        )
+        ex_unlim.client = _FakeClient32()
+        ex_unlim._authorized_reconnect_epoch = 0
+        _aio32.run(ex_unlim.reconcile_open_contracts(c_r, now_utc=now_r))
+        assert poc_calls == ["c32_due"], f"expected only due contract polled, got {poc_calls}"
+        st_due = c_r.execute("SELECT status FROM sota_contracts WHERE contract_id='c32_due'").fetchone()[0]
+        st_open = c_r.execute("SELECT status FROM sota_contracts WHERE contract_id='c32_open'").fetchone()[0]
+        assert st_due == "won" and st_open == "open"
+
+        # Structured broker rejection (e.g. Deriv open-position limit) under demo_ignore_risk_limits logs
+        # broker_buy_rejected with exact open_contracts_total & marks signal rejected (NOT buy_unknown!),
+        # whereas a transport timeout (code=None) STILL marks buy_unknown!
+        class _FakeBrokerLimitClient32:
+            reconnect_count = 0
+            generation = 1
+            mode = "broker_code"
+
+            async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                if "proposal" in payload:
+                    return {"proposal": {"id": "p32_lim", "ask_price": "1.00", "payout": "1.82", "currency": "USD"}}
+                if "buy" in payload:
+                    if self.mode == "broker_code":
+                        raise _ex32.DerivAPIError("Max open positions reached", code="OpenPositionLimitExceeded")
+                    raise _ex32.DerivAPIError("timeout waiting for req_id=9", code=None)
+                return {}
+
+        ex_lim = _ex32.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=q6, log_dir=log6,
+            risk_cfg=strict_rcfg, demo_ignore_payout_gate=True, demo_ignore_risk_limits=True,
+        )
+        fc_lim = _FakeBrokerLimitClient32()
+        ex_lim.client = fc_lim
+        ex_lim._authorized_reconnect_epoch = 0
+        sig_lim_now = datetime(2026, 7, 2, 14, 11, 0, tzinfo=timezone.utc)
+        sig_lim = {
+            "book_id": bid6, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": "2026-07-02T14:11:00Z",
+            "effective_floor": 0.552, "calibrated_win_prob": 0.60, "min_payout_ratio": 1.80,
+            "drop_ny_16h": False, "contract_family": "risefall", "book_content_id": b6.content_id,
+            "portfolio_mode": "6book", "demo_risk_limits_ignored": True,
+        }
+        ins_lim, sid_lim = _ex32.enqueue_sota_signal(c_r, sig_lim)
+        assert ins_lim
+        res_lim = _aio32.run(ex_lim.process_one_signal(c_r, sid_lim, sig_lim, now_utc=sig_lim_now))
+        assert res_lim["status"] == "rejected" and res_lim["reason"] == "broker_buy_rejected:OpenPositionLimitExceeded", res_lim
+        log_files_32 = sorted((log6 / "sota_executor_demo").glob("*.jsonl"))
+        evs_32 = [_json32.loads(ln) for lf in log_files_32 for ln in lf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        br_evs = [e for e in evs_32 if e.get("event") == "broker_buy_rejected"]
+        assert len(br_evs) == 1 and br_evs[0]["error_code"] == "OpenPositionLimitExceeded" and br_evs[0]["open_contracts_total"] == 1, br_evs
+        # Transport error without broker code STILL transitions to buy_unknown!
+        fc_lim.mode = "transport_none"
+        sig_lim2 = dict(sig_lim, signal_close_utc="2026-07-02T14:12:00Z")
+        ins_lim2, sid_lim2 = _ex32.enqueue_sota_signal(c_r, sig_lim2)
+        assert ins_lim2
+        res_lim2 = _aio32.run(ex_lim.process_one_signal(c_r, sid_lim2, sig_lim2, now_utc=datetime(2026, 7, 2, 14, 12, 0, tzinfo=timezone.utc)))
+        assert res_lim2["status"] == "buy_unknown", res_lim2
+        c_r.close()
+
+        # ------------------------------------------------------------------
+        # Part 4: 6-book MVT ledger constants & 5-book cutoff recognition
+        # ------------------------------------------------------------------
+        assert _pnl32.DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS == _ex32.PHASE1_6BOOK_ORDERED_BOOK_IDS
+        assert _pnl32.POLICY_SPRT_H1_WR_BY_BOOK[bid6] == 0.590
+        mvt6 = _pnl32.evaluate_portfolio_mvt(
+            q6,
+            book_ids=_pnl32.DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo6,
+            log_dir=log6,
+            eval_now_utc="2026-07-02T15:00:00Z",
+            enforce_canonical_db=False,
+        )
+        assert "missing_or_invalid_5book_cohort_cutoff" not in mvt6["reasons"], mvt6["reasons"]
+        assert mvt6.get("six_book_cohort_start_utc") == c5_iso
+        assert mvt6.get("five_book_cohort_cutoff_utc") == c5_iso
+        mvt5 = _pnl32.evaluate_portfolio_mvt(
+            q6,
+            book_ids=_pnl32.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo6,
+            log_dir=log6,
+            eval_now_utc="2026-07-02T15:00:00Z",
+            enforce_canonical_db=False,
+        )
+        assert mvt5.get("five_book_cohort_cutoff_utc") == c5_iso
+        assert mvt5["eval_now_utc"] == c5_iso
+
+        # Verify unfiltered_settled_summary reports ALL 6-book settled fills (incl. overlapping & sub-floor payout)
+        # while strict G6 promotion remains fail-closed!
+        c_uf = _ex32.connect_sota_queue_v3(q6, expected_account_id="DMO32666666", expected_account_mode="demo")
+        p6_sig = _json32.dumps({"book_id": bid6, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP", "contract_family": "risefall", "portfolio_mode": "6book", "signal_close_utc": "2026-07-02T14:15:00Z", "book_content_id": b6.content_id})
+        p6_sig2 = _json32.dumps({"book_id": bid6, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP", "contract_family": "risefall", "portfolio_mode": "6book", "signal_close_utc": "2026-07-02T14:16:00Z", "book_content_id": b6.content_id})
+        t_uf1 = int(datetime(2026, 7, 2, 14, 15, 0, tzinfo=timezone.utc).timestamp())
+        t_uf2 = t_uf1 + 60
+        c_uf.execute("INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", ("s32_uf1", bid6, "AUDNZD", 30, "UP", "wall", 0, "2026-07-02T14:15:00Z", 0.552, p6_sig, "bought", "2026-07-02T14:15:00Z", "2026-07-02T14:15:00Z"))
+        c_uf.execute("INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, venue_terminal_status, venue_underlying_symbol, venue_contract_type, signal_close_utc, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("c32_uf1", "s32_uf1", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 182, 182, 82, 1, t_uf1, t_uf1 + 1800, "won", "frxAUDNZD", "CALL", "2026-07-02T14:15:00Z", "won", "2026-07-02T14:45:00Z", "2026-07-02T14:15:01Z", "2026-07-02T14:45:02Z", "2026-07-02T14:45:02Z"))
+        c_uf.execute("INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", ("s32_uf2", bid6, "AUDNZD", 30, "UP", "wall", 0, "2026-07-02T14:16:00Z", 0.552, p6_sig2, "bought", "2026-07-02T14:16:00Z", "2026-07-02T14:16:00Z"))
+        c_uf.execute("INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, venue_terminal_status, venue_underlying_symbol, venue_contract_type, signal_close_utc, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("c32_uf2", "s32_uf2", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 179, 0, -100, 1, t_uf2, t_uf2 + 1800, "lost", "frxAUDNZD", "CALL", "2026-07-02T14:16:00Z", "lost", "2026-07-02T14:46:00Z", "2026-07-02T14:16:01Z", "2026-07-02T14:46:02Z", "2026-07-02T14:46:02Z"))
+        c_uf.commit()
+        c_uf.close()
+        mvt6_uf = _pnl32.evaluate_portfolio_mvt(
+            q6,
+            book_ids=_pnl32.DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo6,
+            log_dir=log6,
+            eval_now_utc="2026-07-02T15:00:00Z",
+            enforce_canonical_db=False,
+        )
+        assert mvt6_uf["verdict"] == "HALT_INVESTIGATE", mvt6_uf["verdict"]
+        uf_s = mvt6_uf["unfiltered_settled_summary"]
+        assert uf_s["n_settled"] == 2 and uf_s["wins"] == 1 and uf_s["losses"] == 1 and uf_s["raw_win_rate"] == 0.5, uf_s
+        assert uf_s["by_book"][bid6]["raw_win_rate"] == 0.5 and uf_s["net_profit_usd"] == -0.18, uf_s
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -20519,6 +20966,7 @@ def main() -> int:
         test_public_warmup_history_request_timeout_retry,
         test_concurrent_reconcile_and_minute_skip_observability,
         test_warm_bridge_demo_payout_bypass_and_utc_rotation,
+        test_audnzd_6book_cutover_and_demo_ignore_risk_limits,
     ]
     for fn in tests:
         fn()
