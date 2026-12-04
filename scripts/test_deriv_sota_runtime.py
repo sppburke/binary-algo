@@ -19549,6 +19549,943 @@ def test_concurrent_reconcile_and_minute_skip_observability() -> None:
     assert not any(e.get("event") == "minute_scoring_skipped" for e in ev_sb), ev_sb
 
 
+def test_warm_bridge_demo_payout_bypass_and_utc_rotation() -> None:
+    """Suite #31: Warm single-page bridge pacing, exact-floor quote telemetry + Demo-only payout bypass,
+    strict G6/MVT vs closed-interval Demo win-rate readout, UTC midnight JSONL rotation, and preflight check.
+    """
+    import deriv_live_pnl_ledger as _pnl31
+    import deriv_sota_executor as _ex31
+    import deriv_sota_tick_stream as _ts31
+    import json as _json31
+    import os as _os31
+    import shutil as _sh31
+    import sqlite3 as _sq31
+    import time as _tm31
+    from unittest import mock as _mock31
+
+    repo_real = Path(__file__).resolve().parents[1]
+    bid_an = "AUDNZD.sota_ens30_m15_up.v1"
+    an_book = load_sota_book(bid_an, repo_root=repo_real, allow_demo_canary=True)
+
+    # ------------------------------------------------------------------
+    # Part 1: Warm single-page bridge pacing (8 warm pages = 2.0s vs 20.8s baseline)
+    #         + multi-page, retry (attempt > 0), cold/backward, and 0.0 monkeypatch fallbacks
+    # ------------------------------------------------------------------
+    assert _ex31.WARM_BRIDGE_REQUEST_SPACING_S == 0.25
+
+    def _run_pacing_case(case: str) -> tuple[list[tuple[str, int, int, float, float | None]], list[float]]:
+        recorded: list[tuple[str, int, int, float, float | None]] = []
+        recorded_sleeps: list[float] = []
+        seed_end = int(datetime(2026, 7, 15, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        # warm_single: 120s gap (<= 999s, 1 page per pair across all 8 pairs: 7 MAJORS + AUDNZD)
+        # multi_page: 1,500s gap (> 999s -> 2 pages per pair, EVERY page must use full 2.6s)
+        # retry_attempt1: 120s gap, socket 1 exhausts inner Timeout retries -> attempt 1 uses full 2.6s
+        # rate_limit_inner: 120s gap, first ticks_history returns RateLimit once -> inner 5.0s backoff runs!
+        # cold_backward: only 60 distinct minutes (< DEFAULT_WARMUP_MIN_BARS) -> backward fill (< ex_min) uses 2.6s
+        # zero_monkey: HISTORY_REQUEST_SPACING_S=0.0 -> request_spacing_s=0.0 and retry_backoff_s=0.0
+        gap_s = 1500 if case == "multi_page" else 120
+        wall_now = float(seed_end + gap_s)
+        pub_sock_i = [0]
+        rl_once = [case == "rate_limit_inner"]
+
+        class _PacingPubWS:
+            def __init__(self, sock_idx: int) -> None:
+                self._q: asyncio.Queue[str | None] = asyncio.Queue()
+                self._sub_i = 0
+                self._sock_idx = sock_idx
+
+            async def send(self, text: str) -> None:
+                msg = _json31.loads(text)
+                rid = msg.get("req_id")
+                sym = str(msg.get("ticks_history") or msg.get("ticks") or "")
+                if "ticks" in msg:
+                    self._sub_i += 1
+                    await self._q.put(
+                        _json31.dumps(
+                            {
+                                "req_id": rid,
+                                "tick": {"symbol": sym, "epoch": int(wall_now), "quote": 150.0},
+                                "subscription": {"id": f"sub_{self._sub_i}"},
+                            }
+                        )
+                    )
+                elif "ticks_history" in msg:
+                    if rl_once[0]:
+                        rl_once[0] = False
+                        await self._q.put(
+                            _json31.dumps(
+                                {
+                                    "req_id": rid,
+                                    "error": {"code": "RateLimit", "message": "rate limit reached"},
+                                }
+                            )
+                        )
+                        return
+                    if case == "retry_attempt1" and self._sock_idx == 1:
+                        await self._q.put(
+                            _json31.dumps(
+                                {
+                                    "req_id": rid,
+                                    "error": {"code": "Timeout", "message": "temporary upstream timeout"},
+                                }
+                            )
+                        )
+                        return
+                    st = int(msg.get("start") or seed_end)
+                    en = int(msg.get("end") or int(wall_now))
+                    ts_arr = list(range(st, en + 1, 60)) or [st]
+                    await self._q.put(
+                        _json31.dumps({"req_id": rid, "history": {"times": ts_arr, "prices": [150.0] * len(ts_arr)}})
+                    )
+                elif "forget" in msg:
+                    await self._q.put(_json31.dumps({"req_id": rid, "forget": 1}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise websockets.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        class _PacingAuthWS:
+            def __init__(self) -> None:
+                self._q: asyncio.Queue[str | None] = asyncio.Queue()
+
+            async def send(self, text: str) -> None:
+                msg = _json31.loads(text)
+                rid = msg.get("req_id")
+                if "balance" in msg:
+                    await self._q.put(
+                        _json31.dumps({"req_id": rid, "balance": {"loginid": "DMO31313131", "currency": "USD", "balance": 1000.0}})
+                    )
+                elif "time" in msg:
+                    await self._q.put(_json31.dumps({"req_id": rid, "time": int(wall_now)}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise websockets.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        with tempfile.TemporaryDirectory() as td_p:
+            root_p = Path(td_p)
+            f_home_p = root_p / "home"
+            f_home_p.mkdir()
+            f_repo_p = root_p / "repo"
+            _sh31.copytree(repo_real / "books", f_repo_p / "books")
+            q_db_p = f_repo_p / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+            q_db_p.parent.mkdir(parents=True, exist_ok=True)
+            log_p = f_repo_p / "logs" / "sota_runtime"
+            log_p.mkdir(parents=True, exist_ok=True)
+            tick_p = f_repo_p / "deriv_data" / "sota_ticks_1s"
+            tick_p.mkdir(parents=True, exist_ok=True)
+            rcpt_p = f_home_p / "rcpt.json"
+            rcpt_p.write_text(
+                _json31.dumps(
+                    {
+                        "schema": "sota-credential-isolation-receipt/v1",
+                        "account_id": "DMO31313131",
+                        "account_mode": "demo",
+                        "legacy_credentials_revoked": True,
+                        "attested_by": "test",
+                        "attested_utc": "2026-11-27T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            n_mins = 60 if case == "cold_backward" else (_ts31.DEFAULT_WARMUP_MIN_BARS + 5)
+            seed_ep = np.arange(seed_end - (n_mins - 1) * 60, seed_end + 1, 60, dtype=np.int64)
+            seed_px = np.full(len(seed_ep), 150.0, dtype=np.float64)
+            tbuf_p = _ts31.LiveTickBuffer(pairs=["USDJPY", "AUDNZD"], store_dir=tick_p)
+            for p_nm in tbuf_p.pairs:
+                tbuf_p.merge_sorted_ticks(p_nm, seed_ep, seed_px)
+            tbuf_p.persist_snapshot(minute_boundary_epoch=(seed_end // 60) * 60)
+
+            c_qp = _create_bound_v3_test_db(q_db_p, "DMO31313131")
+            t_cut3_p = int(datetime(2026, 6, 30, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+            cut3_p_iso = datetime.fromtimestamp(t_cut3_p, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_cut4_p = int(datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+            cut4_p_iso = datetime.fromtimestamp(t_cut4_p, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            act_p_obj = {
+                "schema": "sota-5book-activation/v1",
+                "account_id": "DMO31313131",
+                "audnzd_book_id": bid_an,
+                "audnzd_book_content_id": an_book.content_id,
+                "four_book_cutoff_epoch": t_cut4_p,
+                "activated_utc": cut4_p_iso,
+                "audnzd_anchor_cohort_start_utc": cut4_p_iso,
+                "ny_smoke_captured_utc": cut4_p_iso,
+                "ny_smoke_receipt_sha256": "a" * 64,
+                "ny_smoke_ask_cents": 100,
+                "ny_smoke_payout_cents": 182,
+                "drained_prior_cohort_verified": True,
+            }
+            c_qp.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_3book_cohort_cutoff', ?, ?)",
+                (
+                    _json31.dumps(
+                        {
+                            "schema": "sota-3book-cohort-cutoff/v1",
+                            "account_id": "DMO31313131",
+                            "reason": "test3",
+                            "cutoff_epoch": t_cut3_p,
+                            "cutoff_utc": cut3_p_iso,
+                            "sealed_utc": cut3_p_iso,
+                        }
+                    ),
+                    cut3_p_iso,
+                ),
+            )
+            c_qp.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_4book_cohort_cutoff', ?, ?)",
+                (
+                    _json31.dumps(
+                        {
+                            "schema": "sota-4book-cohort-cutoff/v1",
+                            "account_id": "DMO31313131",
+                            "reason": "test",
+                            "cutoff_epoch": t_cut4_p,
+                            "cutoff_utc": cut4_p_iso,
+                            "sealed_utc": cut4_p_iso,
+                        }
+                    ),
+                    cut4_p_iso,
+                ),
+            )
+            c_qp.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_5book_activation', ?, ?)",
+                (_json31.dumps(act_p_obj), cut4_p_iso),
+            )
+            c_qp.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                (
+                    f"g6_cohort_anchor:DMO31313131:{bid_an}:{an_book.content_id}",
+                    _json31.dumps(
+                        {
+                            "schema": "sota-g6-cohort-anchor/v1",
+                            "account_id": "DMO31313131",
+                            "book_id": bid_an,
+                            "book_content_id": an_book.content_id,
+                            "cohort_start_utc": cut4_p_iso,
+                            "cohort_start_epoch": t_cut4_p,
+                            "registered_utc": cut3_p_iso,
+                            "registered_epoch": t_cut3_p,
+                        }
+                    ),
+                    cut3_p_iso,
+                ),
+            )
+            c_qp.commit()
+            c_qp.close()
+
+            orig_cls_p = _ex31.SotaDerivAsyncClient
+            orig_req_paced = _ts31.LiveTickBuffer._request_history_paced
+            orig_sleep_ts = _ts31.asyncio.sleep
+
+            async def _fake_ts_sleep(delay: float) -> None:
+                if float(delay) >= 0.2:
+                    recorded_sleeps.append(float(delay))
+                    await orig_sleep_ts(0)
+                    return
+                await orig_sleep_ts(delay)
+
+            async def _spy_request_paced(
+                self_buf: Any,
+                client: Any,
+                symbol: str,
+                start_epoch: int,
+                end_epoch: int,
+                *,
+                request_spacing_s: float = 2.6,
+                history_request_fn: Any = None,
+                retry_backoff_s: float | None = None,
+            ) -> tuple[list[int], list[float]]:
+                recorded.append((symbol, int(start_epoch), int(end_epoch), float(request_spacing_s), retry_backoff_s))
+                return await orig_req_paced(
+                    self_buf,
+                    client,
+                    symbol,
+                    start_epoch,
+                    end_epoch,
+                    request_spacing_s=request_spacing_s,
+                    history_request_fn=history_request_fn,
+                    retry_backoff_s=retry_backoff_s,
+                )
+
+            class _InjCliP(orig_cls_p):  # type: ignore[misc,valid-type]
+                def __init__(self, url: str = _ex31.PUBLIC_WS_URL, **kw: Any):
+                    kw["ping_interval"] = None
+                    kw["app_ping_interval_s"] = None
+                    if "otp=" in str(url):
+                        kw["ws_opener"] = lambda _u: _PacingAuthWS()
+                    else:
+                        def _open_p(_u: str) -> _PacingPubWS:
+                            pub_sock_i[0] += 1
+                            return _PacingPubWS(pub_sock_i[0])
+                        kw["ws_opener"] = _open_p
+                    super().__init__(url, **kw)
+
+            args_p = _ex31.build_parser().parse_args(
+                [
+                    "--run",
+                    "--phase1-policy",
+                    "--require-explicit-book-ids",
+                    "--enforce-5book-cutover",
+                    "--account-mode",
+                    "demo",
+                    "--book-ids",
+                    ",".join(_ex31.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+                    "--public-tick-slots",
+                    "1",
+                    "--stake",
+                    "1.0",
+                    "--max-open-contracts",
+                    "5",
+                    "--max-usd-factor-open",
+                    "4",
+                    "--max-jpy-factor-open",
+                    "4",
+                    "--queue-db",
+                    str(q_db_p),
+                    "--log-dir",
+                    str(log_p),
+                    "--tick-store-dir",
+                    str(tick_p),
+                    "--rolling-vintage-dir",
+                    str(f_repo_p / "deriv_data" / "runtime" / "rolling_vintages"),
+                    "--credential-isolation-receipt",
+                    str(rcpt_p),
+                    "--duration-seconds",
+                    "0.25",
+                ]
+            )
+            orig_attrs_p = {
+                "SotaDerivAsyncClient": _ex31.SotaDerivAsyncClient,
+                "request_authenticated_ws_url": _ex31.request_authenticated_ws_url,
+                "assert_non_us_deriv_host": _ex31.assert_non_us_deriv_host,
+                "canonical_pw_home": _ex31.canonical_pw_home,
+                "canonical_sota_queue_path": _ex31.canonical_sota_queue_path,
+                "canonical_rolling_vintage_root": _ex31.canonical_rolling_vintage_root,
+                "LEXICAL_REPO_ROOT": _ex31.LEXICAL_REPO_ROOT,
+                "HISTORY_REQUEST_SPACING_S": _ex31.HISTORY_REQUEST_SPACING_S,
+                "LOOP_SLEEP_S": _ex31.LOOP_SLEEP_S,
+            }
+            orig_t_p = _tm31.time
+            orig_e_p = {k: _os31.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+            try:
+                _os31.environ["DERIV_ACCOUNT_ID"] = "DMO31313131"
+                _os31.environ["DERIV_APP_ID"] = "1089"
+                _os31.environ["DERIV_PAT"] = "dummy-pat"
+                _tm31.time = lambda: wall_now  # type: ignore[assignment]
+                _ts31.asyncio.sleep = _fake_ts_sleep  # type: ignore[assignment]
+                _ts31.LiveTickBuffer._request_history_paced = _spy_request_paced  # type: ignore[method-assign]
+                _ex31.SotaDerivAsyncClient = _InjCliP  # type: ignore[misc]
+                _ex31.request_authenticated_ws_url = lambda _e, _m, timeout=10.0: (
+                    "wss://api.derivws.com/trading/v1/options/ws/demo?otp=t",
+                    "options_otp",
+                )  # type: ignore[assignment]
+                _ex31.assert_non_us_deriv_host = lambda *a, **kw: None  # type: ignore[assignment]
+                _ex31.canonical_pw_home = lambda: f_home_p  # type: ignore[assignment]
+                _ex31.canonical_sota_queue_path = lambda _m, repo_root=None: q_db_p  # type: ignore[assignment]
+                _ex31.canonical_rolling_vintage_root = lambda repo_root=None: f_repo_p / "deriv_data" / "runtime" / "rolling_vintages"  # type: ignore[assignment]
+                _ex31.LEXICAL_REPO_ROOT = f_repo_p  # type: ignore[misc]
+                _ex31.HISTORY_REQUEST_SPACING_S = 0.0 if case == "zero_monkey" else 2.6  # type: ignore[misc]
+                _ex31.LOOP_SLEEP_S = 0.02  # type: ignore[misc]
+                rc_p = asyncio.run(_ex31.run_integrated_vps_loop(args_p))
+                assert rc_p == 0
+            finally:
+                _tm31.time = orig_t_p  # type: ignore[assignment]
+                _ts31.LiveTickBuffer._request_history_paced = orig_req_paced  # type: ignore[method-assign]
+                _ts31.asyncio.sleep = orig_sleep_ts
+                for kp, vp in orig_attrs_p.items():
+                    setattr(_ex31, kp, vp)
+                for kp, vp in orig_e_p.items():
+                    if vp is None:
+                        _os31.environ.pop(kp, None)
+                    else:
+                        _os31.environ[kp] = vp
+        return recorded, recorded_sleeps
+
+    rec_warm, _ = _run_pacing_case("warm_single")
+    assert len(rec_warm) == 8, f"expected 8 warm single-page history fetches, got {len(rec_warm)}: {rec_warm}"
+    assert all(sp == 0.25 and bk is None for _, _, _, sp, bk in rec_warm), rec_warm
+    assert abs(sum(sp for _, _, _, sp, _ in rec_warm) - 2.0) < 1e-9
+
+    rec_multi, _ = _run_pacing_case("multi_page")
+    assert len(rec_multi) == 16, f"expected 16 multi-page history fetches, got {len(rec_multi)}"
+    assert all(sp == 2.6 and bk is None for _, _, _, sp, bk in rec_multi), rec_multi
+    assert abs(sum(sp for _, _, _, sp, _ in rec_multi[:8]) - 20.8) < 1e-9
+
+    rec_retry, retry_sleeps = _run_pacing_case("retry_attempt1")
+    # Attempt 0 failed on first call (0.25s); fresh-socket attempt 1 runs all 8 pairs at full 2.6s!
+    assert len(rec_retry) == 9 and rec_retry[0][3] == 0.25, rec_retry
+    assert all(sp == 2.6 and bk is None for _, _, _, sp, bk in rec_retry[1:]), rec_retry
+    assert any(s >= 5.0 for s in retry_sleeps), retry_sleeps
+
+    rec_rl, rl_sleeps = _run_pacing_case("rate_limit_inner")
+    assert len(rec_rl) == 8 and all(sp == 0.25 and bk is None for _, _, _, sp, bk in rec_rl), rec_rl
+    assert any(abs(s - 5.0) < 1e-9 for s in rl_sleeps), f"expected 5.0s RateLimit inner backoff sleep, got {rl_sleeps}"
+
+    rec_cold, _ = _run_pacing_case("cold_backward")
+    cold_seed_min = int(datetime(2026, 7, 15, 14, 0, 0, tzinfo=timezone.utc).timestamp()) - 59 * 60
+    backward_pages = [r for r in rec_cold if r[1] < cold_seed_min]
+    assert len(rec_cold) > 8 and len(backward_pages) >= 8, (len(rec_cold), len(backward_pages))
+    assert all(sp == 2.6 and bk is None for _, _, _, sp, bk in rec_cold), rec_cold[:12]
+
+    rec_zero, _ = _run_pacing_case("zero_monkey")
+    assert len(rec_zero) == 8 and all(sp == 0.0 and bk == 0.0 for _, _, _, sp, bk in rec_zero), rec_zero
+
+    # ------------------------------------------------------------------
+    # Part 2: Exact-floor quote diagnostics, Demo-only --demo-ignore-payout-gate,
+    #         fail-closed live/CLI refusal, structural rejections, and strict G6/MVT vs Demo readout
+    # ------------------------------------------------------------------
+    # Non-Demo, non---run, and no-action CLI refusals
+    with tempfile.TemporaryDirectory() as td_ref:
+        _expect_raises(
+            ExecutorError,
+            _ex31.SotaTradeExecutor,
+            account_mode="live",
+            stake_usd=1.0,
+            db_path=Path(td_ref) / "q.sqlite",
+            log_dir=Path(td_ref) / "logs",
+            risk_cfg=_ex31.RiskBreakerConfig(),
+            demo_ignore_payout_gate=True,
+        )
+    _expect_raises(
+        ExecutorError,
+        _ex31.main,
+        ["--demo-ignore-payout-gate"],
+    )
+    _expect_raises(
+        ExecutorError,
+        _ex31.main,
+        ["--account-mode", "live", "--demo-ignore-payout-gate"],
+    )
+    _expect_raises(
+        ExecutorError,
+        _ex31.main,
+        ["--run", "--account-mode", "live", "--demo-ignore-payout-gate"],
+    )
+    _expect_raises(
+        ExecutorError,
+        _ex31.main,
+        ["--init-queue", "--account-mode", "demo", "--demo-ignore-payout-gate"],
+    )
+    live_ns = _ex31.build_parser().parse_args(["--run", "--account-mode", "live", "--demo-ignore-payout-gate"])
+    _expect_raises(ExecutorError, asyncio.run, _ex31.run_integrated_vps_loop(live_ns))
+
+    def _run_quote_case(
+        *,
+        demo_bypass: bool,
+        prop_resp: dict[str, Any],
+        payload_overrides: dict[str, Any] | None = None,
+        settle_win: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], int, Path]:
+        root_q = Path(tempfile.mkdtemp(prefix="sota_suite31_"))
+        db_q = root_q / "q.sqlite"
+        log_q = root_q / "logs"
+        conn_q = _create_bound_v3_test_db(db_q, "DMO31999999")
+        now_dt = datetime(2026, 12, 3, 15, 0, 0, tzinfo=timezone.utc)
+        now_ep = int(now_dt.timestamp())
+        buy_frames = [0]
+
+        class _QuoteFakeClient:
+            is_connected = staticmethod(lambda: True)
+            generation = 1
+            stats = {"reconnects": 0}
+
+            async def request(self, payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+                if "proposal" in payload:
+                    return prop_resp
+                if "buy" in payload:
+                    buy_frames[0] += 1
+                    return {
+                        "buy": {
+                            "contract_id": 99931001,
+                            "buy_price": "1.00",
+                            "payout": str(prop_resp["proposal"]["payout"]),
+                            "start_time": now_ep + 1,
+                            "date_expiry": now_ep + 901,
+                        }
+                    }
+                if "proposal_open_contract" in payload:
+                    pay_str = str(prop_resp["proposal"]["payout"])
+                    return {
+                        "proposal_open_contract": {
+                            "contract_id": 99931001,
+                            "status": "won" if settle_win else "open",
+                            "is_sold": 1 if settle_win else 0,
+                            "buy_price": "1.00",
+                            "payout": pay_str,
+                            "sell_price": pay_str if settle_win else "0.00",
+                            "profit": f"{float(pay_str) - 1.0:.2f}" if settle_win else "0.00",
+                            "date_start": now_ep + 1,
+                            "date_expiry": now_ep + 901,
+                            "underlying": "frxAUDNZD",
+                            "contract_type": "CALL",
+                        }
+                    }
+                return {"balance": {"loginid": "DMO31999999", "currency": "USD"}}
+
+        try:
+            ex_q = _ex31.SotaTradeExecutor(
+                account_mode="demo",
+                stake_usd=1.0,
+                db_path=db_q,
+                log_dir=log_q,
+                risk_cfg=_ex31.RiskBreakerConfig(max_open_contracts=5, max_usd_factor_open=4, max_jpy_factor_open=4),
+                demo_ignore_payout_gate=demo_bypass,
+                portfolio_cohort_mode="5book",
+            )
+            ex_q.client = _QuoteFakeClient()
+            ex_q._authorized_reconnect_epoch = 0
+            ex_q._set_venue_time_epoch(now_ep)
+            pay_q: dict[str, Any] = {
+                "book_id": bid_an,
+                "book_content_id": an_book.content_id,
+                "pair": "AUDNZD",
+                "horizon_minutes": 15,
+                "side": "UP",
+                "lane": "wall",
+                "offset_id": 0,
+                "signal_close_utc": "2026-12-03T15:00:00+00:00",
+                "effective_floor": float(an_book.effective_floor("UP")),
+                "calibrated_win_prob": 0.59,
+                "min_payout_ratio": 1.80,
+                "contract_family": "risefall",
+                "portfolio_mode": "5book",
+            }
+            if payload_overrides:
+                pay_q.update(payload_overrides)
+            inserted_q, sid_q = _ex31.enqueue_sota_signal(conn_q, pay_q)
+            assert inserted_q
+            res_q = asyncio.run(ex_q.process_one_signal(conn_q, sid_q, pay_q, now_utc=now_dt))
+            if settle_win and res_q.get("status") == "bought":
+                asyncio.run(ex_q.reconcile_open_contracts(conn_q))
+            evs_q: list[dict[str, Any]] = []
+            for jf in sorted((log_q / "sota_executor_demo").glob("*.jsonl")):
+                evs_q.extend(_json31.loads(ln) for ln in jf.read_text(encoding="utf-8").splitlines() if ln.strip())
+            pg_evs = [e for e in evs_q if e.get("event") == "payout_gate_decision"]
+            if settle_win:
+                return res_q, pg_evs, buy_frames[0], root_q
+            _sh31.rmtree(root_q, ignore_errors=True)
+            return res_q, pg_evs, buy_frames[0], root_q
+        finally:
+            conn_q.close()
+
+    # 2a. Flag OFF on low quote -> zero buy frames + full quote diagnostics + counterfactual fields
+    res_off, pg_off, buys_off, _ = _run_quote_case(
+        demo_bypass=False,
+        prop_resp={"proposal": {"id": "p-off-1", "ask_price": "1.00", "payout": "1.79", "currency": "USD"}},
+    )
+    assert buys_off == 0 and res_off["status"] == "rejected" and res_off["reason"] == "payout_below_exact_rational_floor", (res_off, pg_off)
+    assert len(pg_off) == 1
+    pgo = pg_off[0]
+    assert pgo["passed"] is False and pgo["reason"] == "payout_below_exact_rational_floor"
+    assert pgo["would_pass_live_payout_gate"] is False and pgo["live_payout_gate_reason"] == "payout_below_exact_rational_floor"
+    assert pgo["payout_gate_bypassed_demo"] is False
+    assert abs(pgo["ask"] - 1.0) < 1e-12 and abs(pgo["payout"] - 1.79) < 1e-12
+    assert abs(pgo["payout_ratio"] - 1.79) < 1e-12 and abs(pgo["live_breakeven"] - (1.0 / 1.79)) < 1e-12
+
+    # 2b. Flag ON on low quote (with echo_req USD fallback when prop omits currency!) -> 1 mock buy + settlement
+    res_echo, pg_echo, buys_echo, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={
+            "proposal": {"id": "p-echo-1", "ask_price": "1.00", "payout": "1.79"},
+            "echo_req": {"currency": "USD"},
+        },
+    )
+    assert buys_echo == 1 and res_echo["status"] == "bought", (res_echo, pg_echo)
+    assert pg_echo[0]["passed"] is True and pg_echo[0]["reason"] is None
+    assert pg_echo[0]["would_pass_live_payout_gate"] is False
+    assert pg_echo[0]["live_payout_gate_reason"] == "payout_below_exact_rational_floor"
+    assert pg_echo[0]["payout_gate_bypassed_demo"] is True
+
+    # 2c. Flag ON on evaluate_sota_payout_gate economic rejection (passes exact floor 1.78, fails edge_not_positive since 1/1.78=0.5618 > 0.55)
+    res_econ, pg_econ, buys_econ, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-econ-1", "ask_price": "1.00", "payout": "1.78", "currency": "USD"}},
+        payload_overrides={"min_payout_ratio": 1.78, "effective_floor": 0.55},
+    )
+    assert buys_econ == 1 and res_econ["status"] == "bought", (res_econ, pg_econ)
+    assert pg_econ[0]["would_pass_live_payout_gate"] is False
+    assert pg_econ[0]["live_payout_gate_reason"] == "edge_not_positive"
+    assert pg_econ[0]["payout_gate_bypassed_demo"] is True
+
+    # 2d. Structural rejections under Flag ON (ZERO buy frames on every malformed case, including low quotes!)
+    bad_cases: list[tuple[dict[str, Any], dict[str, Any] | None, str, str]] = [
+        # (prop_resp, payload_overrides, expected_reason, expected_live_counterfactual_reason)
+        (
+            {"proposal": {"id": "p-bad-cal0", "ask_price": "1.00", "payout": "1.50", "currency": "USD"}},
+            {"calibrated_win_prob": None},
+            "missing_calibrated_probability",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-calb", "ask_price": "1.00", "payout": "1.50", "currency": "USD"}},
+            {"calibrated_win_prob": True},
+            "invalid_calibrated_probability",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-caln", "ask_price": "1.00", "payout": "1.50", "currency": "USD"}},
+            {"calibrated_win_prob": float("nan")},
+            "invalid_calibrated_probability",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-calo", "ask_price": "1.00", "payout": "1.50", "currency": "USD"}},
+            {"calibrated_win_prob": 1.2},
+            "invalid_calibrated_probability",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-ccy0", "ask_price": "1.00", "payout": "1.79"}},
+            None,
+            "non_usd_proposal_currency",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-ccye", "ask_price": "1.00", "payout": "1.79", "currency": "EUR"}},
+            None,
+            "non_usd_proposal_currency",
+            "non_usd_proposal_currency",
+        ),
+        (
+            {
+                "proposal": {"id": "p-bad-ccyc", "ask_price": "1.00", "payout": "1.79", "currency": "USD"},
+                "echo_req": {"currency": "EUR"},
+            },
+            None,
+            "non_usd_proposal_currency",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-cent", "ask_price": "1.00", "payout": "1.795", "currency": "USD"}},
+            None,
+            "proposal_payout_not_exact_whole_cents",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-stk", "ask_price": "2.00", "payout": "3.50", "currency": "USD"}},
+            None,
+            "ask_price_cents_mismatch:200!=100",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-le", "ask_price": "1.00", "payout": "1.00", "currency": "USD"}},
+            None,
+            "payout_not_gt_ask",
+            "payout_below_exact_rational_floor",
+        ),
+        (
+            {"proposal": {"id": "p-bad-lt", "ask_price": "1.00", "payout": "0.90", "currency": "USD"}},
+            None,
+            "payout_not_gt_ask",
+            "payout_below_exact_rational_floor",
+        ),
+    ]
+    for p_resp, p_ovr, want_rsn, want_live_rsn in bad_cases:
+        r_b, pg_b, buys_b, _ = _run_quote_case(demo_bypass=True, prop_resp=p_resp, payload_overrides=p_ovr)
+        assert buys_b == 0 and r_b["reason"] == want_rsn, (p_resp, p_ovr, r_b)
+        assert pg_b and pg_b[0]["passed"] is False and pg_b[0]["payout_gate_bypassed_demo"] is False
+        assert pg_b[0]["live_payout_gate_reason"] == want_live_rsn, (p_resp, pg_b[0])
+        if p_resp["proposal"].get("currency") == "EUR" and "echo_req" not in p_resp:
+            assert abs(pg_b[0]["ask"] - 1.0) < 1e-12 and abs(pg_b[0]["payout"] - 1.79) < 1e-12, pg_b[0]
+            assert abs(pg_b[0]["payout_ratio"] - 1.79) < 1e-12 and abs(pg_b[0]["live_breakeven"] - (1.0 / 1.79)) < 1e-12, pg_b[0]
+
+    # ------------------------------------------------------------------
+    # Part 3: Same settled below-floor win fixture -> strict G6/MVT rejects payout_below_min_floor
+    #         while closed-interval [activation_utc, deactivation_utc) Demo SQLite readout counts it
+    # ------------------------------------------------------------------
+    res_set, pg_set, buys_set, kept_dir = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-win-179", "ask_price": "1.00", "payout": "1.79", "currency": "USD"}},
+        settle_win=True,
+    )
+    try:
+        assert buys_set == 1 and res_set["status"] == "bought"
+        db_s = kept_dir / "q.sqlite"
+        # Add 1 unresolved buy_unknown signal inside window + 1 post-deactivation settled contract after deactivation_utc
+        act_utc = "2026-12-03T14:55:00+00:00"
+        deact_utc = "2026-12-03T15:30:00+00:00"
+        c_s = _sq31.connect(str(db_s))
+        try:
+            t_anc = int(datetime(2026, 12, 3, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+            t_anc_reg = t_anc - 3600
+            anc_iso = datetime.fromtimestamp(t_anc, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            anc_reg_iso = datetime.fromtimestamp(t_anc_reg, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            anc_key = f"g6_cohort_anchor:DMO31999999:{bid_an}:{an_book.content_id}"
+            c_s.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                (
+                    anc_key,
+                    _json31.dumps(
+                        {
+                            "schema": "sota-g6-cohort-anchor/v1",
+                            "account_id": "DMO31999999",
+                            "book_id": bid_an,
+                            "book_content_id": an_book.content_id,
+                            "pair": "AUDNZD",
+                            "horizon_minutes": 15,
+                            "allowed_sides": ["UP"],
+                            "contract_family": "risefall",
+                            "required_stake_cents": 100,
+                            "cohort_start_utc": anc_iso,
+                            "cohort_start_epoch": t_anc,
+                            "registered_utc": anc_reg_iso,
+                            "registered_epoch": t_anc_reg,
+                        }
+                    ),
+                    anc_reg_iso,
+                ),
+            )
+            # Align settled contract timestamps with the test's 15:00Z window so eval_now_utc is wall-clock independent
+            c_s.execute(
+                "UPDATE sota_contracts SET opened_utc='2026-12-03T15:00:01+00:00', closed_utc='2026-12-03T15:15:02+00:00', updated_utc='2026-12-03T15:15:02+00:00' WHERE contract_id='99931001'"
+            )
+            c_s.execute(
+                """
+                INSERT INTO sota_signals (
+                    signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                    signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                    status, reason, contract_id, proposal_id, created_utc, updated_utc
+                ) VALUES ('sig-unres-1', ?, 'AUDNZD', 15, 'UP', 'wall', 0, '2026-12-03T15:10:00+00:00', 0.55, 0.59, '{}',
+                          'buy_unknown', 'buy_timeout', NULL, 'p-unk', '2026-12-03T15:10:00+00:00', '2026-12-03T15:10:05+00:00')
+                """,
+                (bid_an,),
+            )
+            c_s.execute(
+                """
+                INSERT INTO sota_signals (
+                    signal_id, book_id, pair, horizon_minutes, side, lane, offset_id,
+                    signal_close_utc, effective_floor, calibrated_win_prob, payload_json,
+                    status, reason, contract_id, proposal_id, created_utc, updated_utc
+                ) VALUES ('sig-post-deact', ?, 'AUDNZD', 15, 'UP', 'wall', 0, '2026-12-03T16:00:00+00:00', 0.55, 0.59, '{}',
+                          'bought', 'buy_confirmed', '99931099', 'p-post', '2026-12-03T16:00:00+00:00', '2026-12-03T16:00:01+00:00')
+                """,
+                (bid_an,),
+            )
+            t_post = int(datetime(2026, 12, 3, 16, 0, 1, tzinfo=timezone.utc).timestamp())
+            c_s.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, book_content_id, account_id, account_mode,
+                    pair, horizon_minutes, side, contract_family, is_migrated_legacy, cost_unknown,
+                    buy_price_cents, payout_cents, sell_price_cents, profit_cents, stake_authoritative,
+                    venue_start_epoch, venue_end_epoch, venue_terminal_status,
+                    venue_underlying_symbol, venue_contract_type, signal_close_utc, status,
+                    proposal_id, expected_expiry_utc, raw_hash, opened_utc, closed_utc, updated_utc
+                ) VALUES ('99931099', 'sig-post-deact', ?, ?, 'DMO31999999', 'demo', 'AUDNZD', 15, 'UP', 'risefall', 0, 0,
+                          100, 182, 0, -100, 1, ?, ?, 'lost', 'frxAUDNZD', 'CALL', '2026-12-03T16:00:00+00:00', 'lost',
+                          'p-post', '2026-12-03T16:15:01+00:00', 'rh', '2026-12-03T16:00:01+00:00', '2026-12-03T16:15:02+00:00', '2026-12-03T16:15:02+00:00')
+                """,
+                (bid_an, an_book.content_id, t_post, t_post + 900),
+            )
+            c_s.commit()
+
+            # Strict G6 AND portfolio MVT both reject the below-floor 179c win (payout_below_min_floor), counting 0 wins!
+            g6_res = _pnl31.summarize_settled_queue(
+                db_s,
+                book_id=bid_an,
+                expected_content_id=an_book.content_id,
+                repo_root=repo_real,
+                require_registered_book=True,
+                cohort_start_utc=anc_iso,
+                expected_account_id="DMO31999999",
+                expected_stake_usd="1.00",
+                eval_now_utc="2026-12-03T16:30:00Z",
+                canonical_db_path=db_s,
+            )
+            b_g6 = g6_res["by_book"][bid_an]
+            assert "payout_below_min_floor" in b_g6.get("_structural_and_anomaly_codes", []), g6_res
+            assert b_g6["wins"] == 0 and g6_res["promotion_eligible"] is False, g6_res
+
+            mvt_res = _pnl31.evaluate_portfolio_mvt(
+                db_s,
+                book_ids=_pnl31.DEFAULT_PHASE1_5BOOK_PORTFOLIO_BOOKS,
+                repo_root=repo_real,
+                canonical_db_path=db_s,
+                canonical_log_dir=kept_dir / "logs",
+                log_dir=kept_dir / "logs",
+                enforce_canonical_db=False,
+                eval_now_utc="2026-12-03T16:30:00Z",
+            )
+            mvt_an = mvt_res["by_book"][bid_an]
+            assert "payout_below_min_floor" in mvt_an.get("integrity_anomalies", []), mvt_res
+            assert "contract_integrity_anomalies" in mvt_res.get("reasons", []), mvt_res
+            assert mvt_an["wins"] == 0 and mvt_res["pillar3_portfolio_sequential_wr"]["wins_independent"] == 0, mvt_res
+            assert mvt_res.get("verdict") == "HALT_INVESTIGATE", mvt_res
+
+            # Read-only closed-interval [activation_utc, deactivation_utc) Demo SQLite descriptive count
+            ro_c = _sq31.connect(f"file:{db_s}?mode=ro", uri=True)
+            try:
+                wins_i, total_i = ro_c.execute(
+                    """
+                    SELECT COALESCE(SUM(CASE WHEN status = 'won' THEN 1 ELSE 0 END), 0), COUNT(*)
+                    FROM sota_contracts
+                    WHERE book_id = ? AND status IN ('won', 'lost')
+                      AND opened_utc >= ? AND opened_utc < ?
+                    """,
+                    (bid_an, act_utc, deact_utc),
+                ).fetchone()
+                unres_i = ro_c.execute(
+                    "SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent', 'buy_unknown')"
+                ).fetchone()[0]
+                assert (wins_i, total_i, unres_i) == (1, 1, 1), (wins_i, total_i, unres_i)
+            finally:
+                ro_c.close()
+        finally:
+            c_s.close()
+    finally:
+        _sh31.rmtree(kept_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Part 4: _DailyRotatingJsonlLogger UTC midnight rollover + deriv_live_pnl_ledger multi-file scan
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as td_rot:
+        log_rot_root = Path(td_rot) / "logs"
+        d_pre = datetime(2026, 12, 3, 23, 59, 58, tzinfo=timezone.utc)
+        d_post = datetime(2026, 12, 4, 0, 0, 2, tzinfo=timezone.utc)
+
+        class _FakeUTC(datetime):
+            _cur = d_pre
+
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                return cls._cur
+
+        with _mock31.patch.object(_ex31, "datetime", _FakeUTC):
+            ex_rot = _ex31.SotaTradeExecutor(
+                account_mode="demo",
+                stake_usd=1.0,
+                db_path=Path(td_rot) / "q.sqlite",
+                log_dir=log_rot_root,
+                risk_cfg=_ex31.RiskBreakerConfig(),
+            )
+            ex_rot._safe_log("book_scored", seq=1)
+            _FakeUTC._cur = d_post
+            ex_rot._safe_log("book_scored", seq=2)
+        demo_dir = log_rot_root / "sota_executor_demo"
+        rot_files = sorted(p.name for p in demo_dir.glob("*.jsonl"))
+        assert rot_files == ["2026-12-03.jsonl", "2026-12-04.jsonl"], rot_files
+        row1 = _json31.loads((demo_dir / "2026-12-03.jsonl").read_text(encoding="utf-8").strip())
+        row2 = _json31.loads((demo_dir / "2026-12-04.jsonl").read_text(encoding="utf-8").strip())
+        assert row1["timestamp_utc"].startswith("2026-12-03T23:59:58") and row2["timestamp_utc"].startswith("2026-12-04T00:00:02")
+        scan_summary, _, _ = _pnl31._scan_sanitized_runtime_logs_with_identity(log_rot_root)
+        assert scan_summary is not None and scan_summary["event_counts"].get("book_scored") == 2, scan_summary
+
+    # ------------------------------------------------------------------
+    # Part 5: ops/deriv-sota-5book-cutover.conf placement & offline preflight activation contract
+    # ------------------------------------------------------------------
+    import contextlib as _ctx31
+    import io as _io31
+    import vps_preflight as _pf31
+
+    conf_lines = (repo_real / "ops" / "deriv-sota-5book-cutover.conf").read_text(encoding="utf-8").splitlines()
+    exec_pre_lines = [ln for ln in conf_lines if ln.startswith("ExecStartPre=") and ln != "ExecStartPre="]
+    exec_start_lines = [ln for ln in conf_lines if ln.startswith("ExecStart=") and ln != "ExecStart="]
+    assert len(exec_pre_lines) == 1 and "--demo-ignore-payout-gate" not in exec_pre_lines[0]
+    assert len(exec_start_lines) == 1 and "--demo-ignore-payout-gate" in exec_start_lines[0]
+
+    with tempfile.TemporaryDirectory() as td_pf:
+        root_pf = Path(td_pf)
+        f_home_pf = root_pf / "home"
+        f_home_pf.mkdir()
+        f_repo_pf = root_pf / "repo"
+        _sh31.copytree(repo_real / "books", f_repo_pf / "books")
+        q_pf = f_repo_pf / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q_pf.parent.mkdir(parents=True, exist_ok=True)
+        log_pf = f_repo_pf / "logs" / "sota_runtime"
+        log_pf.mkdir(parents=True, exist_ok=True)
+        v_pf = f_repo_pf / "deriv_data" / "runtime" / "rolling_vintages"
+        v_pf.mkdir(parents=True, exist_ok=True)
+        rcpt_pf = f_home_pf / "rcpt.json"
+        rcpt_pf.write_text(
+            _json31.dumps(
+                {
+                    "schema": "sota-credential-isolation-receipt/v1",
+                    "account_id": "DMO31888888",
+                    "account_mode": "demo",
+                    "legacy_credentials_revoked": True,
+                    "attested_by": "test",
+                    "attested_utc": "2026-11-27T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        c_pf = _create_bound_v3_test_db(q_pf, "DMO31888888")
+        t_c3 = int(datetime(2026, 6, 30, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c4 = int(datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        c3_iso = datetime.fromtimestamp(t_c3, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c4_iso = datetime.fromtimestamp(t_c4, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_pf.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_3book_cohort_cutoff', ?, ?)",
+            (_json31.dumps({"schema": "sota-3book-cohort-cutoff/v1", "account_id": "DMO31888888", "reason": "t3", "cutoff_epoch": t_c3, "cutoff_utc": c3_iso, "sealed_utc": c3_iso}), c3_iso),
+        )
+        c_pf.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_4book_cohort_cutoff', ?, ?)",
+            (_json31.dumps({"schema": "sota-4book-cohort-cutoff/v1", "account_id": "DMO31888888", "reason": "t4", "cutoff_epoch": t_c4, "cutoff_utc": c4_iso, "sealed_utc": c4_iso}), c4_iso),
+        )
+        c_pf.execute(
+            "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+            (
+                f"g6_cohort_anchor:DMO31888888:{bid_an}:{an_book.content_id}",
+                _json31.dumps({"schema": "sota-g6-cohort-anchor/v1", "account_id": "DMO31888888", "book_id": bid_an, "book_content_id": an_book.content_id, "cohort_start_utc": c4_iso, "cohort_start_epoch": t_c4, "registered_utc": c3_iso, "registered_epoch": t_c3}),
+                c3_iso,
+            ),
+        )
+        c_pf.commit()
+        argv_pf = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--enforce-5book-cutover",
+            "--account-mode", "demo", "--book-ids", ",".join(_ex31.PHASE1_5BOOK_ORDERED_BOOK_IDS),
+            "--rolling-vintage-dir", str(v_pf), "--stake", "1.0",
+            "--max-open-contracts", "5", "--max-usd-factor-open", "4", "--max-jpy-factor-open", "4",
+            "--queue-db", str(q_pf), "--log-dir", str(log_pf),
+            "--credential-isolation-receipt", str(rcpt_pf),
+            "--fixture-home", str(f_home_pf), "--fixture-repo-root", str(f_repo_pf),
+        ]
+        orig_acct_pf = _os31.environ.get("DERIV_ACCOUNT_ID")
+        try:
+            _os31.environ["DERIV_ACCOUNT_ID"] = "DMO31888888"
+            # Missing phase1_5book_activation -> offline preflight MUST fail!
+            buf_no = _io31.StringIO()
+            with _ctx31.redirect_stdout(buf_no):
+                rc_no = _pf31.main(argv_pf)
+            assert rc_no != 0 and _json31.loads(buf_no.getvalue())["passed"] is False, buf_no.getvalue()
+            # Valid phase1_5book_activation present -> offline preflight MUST pass!
+            c_pf.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_5book_activation', ?, ?)",
+                (
+                    _json31.dumps({
+                        "schema": "sota-5book-activation/v1", "account_id": "DMO31888888",
+                        "audnzd_book_id": bid_an, "audnzd_book_content_id": an_book.content_id,
+                        "four_book_cutoff_epoch": t_c4, "activated_utc": c4_iso,
+                        "audnzd_anchor_cohort_start_utc": c4_iso, "ny_smoke_captured_utc": c4_iso,
+                        "ny_smoke_receipt_sha256": "b" * 64, "ny_smoke_ask_cents": 100,
+                        "ny_smoke_payout_cents": 182, "drained_prior_cohort_verified": True,
+                    }),
+                    c4_iso,
+                ),
+            )
+            c_pf.commit()
+            buf_ok = _io31.StringIO()
+            with _ctx31.redirect_stdout(buf_ok):
+                rc_ok = _pf31.main(argv_pf)
+            assert rc_ok == 0 and _json31.loads(buf_ok.getvalue())["passed"] is True, buf_ok.getvalue()
+        finally:
+            c_pf.close()
+            if orig_acct_pf is None:
+                _os31.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os31.environ["DERIV_ACCOUNT_ID"] = orig_acct_pf
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -19581,6 +20518,7 @@ def main() -> int:
         test_auth_ws_reconnect_identity_resilience,
         test_public_warmup_history_request_timeout_retry,
         test_concurrent_reconcile_and_minute_skip_observability,
+        test_warm_bridge_demo_payout_bypass_and_utc_rotation,
     ]
     for fn in tests:
         fn()

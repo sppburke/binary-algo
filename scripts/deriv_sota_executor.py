@@ -60,6 +60,7 @@ import websockets.exceptions
 from deriv_async_client import DerivAsyncClient, Subscription
 from deriv_client import API_BASE, PUBLIC_WS_URL, DerivAPIError, DerivEnv
 from deriv_no_legacy_buy_guard import cmdline as proc_cmdline, offender as proc_offender
+from deriv_runtime_core import _json_default as _core_json_default
 from deriv_runtime_core_v2 import (
     SOTA_DERIV_SYMBOLS,
     ExecutorError,
@@ -5033,6 +5034,52 @@ def check_risk_and_exposure(
 # SOTA Executor Engine
 # ---------------------------------------------------------------------------
 
+_UNSET = object()
+
+_DEMO_BYPASSABLE_PAYOUT_REASONS: frozenset[str] = frozenset(
+    {
+        "payout_below_exact_rational_floor",
+        "edge_not_positive",
+        "breakeven_too_high",
+        "payout_below_floor",
+        "calibrated_ev_below_margin",
+    }
+)
+
+
+def _proposal_currency_is_usd(prop: dict[str, Any], echo_req: Any = _UNSET) -> bool:
+    """Require exact 'USD' currency in every supplied currency field, admitting omitted prop['currency'] only when echo_req['currency'] == 'USD'."""
+    has_prop = "currency" in prop
+    if has_prop:
+        raw_prop_ccy = prop["currency"]
+        if type(raw_prop_ccy) is not str or raw_prop_ccy != "USD":
+            return False
+    has_echo = False
+    if echo_req is not _UNSET:
+        if not isinstance(echo_req, dict):
+            return False
+        if "currency" in echo_req:
+            has_echo = True
+            raw_echo_ccy = echo_req["currency"]
+            if type(raw_echo_ccy) is not str or raw_echo_ccy != "USD":
+                return False
+    return bool(has_prop or has_echo)
+
+
+class _DailyRotatingJsonlLogger(JsonlLogger):
+    """UTC-midnight-rotating JSONL logger keeping shared deriv_runtime_core.py byte-identical."""
+
+    def write(self, event: str, **fields: Any) -> None:
+        now_utc = datetime.now(timezone.utc)
+        self.path = self.log_dir / f"{now_utc.date().isoformat()}.jsonl"
+        row = {
+            "event": event,
+            "timestamp_utc": now_utc.isoformat(),
+            **fields,
+        }
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True, default=_core_json_default) + "\n")
+
 
 class SotaTradeExecutor:
     def __init__(
@@ -5046,6 +5093,7 @@ class SotaTradeExecutor:
         absolute_breakeven_ceiling: float = 0.60,
         ev_margin: float = 0.005,
         dry_run_proposal_only: bool = False,
+        demo_ignore_payout_gate: bool = False,
         max_signal_age_s: float = 45.0,
         max_buy_dispatch_delay_s: float = 4.0,
         env: DerivEnv | None = None,
@@ -5053,6 +5101,11 @@ class SotaTradeExecutor:
         portfolio_cohort_mode: str = "3book",
     ):
         self.account_mode = str(account_mode).strip().lower()
+        self.demo_ignore_payout_gate = bool(demo_ignore_payout_gate)
+        if self.demo_ignore_payout_gate and self.account_mode != "demo":
+            raise ExecutorError(
+                f"demo_ignore_payout_gate is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
+            )
         self.portfolio_cohort_mode = str(portfolio_cohort_mode)
         self.stake_usd = float(stake_usd)
         self.db_path = Path(db_path)
@@ -5065,7 +5118,7 @@ class SotaTradeExecutor:
         # MAJOR #2: Graceful fallback when log_dir is unwritable so latched reconciliation-only startup NEVER fails!
         self.logger: JsonlLogger | None = None
         try:
-            self.logger = JsonlLogger(self.log_dir / f"sota_executor_{self.account_mode}")
+            self.logger = _DailyRotatingJsonlLogger(self.log_dir / f"sota_executor_{self.account_mode}")
         except OSError:
             self.logger = None
         self.risk_cfg = risk_cfg
@@ -5547,9 +5600,25 @@ class SotaTradeExecutor:
         else:
             # Exact rational quote-floor + exact whole-cent ask check BEFORE protected evaluate_sota_payout_gate!
             # Defeats BOTH 1.7799999999 < 1.78 AND 1.0000000000000001 != 100 cents (BLOCKER #2)!
-            ask_exact_frac, payout_exact_frac, _, rat_err = check_exact_rational_quote_floor(
+            demo_override_eligible = bool(
+                self.demo_ignore_payout_gate
+                and self.account_mode == "demo"
+                and is_v3
+                and family == "risefall"
+            )
+            ask_exact_frac, payout_exact_frac, ratio_exact_frac, rat_err = check_exact_rational_quote_floor(
                 prop, min_payout_ratio=payload.get("min_payout_ratio")
             )
+            demo_bypassed_exact_floor = False
+            if demo_override_eligible and rat_err == "payout_below_exact_rational_floor":
+                demo_bypassed_exact_floor = True
+                rat_err = None
+
+            if rat_err is None and demo_override_eligible:
+                echo_arg = prop_resp["echo_req"] if isinstance(prop_resp, dict) and "echo_req" in prop_resp else _UNSET
+                if not _proposal_currency_is_usd(prop, echo_arg):
+                    rat_err = "non_usd_proposal_currency"
+
             if rat_err is None and is_v3:
                 try:
                     want_stake_cents = parse_exact_whole_cents(self.stake_usd, allow_zero=False, allow_negative=False)
@@ -5563,10 +5632,71 @@ class SotaTradeExecutor:
                         parse_exact_whole_cents(prop.get("payout"), allow_zero=False, allow_negative=False)
                     except ExecutorError:
                         rat_err = "proposal_payout_not_exact_whole_cents"
+
+            if (
+                rat_err is None
+                and ask_exact_frac is not None
+                and payout_exact_frac is not None
+                and payout_exact_frac <= ask_exact_frac
+            ):
+                rat_err = "payout_not_gt_ask"
+
+            if rat_err is None and demo_override_eligible:
+                raw_cal_p = payload.get("calibrated_win_prob")
+                if raw_cal_p is None:
+                    rat_err = "missing_calibrated_probability"
+                elif isinstance(raw_cal_p, bool) or not isinstance(raw_cal_p, (int, float)):
+                    rat_err = "invalid_calibrated_probability"
+                else:
+                    cal_p_f = float(raw_cal_p)
+                    if not math.isfinite(cal_p_f) or not (0.0 <= cal_p_f <= 1.0):
+                        rat_err = "invalid_calibrated_probability"
+
+            diag_ask_f = ask_exact_frac
+            diag_pay_f = payout_exact_frac
+            diag_rat_f = ratio_exact_frac
+            if isinstance(prop, dict):
+                if diag_ask_f is None:
+                    try:
+                        diag_ask_f = parse_exact_money_fraction(prop.get("ask_price"), allow_zero=False, allow_negative=False)
+                    except ExecutorError:
+                        diag_ask_f = None
+                if diag_pay_f is None:
+                    try:
+                        diag_pay_f = parse_exact_money_fraction(prop.get("payout"), allow_zero=False, allow_negative=False)
+                    except ExecutorError:
+                        diag_pay_f = None
+                if diag_rat_f is None and diag_ask_f is not None and diag_pay_f is not None and diag_ask_f > 0:
+                    diag_rat_f = diag_pay_f / diag_ask_f
+            diag_quote: dict[str, Any] = {}
+            if diag_ask_f is not None:
+                diag_quote["ask"] = float(diag_ask_f)
+            if diag_pay_f is not None:
+                diag_quote["payout"] = float(diag_pay_f)
+            if diag_rat_f is not None and diag_rat_f > 0:
+                diag_quote["payout_ratio"] = float(diag_rat_f)
+                diag_quote["live_breakeven"] = float(Fraction(1, 1) / diag_rat_f)
+
             if rat_err is not None:
+                strict_live_reason = (
+                    "payout_below_exact_rational_floor" if demo_bypassed_exact_floor else rat_err
+                )
                 st_f = self._reject_status_for(conn, "terminal_skip")
                 _set_sig_status(st_f, rat_err, now)
-                self._safe_log("payout_gate_decision", **{**payload, "signal_id": signal_id, "passed": False, "reason": rat_err, "dry_run": self.dry_run_proposal_only})
+                self._safe_log(
+                    "payout_gate_decision",
+                    **{
+                        **payload,
+                        "signal_id": signal_id,
+                        "passed": False,
+                        "reason": rat_err,
+                        "would_pass_live_payout_gate": False,
+                        "live_payout_gate_reason": strict_live_reason,
+                        "payout_gate_bypassed_demo": False,
+                        **diag_quote,
+                        "dry_run": self.dry_run_proposal_only,
+                    },
+                )
                 return {"signal_id": signal_id, "status": st_f, "reason": rat_err}
 
             decision: SotaPayoutDecision = evaluate_sota_payout_gate(
@@ -5577,13 +5707,27 @@ class SotaTradeExecutor:
                 ev_margin=self.ev_margin,
                 min_payout_ratio=payload.get("min_payout_ratio"),
             )
+            live_gate_reason = (
+                "payout_below_exact_rational_floor" if demo_bypassed_exact_floor else decision.reason
+            )
+            would_pass_live = live_gate_reason is None
+            demo_bypass_ok = bool(
+                demo_override_eligible
+                and not would_pass_live
+                and live_gate_reason in _DEMO_BYPASSABLE_PAYOUT_REASONS
+                and (decision.reason is None or decision.reason in _DEMO_BYPASSABLE_PAYOUT_REASONS)
+            )
+            admitted = would_pass_live or demo_bypass_ok
             self._safe_log(
                 "payout_gate_decision",
                 **{
                     **payload,
                     "signal_id": signal_id,
-                    "passed": decision.passed,
-                    "reason": decision.reason,
+                    "passed": admitted,
+                    "reason": (None if admitted else live_gate_reason),
+                    "would_pass_live_payout_gate": would_pass_live,
+                    "live_payout_gate_reason": live_gate_reason,
+                    "payout_gate_bypassed_demo": demo_bypass_ok,
                     "ask": decision.ask,
                     "payout": decision.payout,
                     "payout_ratio": decision.payout_ratio,
@@ -5594,10 +5738,10 @@ class SotaTradeExecutor:
                     "dry_run": self.dry_run_proposal_only,
                 },
             )
-            if not decision.passed:
+            if not admitted:
                 st_f = self._reject_status_for(conn, "terminal_skip")
-                _set_sig_status(st_f, str(decision.reason), now)
-                return {"signal_id": signal_id, "status": st_f, "reason": decision.reason}
+                _set_sig_status(st_f, str(live_gate_reason), now)
+                return {"signal_id": signal_id, "status": st_f, "reason": live_gate_reason}
             ask_approved = decision.ask
             payout_approved = decision.payout
             cal_ev_logged = decision.calibrated_ev
@@ -6439,6 +6583,7 @@ PUBLIC_SLOT_INITIAL_STAGGER_S = 1350.0
 PUBLIC_SHADOW_REDIAL_BACKOFF_S = 5.0
 PUBLIC_SHADOW_REDIAL_CAP_S = 60.0
 HISTORY_REQUEST_SPACING_S = 2.6
+WARM_BRIDGE_REQUEST_SPACING_S = 0.25
 LOOP_SLEEP_S = 0.15
 MAX_VALID_TICK_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z; strictly inside int64 & pandas nanosecond Timestamp bounds
 MAX_FUTURE_TICK_SKEW_S = 5  # Reject future-dated ticks >5s ahead of receipt wall clock so one peer cannot poison watermark
@@ -6514,6 +6659,10 @@ def compute_market_closed_next_probe_epoch(
 
 
 async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
+    if getattr(args, "demo_ignore_payout_gate", False) and str(getattr(args, "account_mode", "")).strip().lower() != "demo":
+        raise ExecutorError(
+            f"--demo-ignore-payout-gate is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
+        )
     env = DerivEnv.from_env()
     if getattr(args, "fixture_home", None) or getattr(args, "fixture_repo_root", None):
         raise ExecutorError("--fixture-home/--fixture-repo-root are forbidden on deriv_sota_executor.py")
@@ -6612,6 +6761,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 absolute_breakeven_ceiling=cfg.absolute_breakeven_ceiling,
                 ev_margin=cfg.ev_margin,
                 dry_run_proposal_only=args.dry_run_proposal_only,
+                demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
                 max_buy_dispatch_delay_s=cfg.max_buy_dispatch_delay_s,
                 env=env,
                 rolling_handles=rolling_handles,
@@ -7798,7 +7948,12 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             max_scan_floor = anchor_s - 5 * 86_400
 
                             async def _fetch_page(
-                                pair_f: str, sym_f: str, w_s: int, w_e: int
+                                pair_f: str,
+                                sym_f: str,
+                                w_s: int,
+                                w_e: int,
+                                *,
+                                spacing_s: float | None = None,
                             ) -> tuple[list[int], list[float], DerivAPIError | None, list[str], bool]:
                                 async def _validated_pub_hist_req(payload_h: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
                                     if cand.generation != sub_gen or not cand.is_connected():
@@ -7815,12 +7970,13 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     return resp_h
 
                                 try:
+                                    eff_spacing = HISTORY_REQUEST_SPACING_S if spacing_s is None else spacing_s
                                     tw, pw = await tick_buf._request_history_paced(
                                         cand,
                                         sym_f,
                                         w_s,
                                         w_e,
-                                        request_spacing_s=HISTORY_REQUEST_SPACING_S,
+                                        request_spacing_s=eff_spacing,
                                         history_request_fn=_validated_pub_hist_req,
                                         retry_backoff_s=(0.0 if HISTORY_REQUEST_SPACING_S <= 0.0 else None),
                                     )
@@ -7880,6 +8036,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
 
                                 # Single unified staged history repair strictly clamped to max_scan_floor (5-day cap)!
                                 forward_floor = max(ex_max + 1, max_scan_floor) if ex_max is not None else max_scan_floor
+                                is_single_page_warm = (
+                                    attempt == 0
+                                    and ex_max is not None
+                                    and len(seen_mins) >= DEFAULT_WARMUP_MIN_BARS
+                                    and 0 <= (pair_end - forward_floor) <= 999
+                                )
+                                fwd_spacing_s = (
+                                    min(HISTORY_REQUEST_SPACING_S, WARM_BRIDGE_REQUEST_SPACING_S)
+                                    if is_single_page_warm
+                                    else None
+                                )
                                 cursor = pair_end
                                 opt_closed_here = False
                                 while cursor >= forward_floor:
@@ -7890,7 +8057,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     ):
                                         break
                                     w_start = max(forward_floor, cursor - 999)
-                                    t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(p, sym, w_start, cursor)
+                                    t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(
+                                        p, sym, w_start, cursor, spacing_s=fwd_spacing_s
+                                    )
                                     if h_closed is not None:
                                         if _is_optional_only_closed(h_closed_prs):
                                             _detach_optional_closed_pairs(
@@ -9726,6 +9895,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ev-margin", type=float, default=float(os.environ.get("DERIV_SOTA_EV_MARGIN", "0.005")))
     ap.add_argument("--max-buy-dispatch-delay-s", type=float, default=float(os.environ.get("DERIV_SOTA_MAX_BUY_DISPATCH_DELAY_S", "4.0")))
     ap.add_argument("--dry-run-proposal-only", action="store_true")
+    ap.add_argument("--demo-ignore-payout-gate", action="store_true")
     ap.add_argument("--queue-db", default=os.environ.get("DERIV_SOTA_QUEUE_DB", ""))
     ap.add_argument("--rolling-vintage-dir", default=os.environ.get("DERIV_SOTA_ROLLING_VINTAGE_DIR", str(DEFAULT_ROLLING_VINTAGE_DIR_REL)))
     ap.add_argument("--tick-store-dir", default=os.environ.get("DERIV_SOTA_TICK_STORE_DIR", str(DEFAULT_SOTA_TICK_STORE)))
@@ -9769,6 +9939,13 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if len(actions) > 1:
         raise ExecutorError(f"mutually exclusive actions specified: {actions}")
+    if args.demo_ignore_payout_gate:
+        if not args.run:
+            raise ExecutorError("--demo-ignore-payout-gate is permitted only with --run")
+        if str(args.account_mode).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-ignore-payout-gate is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
+            )
     if len(actions) == 0:
         build_parser().print_help()
         return 0
