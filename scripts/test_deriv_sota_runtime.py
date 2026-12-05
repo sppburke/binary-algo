@@ -20933,6 +20933,450 @@ def test_audnzd_6book_cutover_and_demo_ignore_risk_limits() -> None:
         assert uf_s["by_book"][bid6]["raw_win_rate"] == 0.5 and uf_s["net_profit_usd"] == -0.18, uf_s
 
 
+def test_demo_transient_disconnect_auto_recovery() -> None:
+    """Suite #33: Demo-only transient disconnect auto-recovery (reconcile pause/resume, rotation, sell isolation, tight classifier, public probe backoff)."""
+    import asyncio as _aio33
+    import errno as _errno33
+    import json as _json33
+    import os as _os33
+    import shutil as _sh33
+    import time as _tm33
+    import websockets as _ws33
+    from websockets.datastructures import Headers as _WsHeaders33
+    from websockets.http11 import Response as _WsResp33
+    import deriv_sota_executor as _ex33
+    import deriv_sota_tick_stream as _ts33
+
+    repo_real = Path(__file__).resolve().parents[1]
+    bid = "USDJPY.sota_ens5_m30_up.v1"
+
+    # Part 0: Tight transport-error classifier boundary (Finding #3)
+    assert _ex33._is_transient_transport_error(OSError(_errno33.ENETUNREACH, "network unreachable"))
+    assert _ex33._is_transient_transport_error(ConnectionResetError("reset"))
+    assert _ex33._is_transient_transport_error(_ws33.exceptions.InvalidStatus(_WsResp33(503, "Service Unavailable", _WsHeaders33())))
+    assert _ex33._is_transient_transport_error(_ex33.DerivAPIError("timeout waiting for req_id=308 class=account_read", code=None))
+    assert _ex33._is_transient_transport_error(_ex33.DerivAPIError("RequestTimeout", code="RequestTimeout"))
+    assert not _ex33._is_transient_transport_error(PermissionError("snapshot read-only"))
+    assert not _ex33._is_transient_transport_error(OSError("generic uncoded os error"))
+    assert not _ex33._is_transient_transport_error(_ws33.exceptions.InvalidStatus(_WsResp33(403, "Forbidden", _WsHeaders33())))
+    assert not _ex33._is_transient_transport_error(_ex33.DerivAPIError("invalid or missing string subscription id in response keys=['echo_req']", code=None))
+    assert not _ex33._is_transient_transport_error(_ex33.DerivAPIError("Invalid token", code="AuthorizationRequired"))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        q_db = root / "sota_trade_queue_demo.sqlite"
+        log_d = root / "logs"
+        log_d.mkdir(parents=True, exist_ok=True)
+        conn = _create_bound_v3_test_db(q_db, "DMO33777777")
+        try:
+            now_t = datetime(2026, 7, 2, 14, 20, 0, tzinfo=timezone.utc)
+            rcfg = _ex33.RiskBreakerConfig(
+                max_open_contracts=3, max_usd_factor_open=3, max_jpy_factor_open=3,
+                max_daily_loss_usd=50.0, max_drawdown_usd=100.0, max_stake_usd=5.0,
+            )
+
+            sig_base = {
+                "book_id": bid, "pair": "USDJPY", "horizon_minutes": 30, "side": "UP",
+                "lane": "wall", "offset_id": 0, "signal_close_utc": "2026-07-02T14:20:00Z",
+                "effective_floor": 0.552, "calibrated_win_prob": 0.60, "min_payout_ratio": 1.80,
+                "drop_ny_16h": False, "contract_family": "risefall", "book_content_id": "test33",
+            }
+            ex = _ex33.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q_db, log_dir=log_d,
+                risk_cfg=rcfg, demo_ignore_risk_limits=True,
+            )
+            mode_box = ["timeout"]
+
+            class _FakeClient33:
+                reconnect_count = 0
+                generation = 1
+
+                async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                    m = mode_box[0]
+                    if m == "timeout":
+                        raise _ex33.DerivAPIError("timeout waiting for req_id=308 class=account_read", code=None)
+                    if m == "ping_drop":
+                        raise _ex33.DerivAPIError("connection lost during send: sent 1011 keepalive ping timeout", code=None)
+                    if m == "broker_auth_err":
+                        raise _ex33.DerivAPIError("Invalid token", code="AuthorizationRequired")
+                    if m == "overdue_open":
+                        return {"proposal_open_contract": {"contract_id": str(payload["contract_id"]), "status": "open", "is_sold": 0}}
+                    if m == "mult_sell_timeout":
+                        if "sell" in payload:
+                            raise _ex33.DerivAPIError("RequestTimeout", code="RequestTimeout")
+                        return {"proposal_open_contract": {"contract_id": str(payload["contract_id"]), "status": "open", "is_sold": 0, "is_valid_to_sell": 1}}
+                    return {
+                        "proposal_open_contract": {
+                            "contract_id": str(payload["contract_id"]),
+                            "status": "won", "is_sold": 1, "buy_price": "1.00", "payout": "1.82",
+                            "sell_price": "1.82", "profit": "0.82", "underlying": "frxUSDJPY", "contract_type": "CALL",
+                        }
+                    }
+
+            ex.client = _FakeClient33()
+            ex._authorized_reconnect_epoch = 0
+            auth_down = [False]
+
+            async def _fake_ensure_auth(timeout: float = 10.0) -> None:
+                if auth_down[0]:
+                    raise _ex33._TransientAuthReconnectError("auth client not connected: not connected within request timeout")
+
+            ex.ensure_authenticated = _fake_ensure_auth  # type: ignore[method-assign]
+
+            # Part 1a: Flat auth outage (Finding #5) pauses pre_proposal_gate while keeping streak == 0, then clears cleanly
+            auth_down[0] = True
+            _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.consecutive_reconcile_errors == 0
+            assert not ex.kill_path.exists()
+            assert ex.pre_proposal_gate(sig_base, now_utc=now_t) == "reconcile_transient_disconnect_pause"
+            auth_down[0] = False
+            _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.pre_proposal_gate(sig_base, now_utc=now_t) is None
+
+            # Part 1b: Exact replay of live incident (3 timeouts + 1 keepalive drop + 1 SotaDerivAsyncClient identity rotation + 6 auth disconnects)
+            # under demo_ignore_risk_limits=True: MUST NOT trip KILL, MUST pause new trades, and MUST auto-resume & settle!
+            ins1, sid1 = _ex33.enqueue_sota_signal(conn, sig_base)
+            assert ins1
+            conn.execute(
+                "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, signal_close_utc, status, expected_expiry_utc, opened_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("c33_1", sid1, bid, "test33", "DMO33777777", "demo", "USDJPY", 30, "UP", "risefall", 100, 182, "2026-07-02T13:50:00Z", "open", "2026-07-02T14:20:00Z", "2026-07-02T13:50:02Z", "2026-07-02T13:50:02Z"),
+            )
+            conn.commit()
+
+            for _ in range(3):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            mode_box[0] = "ping_drop"
+            _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            # Finding #1: 5th strike is a CONNECTED, generation-rotated, unverified SotaDerivAsyncClient account_read refusal -> MUST hit identity guard and stay transient (NO KILL!)
+            rot_cli = _ex33.SotaDerivAsyncClient(_ex33.PUBLIC_WS_URL, allow_buy=False, expected_account_id="DMO33777777")
+            rot_cli._ws = object()  # type: ignore[assignment]
+            rot_cli._connected.set()
+            rot_cli._generation = 2
+            assert rot_cli.is_connected() and not rot_cli.is_identity_verified()
+            ex.client = rot_cli
+            _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.consecutive_reconcile_errors == 5 and not ex.kill_path.exists(), "post-auth socket rotation MUST NOT trip KILL"
+            evs_rot = [
+                _json33.loads(ln)
+                for lf in sorted((log_d / "sota_executor_demo").glob("*.jsonl"))
+                for ln in lf.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert any(
+                e.get("event") == "reconcile_error" and "requires verified identity on current generation" in str(e.get("error", ""))
+                for e in evs_rot
+            ), f"expected actual identity-guard reconcile_error, got {evs_rot[-3:]}"
+            ex.client = _FakeClient33()
+            auth_down[0] = True
+            for _ in range(5):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+
+            assert ex.consecutive_reconcile_errors == 10, ex.consecutive_reconcile_errors
+            assert not ex.kill_path.exists(), "transient disconnect in demo_ignore_risk_limits mode MUST NOT trip KILL"
+            assert ex.pre_proposal_gate(sig_base, now_utc=now_t) == "reconcile_transient_disconnect_pause"
+
+            auth_down[0] = False
+            mode_box[0] = "won"
+            _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.consecutive_reconcile_errors == 0, ex.consecutive_reconcile_errors
+            assert not ex.kill_path.exists()
+            assert conn.execute("SELECT status FROM sota_contracts WHERE contract_id='c33_1'").fetchone()[0] == "won"
+            assert ex.pre_proposal_gate(sig_base, now_utc=now_t) is None
+
+            evs_p1 = [
+                _json33.loads(ln)
+                for lf in sorted((log_d / "sota_executor_demo").glob("*.jsonl"))
+                for ln in lf.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert any(e.get("event") == "reconcile_transient_recovered_demo" and e.get("previous_error_streak") == 10 for e in evs_p1), evs_p1
+
+            # Part 2: Fail-closed checks under demo_ignore_risk_limits=True!
+            ins2, sid2 = _ex33.enqueue_sota_signal(conn, dict(sig_base, signal_close_utc="2026-07-02T14:21:00Z"))
+            assert ins2
+            conn.execute(
+                "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, signal_close_utc, status, expected_expiry_utc, opened_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("c33_2", sid2, bid, "test33", "DMO33777777", "demo", "USDJPY", 30, "UP", "risefall", 100, 182, "2026-07-02T13:51:00Z", "open", "2026-07-02T14:20:00Z", "2026-07-02T13:51:02Z", "2026-07-02T13:51:02Z"),
+            )
+            conn.commit()
+            # (a) Non-transient broker API error (code != None) for 5 cycles STILL trips KILL
+            mode_box[0] = "broker_auth_err"
+            for _ in range(5):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.kill_path.exists(), "non-transient broker error MUST still trip KILL"
+            ex.kill_path.unlink()
+            ex.consecutive_reconcile_errors = 0
+
+            # (b) contract_overdue_open on a connected socket for 5 cycles STILL trips KILL
+            mode_box[0] = "overdue_open"
+            overdue_now = now_t + timedelta(seconds=int(_ex33.OVERDUE_OPEN_GRACE_S) + 30)
+            for _ in range(5):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=overdue_now))
+            assert ex.kill_path.exists(), "overdue open contract on connected socket MUST still trip KILL"
+            ex.kill_path.unlink()
+            ex.consecutive_reconcile_errors = 0
+
+            # (c) Finding #2: timed multiplier sell RequestTimeout for 5 cycles STILL trips KILL (sell mutation NOT exempted!)
+            conn.execute("UPDATE sota_contracts SET contract_family='multiplier' WHERE contract_id='c33_2'")
+            conn.commit()
+            mode_box[0] = "mult_sell_timeout"
+            for _ in range(5):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.kill_path.exists(), "timed multiplier sell failure MUST still trip KILL"
+            ex.kill_path.unlink()
+            ex.consecutive_reconcile_errors = 0
+            conn.execute("UPDATE sota_contracts SET contract_family='risefall' WHERE contract_id='c33_2'")
+            conn.commit()
+
+            # (d) buy_unknown present + 5 transient auth disconnects STILL trips KILL
+            conn.execute("UPDATE sota_signals SET status='buy_unknown' WHERE signal_id=?", (sid2,))
+            conn.commit()
+            auth_down[0] = True
+            for _ in range(5):
+                _aio33.run(ex.reconcile_open_contracts(conn, now_utc=now_t))
+            assert ex.kill_path.exists(), "buy_unknown + 5 auth disconnects MUST still trip KILL"
+
+            # (e) Finding #7: Standard Demo (demo_ignore_risk_limits=False) preserves exact auth-error event schema (no auto_recover_demo key)
+            log_std = root / "logs_std"
+            log_std.mkdir(parents=True, exist_ok=True)
+            ex_std = _ex33.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q_db, log_dir=log_std,
+                risk_cfg=rcfg, demo_ignore_risk_limits=False,
+            )
+            ex_std.client = _FakeClient33()
+            ex_std.ensure_authenticated = _fake_ensure_auth  # type: ignore[method-assign]
+            _aio33.run(ex_std.reconcile_open_contracts(conn, now_utc=now_t))
+            evs_std = [
+                _json33.loads(ln)
+                for lf in sorted((log_std / "sota_executor_demo").glob("*.jsonl"))
+                for ln in lf.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert len(evs_std) == 1 and "auto_recover_demo" not in evs_std[0], evs_std
+        finally:
+            conn.close()
+
+    # Part 3: End-to-end run_integrated_vps_loop public tick probe transient retry with growing backoff & cap
+    # (ENETUNREACH, HTTP 503, and resubscribe-incomplete timeout all retry with growing backoff -> cap; HTTP 403 still fails fast!)
+    with tempfile.TemporaryDirectory() as td2:
+        root2 = Path(td2)
+        f_home2 = root2 / "home"
+        f_home2.mkdir()
+        f_repo2 = root2 / "repo"
+        (f_repo2 / "books").mkdir(parents=True, exist_ok=True)
+        _sh33.copy2(repo_real / "books" / "SOTA_INDEX.json", f_repo2 / "books" / "SOTA_INDEX.json")
+        _sh33.copy2(repo_real / "books" / "SOTA_ROLLING_INDEX.json", f_repo2 / "books" / "SOTA_ROLLING_INDEX.json")
+        _sh33.copytree(repo_real / "books" / bid, f_repo2 / "books" / bid)
+        q2 = f_repo2 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q2.parent.mkdir(parents=True, exist_ok=True)
+        log2 = f_repo2 / "logs" / "sota_runtime"
+        log2.mkdir(parents=True, exist_ok=True)
+        tick2 = f_repo2 / "deriv_data" / "sota_ticks_1s"
+        tick2.mkdir(parents=True, exist_ok=True)
+        rcpt2 = f_home2 / "rcpt.json"
+        rcpt2.write_text(
+            _json33.dumps(
+                {
+                    "schema": "sota-credential-isolation-receipt/v1",
+                    "account_id": "DMO33888888",
+                    "account_mode": "demo",
+                    "legacy_credentials_revoked": True,
+                    "attested_by": "test",
+                    "attested_utc": "2026-12-04T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        seed_end2 = int(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc).timestamp())
+        wall2 = [float(seed_end2 + 59.0)]
+        base_min2 = seed_end2 - 1649 * 60
+        seed_ep2 = np.arange(base_min2, seed_end2 + 1, 60, dtype=np.int64)
+        seed_px2 = np.full(len(seed_ep2), 150.0, dtype=np.float64)
+        tbuf2 = _ts33.LiveTickBuffer(pairs=["USDJPY"], store_dir=tick2)
+        for p2 in tbuf2.pairs:
+            tbuf2.merge_sorted_ticks(p2, seed_ep2, seed_px2)
+        tbuf2.persist_snapshot(minute_boundary_epoch=(seed_end2 // 60) * 60)
+        cq2 = _create_bound_v3_test_db(q2, "DMO33888888")
+        cq2.close()
+
+        pub_attempts = [0]
+        pub_subs2 = [0]
+        fail_403_mode = [False]
+
+        class _PubWS33:
+            def __init__(self) -> None:
+                self._q: _aio33.Queue[str | None] = _aio33.Queue()
+                self._n = 0
+
+            async def send(self, text: str) -> None:
+                msg = _json33.loads(text)
+                rid = msg.get("req_id")
+                sym = str(msg.get("ticks_history") or msg.get("ticks") or "")
+                if "ticks_history" in msg:
+                    st = int(msg.get("start") or seed_end2)
+                    en = int(msg.get("end") or (seed_end2 + 59))
+                    ts_arr = list(range(st, min(en, int(wall2[0])) + 1, 10)) or [st]
+                    await self._q.put(_json33.dumps({"req_id": rid, "history": {"times": ts_arr, "prices": [150.0] * len(ts_arr)}}))
+                elif "ticks" in msg:
+                    self._n += 1
+                    pub_subs2[0] += 1
+                    await self._q.put(
+                        _json33.dumps(
+                            {
+                                "req_id": rid,
+                                "tick": {"symbol": sym, "epoch": int(wall2[0]), "quote": 150.0},
+                                "subscription": {"id": f"sub33_{self._n}"},
+                            }
+                        )
+                    )
+                elif "forget" in msg:
+                    await self._q.put(_json33.dumps({"req_id": rid, "forget": 1}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise _ws33.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        class _AuthWS33:
+            def __init__(self) -> None:
+                self._q: _aio33.Queue[str | None] = _aio33.Queue()
+
+            async def send(self, text: str) -> None:
+                msg = _json33.loads(text)
+                rid = msg.get("req_id")
+                if "balance" in msg:
+                    await self._q.put(_json33.dumps({"req_id": rid, "balance": {"loginid": "DMO33888888", "currency": "USD", "balance": 1000.0}}))
+                elif "time" in msg:
+                    await self._q.put(_json33.dumps({"req_id": rid, "time": int(wall2[0])}))
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                await self._q.put(None)
+
+            async def recv(self) -> str:
+                item = await self._q.get()
+                if item is None:
+                    raise _ws33.exceptions.ConnectionClosedOK(None, None)
+                return item
+
+        orig_cls33 = _ex33.SotaDerivAsyncClient
+
+        class _InjClient33(orig_cls33):  # type: ignore[misc,valid-type]
+            def __init__(self, url: str = _ex33.PUBLIC_WS_URL, **kw: Any):
+                kw["ping_interval"] = None
+                kw["app_ping_interval_s"] = None
+                if "otp=" in str(url):
+                    kw["ws_opener"] = lambda _u: _AuthWS33()
+                else:
+                    def _open_pub33(_u: str) -> _PubWS33:
+                        pub_attempts[0] += 1
+                        if fail_403_mode[0]:
+                            raise _ws33.exceptions.InvalidStatus(_WsResp33(403, "Forbidden", _WsHeaders33()))
+                        if pub_attempts[0] == 1:
+                            raise OSError(_errno33.ENETUNREACH, "network unreachable")
+                        if pub_attempts[0] == 2:
+                            raise _ws33.exceptions.InvalidStatus(_WsResp33(503, "Service Unavailable", _WsHeaders33()))
+                        if pub_attempts[0] == 3:
+                            raise _ex33.ExecutorError("public tick stream non-closure error: resubscribe incomplete: TimeoutError")
+                        return _PubWS33()
+
+                    kw["ws_opener"] = _open_pub33
+                super().__init__(url=url, **kw)
+
+        args2 = _ex33.build_parser().parse_args(
+            [
+                "--run", "--phase1-policy", "--require-explicit-book-ids",
+                "--account-mode", "demo", "--book-ids", bid,
+                "--demo-ignore-risk-limits",
+                "--max-open-contracts", "3", "--max-usd-factor-open", "3", "--max-jpy-factor-open", "3",
+                "--tick-feed-mode", "integrated", "--public-tick-slots", "1",
+                "--tick-store-dir", str(tick2), "--stake", "1.0",
+                "--queue-db", str(q2), "--log-dir", str(log2),
+                "--credential-isolation-receipt", str(rcpt2), "--duration-seconds", "2.0",
+            ]
+        )
+        orig_t33 = _tm33.time
+        orig_attrs33 = {
+            "SotaDerivAsyncClient": _ex33.SotaDerivAsyncClient,
+            "request_authenticated_ws_url": _ex33.request_authenticated_ws_url,
+            "assert_non_us_deriv_host": _ex33.assert_non_us_deriv_host,
+            "canonical_pw_home": _ex33.canonical_pw_home,
+            "canonical_sota_queue_path": _ex33.canonical_sota_queue_path,
+            "LEXICAL_REPO_ROOT": _ex33.LEXICAL_REPO_ROOT,
+            "HISTORY_REQUEST_SPACING_S": _ex33.HISTORY_REQUEST_SPACING_S,
+            "LOOP_SLEEP_S": _ex33.LOOP_SLEEP_S,
+            "PUBLIC_SHADOW_REDIAL_BACKOFF_S": _ex33.PUBLIC_SHADOW_REDIAL_BACKOFF_S,
+            "PUBLIC_SHADOW_REDIAL_CAP_S": _ex33.PUBLIC_SHADOW_REDIAL_CAP_S,
+        }
+        orig_env33 = {k: _os33.environ.get(k) for k in ("DERIV_ACCOUNT_ID", "DERIV_APP_ID", "DERIV_PAT")}
+        try:
+            _os33.environ["DERIV_ACCOUNT_ID"] = "DMO33888888"
+            _os33.environ["DERIV_APP_ID"] = "1089"
+            _os33.environ["DERIV_PAT"] = "dummy-pat"
+            _tm33.time = lambda: float(wall2[0])  # type: ignore[assignment]
+            _ex33.SotaDerivAsyncClient = _InjClient33  # type: ignore[misc]
+            _ex33.request_authenticated_ws_url = lambda *a, **k: ("wss://api.derivws.com/trading/v1/options/ws/demo?otp=test", "options_otp")  # type: ignore[assignment]
+            _ex33.assert_non_us_deriv_host = lambda *a, **k: None  # type: ignore[assignment]
+            _ex33.canonical_pw_home = lambda: f_home2  # type: ignore[assignment]
+            _ex33.canonical_sota_queue_path = lambda _m, repo_root=None: q2  # type: ignore[assignment]
+            _ex33.LEXICAL_REPO_ROOT = f_repo2  # type: ignore[misc]
+            _ex33.HISTORY_REQUEST_SPACING_S = 0.0
+            _ex33.LOOP_SLEEP_S = 0.015
+            _ex33.PUBLIC_SHADOW_REDIAL_BACKOFF_S = 0.1
+            _ex33.PUBLIC_SHADOW_REDIAL_CAP_S = 0.3
+
+            async def _drive33() -> int:
+                t_loop = _aio33.create_task(_ex33.run_integrated_vps_loop(args2))
+                for _ in range(180):
+                    if pub_subs2[0] >= len(_ts33.MAJORS):
+                        break
+                    await _aio33.sleep(0.015)
+                await _aio33.sleep(0.25)
+                wall2[0] = float(seed_end2 + 61.5)
+                await _aio33.sleep(0.35)
+                return await t_loop
+
+            rc33 = _aio33.run(_drive33())
+            assert rc33 == 0, rc33
+
+            # Finding #3 negative E2E: HTTP 403 MUST NOT enter retry loop (must propagate immediately!)
+            fail_403_mode[0] = True
+            got_403 = False
+            try:
+                _aio33.run(_ex33.run_integrated_vps_loop(args2))
+            except _ws33.exceptions.InvalidStatus as exc403:
+                got_403 = getattr(getattr(exc403, "response", None), "status_code", None) == 403
+            assert got_403, "permanent HTTP 403 handshake rejection MUST NOT be retried"
+        finally:
+            _tm33.time = orig_t33  # type: ignore[assignment]
+            for k, v in orig_attrs33.items():
+                setattr(_ex33, k, v)
+            for k, v in orig_env33.items():
+                if v is None:
+                    _os33.environ.pop(k, None)
+                else:
+                    _os33.environ[k] = v
+
+        assert pub_attempts[0] >= 5, f"expected >=4 recovery attempts + 1 403 probe, got {pub_attempts[0]}"
+        assert not (log2 / "KILL").exists()
+        evs_p3 = [
+            _json33.loads(ln)
+            for lf in sorted((log2 / "sota_executor_demo").glob("*.jsonl"))
+            for ln in lf.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        retry_evs = [e for e in evs_p3 if e.get("event") == "public_tick_probe_retry_demo"]
+        assert len(retry_evs) == 3, f"expected exactly 3 public_tick_probe_retry_demo events, got {retry_evs}"
+        b_vals = [float(e["backoff_s"]) for e in retry_evs]
+        assert b_vals == [0.1, 0.2, 0.3], f"expected growing capped backoff [0.1, 0.2, 0.3], got {b_vals}"
+        ts_retries = [datetime.fromisoformat(str(e["timestamp_utc"])).timestamp() for e in retry_evs]
+        assert (ts_retries[2] - ts_retries[1]) >= (ts_retries[1] - ts_retries[0]) * 1.4, f"real backoff spacing did not grow: {ts_retries}"
+        assert any(e.get("event") == "book_scored" and e.get("book_id") == bid for e in evs_p3), f"expected book_scored after probe recovery: {evs_p3}"
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -20967,6 +21411,7 @@ def main() -> int:
         test_concurrent_reconcile_and_minute_skip_observability,
         test_warm_bridge_demo_payout_bypass_and_utc_rotation,
         test_audnzd_6book_cutover_and_demo_ignore_risk_limits,
+        test_demo_transient_disconnect_auto_recovery,
     ]
     for fn in tests:
         fn()

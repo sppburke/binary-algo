@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import fcntl
 import hashlib
 import json
@@ -37,6 +38,7 @@ import os
 import pwd
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -874,6 +876,47 @@ _TRANSIENT_IDENTITY_ERR_PREFIXES = (
 
 class _TransientAuthReconnectError(ExecutorError):
     """Transient transport disconnect/rotation during auth identity establishment; safe to retry on replacement generation."""
+
+
+_TRANSIENT_OS_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ("ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ETIMEDOUT", "EPIPE")
+    if hasattr(errno, name)
+)
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    """True strictly for confirmed transient network/WebSocket/timeout disconnects (never protocol, auth, or storage errors)."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _TRANSIENT_OS_ERRNOS:
+        return True
+    if isinstance(exc, websockets.exceptions.ConnectionClosed):
+        return True
+    if isinstance(exc, websockets.exceptions.InvalidHandshake):
+        resp_obj = getattr(exc, "response", None)
+        status_code = getattr(resp_obj, "status_code", None)
+        if status_code is None:
+            status_code = getattr(exc, "status_code", None)
+        return isinstance(status_code, int) and status_code in _TRANSIENT_HTTP_STATUSES
+    if is_retryable_history_error(exc)[0]:
+        return True
+    if isinstance(exc, DerivAPIError):
+        if exc.code is not None:
+            return False
+        if isinstance(
+            exc.__cause__,
+            (websockets.exceptions.ConnectionClosed, ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror),
+        ):
+            return True
+        if isinstance(exc.__cause__, OSError) and getattr(exc.__cause__, "errno", None) in _TRANSIENT_OS_ERRNOS:
+            return True
+        txt = str(exc)
+        return txt.startswith(_TRANSIENT_IDENTITY_ERR_PREFIXES) or txt.startswith(
+            ("connection lost during subscribe:", "connection lost during history warmup")
+        )
+    return False
 
 
 class SotaDerivAsyncClient(DerivAsyncClient):
@@ -5457,6 +5500,42 @@ class SotaTradeExecutor:
         self.last_venue_time_epoch: int | None = None
         self.last_venue_time_mono: float | None = None
         self.consecutive_reconcile_errors = 0
+        self._demo_auth_disconnect_paused = False
+
+    def _demo_transient_auto_recover(self) -> bool:
+        return bool(self.demo_ignore_risk_limits and self.account_mode == "demo")
+
+    def _is_transient_account_read_error(self, exc: BaseException) -> bool:
+        if _is_transient_transport_error(exc):
+            return True
+        return (
+            isinstance(exc, ExecutorError)
+            and str(exc) == "send_class 'account_read' requires verified identity on current generation"
+            and isinstance(self.client, SotaDerivAsyncClient)
+            and not self.client.is_identity_verified()
+        )
+
+    def _record_reconcile_failure(self, *, auto_recover_demo: bool, pause_reason: str, **pause_detail: Any) -> None:
+        self.consecutive_reconcile_errors += 1
+        if self.consecutive_reconcile_errors >= 5:
+            if auto_recover_demo:
+                if self.consecutive_reconcile_errors == 5:
+                    self._safe_log(
+                        "reconcile_transient_pause_demo",
+                        reason=pause_reason,
+                        count=self.consecutive_reconcile_errors,
+                        **pause_detail,
+                    )
+            else:
+                self.trip_kill_switch("consecutive_reconcile_errors", count=self.consecutive_reconcile_errors)
+
+    def _clear_reconcile_error_streak(self) -> None:
+        prev = self.consecutive_reconcile_errors
+        was_paused = self._demo_auth_disconnect_paused
+        self.consecutive_reconcile_errors = 0
+        self._demo_auth_disconnect_paused = False
+        if (prev > 0 or was_paused) and self._demo_transient_auto_recover():
+            self._safe_log("reconcile_transient_recovered_demo", previous_error_streak=prev)
 
     def _set_venue_time_epoch(self, venue_ep: int) -> None:
         self.last_venue_time_epoch = int(venue_ep)
@@ -5647,6 +5726,8 @@ class SotaTradeExecutor:
             check_kill_switch(self.kill_path, self.logger)
         except ExecutorError:
             return "kill_switch_triggered"
+        if self._demo_transient_auto_recover() and (self.consecutive_reconcile_errors > 0 or self._demo_auth_disconnect_paused):
+            return "reconcile_transient_disconnect_pause"
         if not is_ny_session(now):
             return "outside_ny_session"
         horizon = int(payload["horizon_minutes"])
@@ -6700,29 +6781,37 @@ class SotaTradeExecutor:
                 account_id=(self.env.account_id if self.env is not None else ""),
             )[:240]
             if has_exposure:
-                self.consecutive_reconcile_errors += 1
+                demo_auto_recover = self._demo_transient_auto_recover() and unk_cnt == 0
                 self._safe_log(
                     "reconcile_auth_transient_error",
                     exposed=True,
                     open_contracts=open_cnt,
                     buy_unknown=unk_cnt,
-                    consecutive_reconcile_errors=self.consecutive_reconcile_errors,
+                    consecutive_reconcile_errors=self.consecutive_reconcile_errors + 1,
                     error=safe_rec_err,
+                    **({"auto_recover_demo": True} if demo_auto_recover else {}),
                 )
-                if self.consecutive_reconcile_errors >= 5:
-                    self.trip_kill_switch("consecutive_reconcile_errors", count=self.consecutive_reconcile_errors)
+                self._record_reconcile_failure(
+                    auto_recover_demo=demo_auto_recover,
+                    pause_reason="auth_transient_disconnect",
+                    open_contracts=open_cnt,
+                )
             else:
+                if self._demo_transient_auto_recover():
+                    self._demo_auth_disconnect_paused = True
                 self._safe_log(
                     "reconcile_auth_transient_error",
                     exposed=False,
                     open_contracts=0,
                     buy_unknown=0,
                     error=safe_rec_err,
+                    **({"auto_recover_demo": True} if self._demo_transient_auto_recover() else {}),
                 )
             return
         is_v3 = self._is_v3_conn(conn)
         now = (now_utc or utc_now()).astimezone(timezone.utc)
         errors = await self._reconcile_uncertain_signals(conn, now)
+        transient_errors = 0
 
         open_rows = conn.execute(
             (
@@ -6741,7 +6830,7 @@ class SotaTradeExecutor:
                     due_rows.append(r_open)
             open_rows = due_rows
         if not open_rows and errors == 0:
-            self.consecutive_reconcile_errors = 0
+            self._clear_reconcile_error_streak()
             return
 
         backlog_paced = bool(self.demo_ignore_risk_limits and len(open_rows) > 8)
@@ -6785,6 +6874,7 @@ class SotaTradeExecutor:
             wire_cid = _wire_contract_id(cid)
             family = str(row["contract_family"] or "risefall")
             sold_for_cents: int | None = int(row["sell_ack_cents"]) if row["sell_ack_cents"] is not None else None
+            in_sell_mutation = False
             try:
                 resp_opt, fetch_exc = (
                     batched_pocs[idx_row] if batched_pocs is not None else await _fetch_open_poc(wire_cid)
@@ -6813,7 +6903,9 @@ class SotaTradeExecutor:
                     and now >= exp_dt
                 ):
                     if poc.get("is_valid_to_sell") in {1, True, "1"}:
+                        in_sell_mutation = True
                         sell_resp = await self._call_typed("trade_mutation", {"sell": wire_cid, "price": 0}, timeout=6.0)
+                        in_sell_mutation = False
                         sell_obj = sell_resp.get("sell") or {}
                         if "sold_for" in sell_obj and sell_obj["sold_for"] is not None:
                             sold_for_cents = int(round(float(sell_obj["sold_for"]) * 100))
@@ -6943,14 +7035,18 @@ class SotaTradeExecutor:
                         self._safe_log("contract_overdue_open", contract_id=cid, expected_expiry_utc=str(row["expected_expiry_utc"]))
             except Exception as exc:
                 errors += 1
+                if not in_sell_mutation and self._is_transient_account_read_error(exc):
+                    transient_errors += 1
                 self._safe_log("reconcile_error", contract_id=cid, error=str(exc)[:240])
 
         if errors:
-            self.consecutive_reconcile_errors += 1
-            if self.consecutive_reconcile_errors >= 5:
-                self.trip_kill_switch("consecutive_reconcile_errors", count=self.consecutive_reconcile_errors)
+            self._record_reconcile_failure(
+                auto_recover_demo=(self._demo_transient_auto_recover() and transient_errors == errors),
+                pause_reason="poc_transient_transport_error",
+                errors=errors,
+            )
         else:
-            self.consecutive_reconcile_errors = 0
+            self._clear_reconcile_error_streak()
 
 
 def _check_no_legacy_buyers_proc() -> None:
@@ -7259,6 +7355,8 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 shadow_next_dial_mono = 0.0
                 shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
                 shadow_fail_streak = 0
+                probe_next_dial_mono = 0.0
+                probe_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
                 closing_tasks: set[asyncio.Task[Any]] = set()
                 market_closed_standby = False
                 market_closed_next_probe_wall = 0.0
@@ -8971,13 +9069,15 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     pair: str | None = None,
                     persist_verified: bool = False,
                 ) -> None:
-                    nonlocal market_closed_standby, market_closed_next_probe_wall, shadow_next_dial_mono, shadow_backoff_s, shadow_fail_streak
+                    nonlocal market_closed_standby, market_closed_next_probe_wall, shadow_next_dial_mono, shadow_backoff_s, shadow_fail_streak, probe_next_dial_mono, probe_backoff_s
                     _retire_all_slots()
                     if tick_buf is not None and persist_verified:
                         tick_buf.persist_snapshot(minute_boundary_epoch=(int(time.time()) // 60) * 60)
                     shadow_next_dial_mono = 0.0
                     shadow_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
                     shadow_fail_streak = 0
+                    probe_next_dial_mono = 0.0
+                    probe_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
                     now_f = time.time()
                     parsed_open = parse_market_open_epoch(reason_err)
                     next_probe = compute_market_closed_next_probe_epoch(now_f, parsed_open)
@@ -9627,8 +9727,44 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                             if probe_task is not None and probe_task.done():
                                 done_t = probe_task
                                 probe_task = None
-                                new_pub, new_subs, verified_gen, closed_err, closed_prs, closed_opt_map, new_sub_monos, new_live_max, new_staged_tail = await done_t
+
+                                def _maybe_retry_transient_probe(probe_exc: BaseException) -> bool:
+                                    nonlocal probe_backoff_s, probe_next_dial_mono, market_closed_next_probe_wall
+                                    probe_txt = str(probe_exc)
+                                    is_transient_probe = _is_transient_transport_error(probe_exc) or (
+                                        isinstance(probe_exc, ExecutorError)
+                                        and (
+                                            probe_txt.startswith(("public tick transport", "public tick warmup failed to stabilize"))
+                                            or (
+                                                probe_txt.startswith(("public tick stream non-closure error: ", "public tick subscription error on "))
+                                                and "resubscribe incomplete:" in probe_txt
+                                            )
+                                        )
+                                    )
+                                    if not (executor._demo_transient_auto_recover() and is_transient_probe):
+                                        return False
+                                    executor._safe_log(
+                                        "public_tick_probe_retry_demo",
+                                        error=probe_txt[:180],
+                                        backoff_s=round(probe_backoff_s, 1),
+                                        in_standby=market_closed_standby,
+                                    )
+                                    if market_closed_standby:
+                                        market_closed_next_probe_wall = time.time() + probe_backoff_s
+                                    else:
+                                        probe_next_dial_mono = time.monotonic() + probe_backoff_s
+                                    probe_backoff_s = min(probe_backoff_s * 2.0, float(PUBLIC_SHADOW_REDIAL_CAP_S))
+                                    return True
+
+                                try:
+                                    new_pub, new_subs, verified_gen, closed_err, closed_prs, closed_opt_map, new_sub_monos, new_live_max, new_staged_tail = await done_t
+                                except Exception as probe_exc:
+                                    if _maybe_retry_transient_probe(probe_exc):
+                                        continue
+                                    raise
                                 if closed_err is not None:
+                                    probe_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                                    probe_next_dial_mono = 0.0
                                     optional_closed_next_probe.clear()
                                     _enter_market_closed_standby(
                                         closed_err,
@@ -9640,9 +9776,13 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     # Reject candidate if transport rotated or failed BEFORE adoption!
                                     try:
                                         c_rsn_adopt, c_prs_adopt = _inspect_public_health(new_pub, new_subs)
-                                    except BaseException:
+                                    except BaseException as adopt_exc:
                                         _schedule_public_close(new_pub)
+                                        if isinstance(adopt_exc, Exception) and _maybe_retry_transient_probe(adopt_exc):
+                                            continue
                                         raise
+                                    probe_backoff_s = float(PUBLIC_SHADOW_REDIAL_BACKOFF_S)
+                                    probe_next_dial_mono = 0.0
                                     if c_rsn_adopt is not None and not _is_optional_only_closed(c_prs_adopt):
                                         _schedule_public_close(new_pub)
                                         _enter_market_closed_standby(
@@ -9726,6 +9866,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                             )
                             elif market_closed_standby and probe_task is None:
                                 if time.time() >= market_closed_next_probe_wall:
+                                    probe_task = asyncio.create_task(_open_public_tick_session())
+                            elif not slots and probe_task is None:
+                                if time.monotonic() >= probe_next_dial_mono:
                                     probe_task = asyncio.create_task(_open_public_tick_session())
                             elif slots:
                                 # 1. Two-phase order-independent inspection of EVERY live slot (incl. completed optional reprobe)!
