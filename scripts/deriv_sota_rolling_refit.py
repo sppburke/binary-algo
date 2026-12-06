@@ -41,20 +41,26 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from sklearn.kernel_approximation import Nystroem
+from sklearn.linear_model import LogisticRegression, SGDClassifier
+from zoneinfo import ZoneInfo
 
 import deriv_dataset as dd
-from certify_sota_m60_roll14d import build_decision_eligible_indices_60m, fit_rolling_window_ens5
-from certify_sota_stack05 import settle_with_intervals
+from certify_sota_m60_roll14d import fit_rolling_window_ens5
+from certify_sota_stack05 import _clipped_logits, settle_with_intervals
 from deriv_sota_tick_stream import MAJORS
 from sota_book_freeze import (
     atomic_write_file_bytes,
     extract_nystroem_ens_arrays,
+    extract_nystroem_lgb_stack_arrays,
     fsync_dir,
     fsync_file,
     rename_noreplace,
+    serialize_sota_lgb_txt_bytes,
     serialize_sota_strategy_bytes,
     serialize_sota_weights_npz_bytes,
 )
@@ -83,6 +89,21 @@ KNOWN_FX_GLOBAL_HOLIDAYS_MMDD = frozenset({(12, 25), (1, 1)})
 MAX_ZERO_TICK_NONHOLIDAY_WEEKDAYS = 3
 MAX_CONFIRMED_GAP_WEEKDAYS = 4
 FRESHNESS_TAIL_CALENDAR_DAYS = 4
+NY_TZ = ZoneInfo("America/New_York")
+LGB_ROLLING_PARAMS_BASE: dict[str, Any] = {
+    "n_estimators": 250,
+    "learning_rate": 0.03,
+    "num_leaves": 31,
+    "min_child_samples": 80,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_lambda": 5.0,
+    "random_state": 42,
+    "deterministic": True,
+    "force_col_wise": True,
+    "n_jobs": 1,
+    "verbose": -1,
+}
 
 
 class ArchiveIncompleteError(RuntimeError):
@@ -234,6 +255,8 @@ def _audit_and_plan_pair_files(
                     cur += timedelta(days=1)
                     continue
                 raise ArchiveIncompleteError(f"{pair} {ds}: missing downloader sidecar {meta_name}")
+            except OSError as exc:
+                raise ArchiveIncompleteError(f"{pair} {ds}: unreadable downloader sidecar {meta_name}: {exc}") from exc
 
             # Refuse unfinished atomic replacement (Downloader 1.7 crash marker!)
             if meta.get("parquet_sha256_next") is not None:
@@ -257,7 +280,10 @@ def _audit_and_plan_pair_files(
             if is_weekend:
                 counts["weekend_days"] += 1
                 if not is_closed and is_complete and meta.get("parquet_sha256"):
-                    pq_bytes, _ = _read_regular_file_bytes_nofollow(p_fd, pq_name)
+                    try:
+                        pq_bytes, _ = _read_regular_file_bytes_nofollow(p_fd, pq_name)
+                    except (FileNotFoundError, OSError) as exc:
+                        raise ArchiveIncompleteError(f"{pair} {ds}: missing or unreadable tick parquet {pq_name}: {exc}") from exc
                     if _sha256_bytes(pq_bytes) != meta["parquet_sha256"]:
                         raise ArchiveIncompleteError(f"{pair} {ds}: parquet_sha256 mismatch")
                     verified_files.append((cur, pair_dir / pq_name, str(meta["parquet_sha256"])))
@@ -283,8 +309,8 @@ def _audit_and_plan_pair_files(
                 raise ArchiveIncompleteError(f"{pair} {ds}: missing valid parquet_sha256 in sidecar")
             try:
                 pq_bytes, _ = _read_regular_file_bytes_nofollow(p_fd, pq_name)
-            except FileNotFoundError as exc:
-                raise ArchiveIncompleteError(f"{pair} {ds}: missing tick parquet {pq_name}") from exc
+            except (FileNotFoundError, OSError) as exc:
+                raise ArchiveIncompleteError(f"{pair} {ds}: missing or unreadable tick parquet {pq_name}: {exc}") from exc
             if _sha256_bytes(pq_bytes) != exp_sha:
                 raise ArchiveIncompleteError(f"{pair} {ds}: parquet_sha256 mismatch")
             if is_complete:
@@ -363,19 +389,20 @@ def _build_streaming_feature_frame_and_target_ticks(
     cutoff_utc: int,
     trusted_root: Path | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Build exact core66 feature frame pair-by-pair / day-by-day for low VPS peak RSS (< 1 GB).
+    """Build exact core66 (major) or core70 (cross) feature frame pair-by-pair / day-by-day for low VPS peak RSS.
 
-    For the 6 non-target MAJORS, computes only minute-bar `close` day-by-day (~1 MB per pair total)
-    and discards raw ticks immediately. Keeps raw 1s ticks ONLY for policy.pair (`USDJPY`) to run
-    exact `dd.minute_bars` and `settle_with_intervals(..., horizon_s=3600, tol_s=60)`.
+    For non-target MAJORS, computes only minute-bar `close` day-by-day (~1 MB per pair total)
+    and discards raw ticks immediately. Keeps raw 1s ticks ONLY for policy.pair to run
+    exact `dd.minute_bars` and `settle_with_intervals(..., horizon_s=horizon_minutes*60, tol_s=settle_tol_s)`.
     """
     target = policy.pair.upper()
+    needed_pairs = list(MAJORS) if target in MAJORS else list(MAJORS) + [target]
     audit_by_pair: dict[str, Any] = {}
     closes_others: dict[str, pd.Series] = {}
     tgt_ts_parts: list[np.ndarray] = []
     tgt_px_parts: list[np.ndarray] = []
 
-    for p in MAJORS:
+    for p in needed_pairs:
         day_list, counts = _audit_and_plan_pair_files(
             ticks_root, p, first_day=first_day, last_day=last_day, trusted_root=trusted_root
         )
@@ -426,9 +453,176 @@ def _build_streaming_feature_frame_and_target_ticks(
     X = X.reset_index(names="bar_start_ts")
     missing = [c for c in policy.feature_cols if c not in X.columns]
     if missing:
-        raise ArchiveIncompleteError(f"missing core66 columns after feature build: {missing[:10]}")
+        raise ArchiveIncompleteError(f"missing feature columns after feature build: {missing[:10]}")
     gc.collect()
     return X, ts_tgt, px_tgt, audit_by_pair
+
+
+def _build_decision_eligible_indices(
+    df_dev: pd.DataFrame,
+    fcols: list[str],
+    *,
+    horizon_minutes: int,
+    settle_tol_s: int,
+    cutoff_utc: int,
+) -> np.ndarray:
+    """Strictly decision-time Deriv NY session mask (08:00 <= NY < 16:50 - horizon_m, UTC < 21, <50% NaN)."""
+    ts = df_dev["decision_ts"].to_numpy(dtype=np.int64)
+    if len(ts) >= 2 and not bool(np.all(ts[:-1] < ts[1:])):
+        raise ArchiveIncompleteError("feature frame decision_ts is not strictly ascending")
+    X = df_dev[fcols].to_numpy(dtype=np.float64)
+    row_ok = np.mean(~np.isfinite(X), axis=1) < 0.50
+    dt_utc = pd.to_datetime(ts, unit="s", utc=True)
+    dt_ny = dt_utc.tz_convert(NY_TZ)
+    wd = dt_ny.dayofweek.to_numpy()
+    ny_mod = dt_ny.hour.to_numpy() * 60 + dt_ny.minute.to_numpy()
+    ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
+    in_ny = (wd < 5) & (ny_mod >= 480) & (ny_mod < ny_end_mod)
+    utc_ok = dt_utc.hour.to_numpy() < 21
+    horizon_s = int(horizon_minutes) * 60
+    cutoff_ok = (ts + 1 + 29 + horizon_s + int(settle_tol_s)) < int(cutoff_utc)
+    return np.flatnonzero(row_ok & in_ny & utc_ok & cutoff_ok).astype(np.int64)
+
+
+def _fit_rolling_policy_window(
+    X_all: np.ndarray,
+    ts_all: np.ndarray,
+    entry_ts: np.ndarray,
+    exit_ts: np.ndarray,
+    ret_arr: np.ndarray,
+    pool_idx: np.ndarray,
+    *,
+    fcols: list[str],
+    model_kind: str,
+    threshold_mode: str,
+    sample_weighting: str,
+    cov: float,
+    gap: int,
+    val_frac: float = 0.15,
+    min_val: int = 500,
+) -> dict[str, Any]:
+    """Fit causal trailing rolling model (nystroem-ens or nystroem-lgb-stack) matching DEV certification bit-for-bit."""
+    pool = np.asarray(pool_idx, dtype=np.int64)
+    if len(pool) < min_val + 1000:
+        return {"ok": False, "reason": "pool_too_small"}
+
+    n_val = max(int(min_val), int(round(len(pool) * float(val_frac))))
+    val_idx = pool[-n_val:]
+    val_first_ts = int(ts_all[val_idx[0]])
+    val_first_entry = int(entry_ts[val_idx[0]])
+    fit_all_idx = pool[
+        (ts_all[pool] < val_first_ts - int(gap))
+        & (exit_ts[pool] > 0)
+        & (exit_ts[pool] < val_first_ts)
+        & (exit_ts[pool] < val_first_entry)
+    ]
+    if len(fit_all_idx) < 800:
+        return {"ok": False, "reason": "fit_pool_too_small"}
+
+    mv_in_fit = ret_arr[fit_all_idx] != 0.0
+    mv_fit_idx = fit_all_idx[mv_in_fit]
+    if len(mv_fit_idx) < 400:
+        return {"ok": False, "reason": "mv_fit_too_small"}
+    yf = (ret_arr[mv_fit_idx] > 0.0).astype(np.int64)
+    if min(int(np.sum(yf)), int(len(yf) - np.sum(yf))) < 20:
+        return {"ok": False, "reason": "fit_class_imbalance"}
+
+    y_val = (ret_arr[val_idx] > 0.0).astype(np.int64)
+    if min(int(np.sum(y_val)), int(len(y_val) - np.sum(y_val))) < 10:
+        return {"ok": False, "reason": "val_class_imbalance"}
+
+    Xf_all = X_all[fit_all_idx]
+    med = np.nanmedian(np.where(np.isfinite(Xf_all), Xf_all, np.nan), axis=0)
+    med = np.where(np.isfinite(med), med, 0.0).astype(np.float64)
+    Zf_all = np.where(np.isfinite(Xf_all), Xf_all, med).astype(np.float64)
+    mu = Zf_all.mean(axis=0).astype(np.float64)
+    sd = (Zf_all.std(axis=0) + 1e-12).astype(np.float64)
+    Zf_all = np.clip((Zf_all - mu) / sd, -5.0, 5.0)
+
+    Xv = X_all[val_idx]
+    Zv = np.clip((np.where(np.isfinite(Xv), Xv, med).astype(np.float64) - mu) / sd, -5.0, 5.0)
+
+    sw_mv: np.ndarray | None = None
+    if sample_weighting == "absret":
+        abs_r = np.abs(ret_arr[mv_fit_idx]).astype(np.float64)
+        sw_mv = abs_r / (float(abs_r.mean()) + 1e-18)
+
+    ny_list: list[Any] = []
+    sgd_list: list[Any] = []
+    p_nys_val = np.zeros(len(val_idx), dtype=np.float64)
+    gamma = 1.0 / max(1, X_all.shape[1])
+
+    for seed in range(5):
+        rng = np.random.default_rng(1000 + seed * 37)
+        if len(Zf_all) > 45_000:
+            sub = rng.choice(len(Zf_all), 45_000, replace=False)
+        else:
+            sub = np.arange(len(Zf_all))
+        ny = Nystroem(kernel="rbf", gamma=gamma, n_components=500, random_state=seed)
+        ny.fit(Zf_all[sub])
+        Fk_all = ny.transform(Zf_all)
+        sgd = SGDClassifier(loss="log_loss", penalty="l2", alpha=1e-4, max_iter=30, tol=1e-4, random_state=seed)
+        if sw_mv is not None:
+            sgd.fit(Fk_all[mv_in_fit], yf, sample_weight=sw_mv)
+        else:
+            sgd.fit(Fk_all[mv_in_fit], yf)
+        p_nys_val += sgd.predict_proba(ny.transform(Zv))[:, 1]
+        ny_list.append(ny)
+        sgd_list.append(sgd)
+    p_nys_val /= 5.0
+
+    lgb_clf = None
+    if model_kind == "nystroem-lgb-stack":
+        # LightGBM is ALWAYS fit unweighted on named feature DataFrame matching common_dev_eval.py verbatim.
+        X_lgb_fit = pd.DataFrame(np.asarray(Xf_all[mv_in_fit], dtype=np.float64), columns=list(fcols))
+        lgb_clf = lgb.LGBMClassifier(**LGB_ROLLING_PARAMS_BASE)
+        lgb_clf.fit(X_lgb_fit, yf)
+        p_lgb_val = np.asarray(lgb_clf.booster_.predict(np.asarray(Xv, dtype=np.float64)), dtype=np.float64)
+        p_val = 0.5 * p_nys_val + 0.5 * p_lgb_val
+    else:
+        p_val = p_nys_val
+
+    if not bool(np.all(np.isfinite(p_val))):
+        return {"ok": False, "reason": "nonfinite_scores"}
+
+    if threshold_mode == "sidecal":
+        conf_thr = max(0.0, float(np.quantile(p_val, 1.0 - float(cov), method="linear")) - 0.5)
+    else:
+        conf_thr = float(np.quantile(np.abs(p_val - 0.5), 1.0 - float(cov), method="linear"))
+
+    p_coef: float | None = None
+    p_int: float | None = None
+    platt_ok = False
+    try:
+        cal_clf = LogisticRegression(C=1.0, max_iter=1000).fit(_clipped_logits(p_val).reshape(-1, 1), y_val)
+        c_val = float(cal_clf.coef_[0, 0])
+        i_val = float(cal_clf.intercept_[0])
+        if math.isfinite(c_val) and math.isfinite(i_val):
+            p_coef = c_val
+            p_int = i_val
+            platt_ok = bool(c_val > 0.0)
+    except Exception:
+        p_coef = None
+        p_int = None
+        platt_ok = False
+
+    return {
+        "ok": True,
+        "conf_thr": conf_thr,
+        "platt_ok": platt_ok,
+        "platt_coef": p_coef,
+        "platt_intercept": p_int,
+        "n_fit": int(len(fit_all_idx)),
+        "n_val": int(len(val_idx)),
+        "p_val": p_val,
+        "med": med,
+        "mu": mu,
+        "sd": sd,
+        "ny_list": ny_list,
+        "sgd_list": sgd_list,
+        "lgb_clf": lgb_clf,
+        "val_idx": val_idx,
+    }
 
 
 def _stage_immutable_vintage_dir(
@@ -446,11 +640,43 @@ def _stage_immutable_vintage_dir(
     train_window_utc: list[str],
     trusted_root: Path | None = None,
 ) -> tuple[str, str, str]:
-    """Serialize weights/strategy/manifest, verify <1e-11 reload parity, stage immutable vintages/<vintage_id>/."""
-    arrays = extract_nystroem_ens_arrays(fit["med"], fit["mu"], fit["sd"], fit["ny_list"], fit["sgd_list"])
+    """Serialize weights/strategy/manifest (+ LightGBM booster for stacks), verify parity, stage immutable dir."""
+    lgb_fname: str | None = None
+    lgb_bytes: bytes | None = None
+    if policy.model_kind == "nystroem-lgb-stack":
+        if fit.get("lgb_clf") is None:
+            raise ModelFitFailedError(f"{policy.book_id}: missing fitted LightGBM estimator for nystroem-lgb-stack")
+        arrays = extract_nystroem_lgb_stack_arrays(
+            fit["med"], fit["mu"], fit["sd"], fit["ny_list"], fit["sgd_list"], blend_weight=0.5
+        )
+        lgb_fname = f"{policy.book_id}_lgb_s0.txt"
+        lgb_clf = fit["lgb_clf"]
+        lgb_bytes = serialize_sota_lgb_txt_bytes(
+            lgb_clf,
+            list(policy.feature_cols),
+            num_iteration=int(lgb_clf.booster_.current_iteration()),
+        )
+    else:
+        arrays = extract_nystroem_ens_arrays(fit["med"], fit["mu"], fit["sd"], fit["ny_list"], fit["sgd_list"])
     weights_bytes = serialize_sota_weights_npz_bytes(arrays)
 
-    # First compute vintage_content_id over deterministic weights + preliminary strategy, then embed vintage_id
+    raw_pc = fit.get("platt_coef")
+    raw_pi = fit.get("platt_intercept")
+    has_platt = (
+        raw_pc is not None
+        and raw_pi is not None
+        and math.isfinite(float(raw_pc))
+        and math.isfinite(float(raw_pi))
+    )
+    platt_coef_opt = float(raw_pc) if has_platt else None
+    platt_int_opt = float(raw_pi) if has_platt else None
+    platt_cal_obj: dict[str, Any] = (
+        {"UP": {"coef": platt_coef_opt, "intercept": platt_int_opt}}
+        if has_platt
+        else {}
+    )
+
+    # First compute vintage_content_id over deterministic artifacts, then embed vintage_id
     base_strat: dict[str, Any] = {
         "schema": "sota-rolling-vintage-strategy/v1",
         "book_id": policy.book_id,
@@ -467,9 +693,7 @@ def _stage_immutable_vintage_dir(
         "min_payout_ratio": policy.min_payout_ratio,
         "payout_edge_margin": policy.payout_edge_margin,
         "rolling_oos_p10_floors": dict(policy.rolling_oos_p10_floors),
-        "platt_calibration": {
-            "UP": {"coef": float(fit["platt_coef"]), "intercept": float(fit["platt_intercept"])}
-        },
+        "platt_calibration": platt_cal_obj,
         "scheduled_refit_utc": _utc_iso_whole(scheduled_refit_epoch),
         "valid_from_utc": _utc_iso_whole(valid_from_epoch),
         "valid_until_utc": _utc_iso_whole(valid_until_epoch),
@@ -477,10 +701,22 @@ def _stage_immutable_vintage_dir(
         "n_fit": int(fit["n_fit"]),
         "n_val": int(fit["n_val"]),
     }
+    # Preserve byte-identical vintage strategy JSON for incumbent policy while recording explicit policy modes.
+    for opt_k, opt_v in (
+        ("threshold_mode", policy.threshold_mode),
+        ("sample_weighting", policy.sample_weighting),
+        ("selection_mode", policy.selection_mode),
+    ):
+        if opt_k in policy.policy_dict:
+            base_strat[opt_k] = opt_v
+
     strat_fname = f"{policy.book_id}_strategy.json"
     weights_fname = f"{policy.book_id}_weights.npz"
     strat_bytes = serialize_sota_strategy_bytes(base_strat)
-    vintage_cid = compute_sota_content_id_from_buffers([(strat_fname, strat_bytes), (weights_fname, weights_bytes)])
+    artifact_buffers: list[tuple[str, bytes]] = [(strat_fname, strat_bytes), (weights_fname, weights_bytes)]
+    if lgb_fname is not None and lgb_bytes is not None:
+        artifact_buffers.append((lgb_fname, lgb_bytes))
+    vintage_cid = compute_sota_content_id_from_buffers(artifact_buffers)
     compact_ts = datetime.fromtimestamp(int(scheduled_refit_epoch), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     vintage_id = f"{compact_ts}_{vintage_cid}"
 
@@ -500,8 +736,8 @@ def _stage_immutable_vintage_dir(
         "valid_until_utc": _utc_iso_whole(valid_until_epoch),
         "train_window_utc": list(train_window_utc),
         "artifacts": [
-            {"file": strat_fname, "bytes": len(strat_bytes), "sha256": _sha256_bytes(strat_bytes)},
-            {"file": weights_fname, "bytes": len(weights_bytes), "sha256": _sha256_bytes(weights_bytes)},
+            {"file": fname, "bytes": len(raw_b), "sha256": _sha256_bytes(raw_b)}
+            for fname, raw_b in artifact_buffers
         ],
     }
     v_man_bytes = serialize_sota_strategy_bytes(v_manifest)
@@ -515,18 +751,20 @@ def _stage_immutable_vintage_dir(
         v_fd, _ = _open_dir_nofollow(final_vdir, trusted_root=trusted_root)
         try:
             ex_m, _ = _read_regular_file_bytes_nofollow(v_fd, "vintage.manifest.json")
-            ex_s, _ = _read_regular_file_bytes_nofollow(v_fd, strat_fname)
-            ex_w, _ = _read_regular_file_bytes_nofollow(v_fd, weights_fname)
+            if _sha256_bytes(ex_m) != v_man_sha:
+                raise RollingVintageError(f"conflicting pre-existing vintage manifest in {final_vdir}")
+            for fname, raw_b in artifact_buffers:
+                ex_b, _ = _read_regular_file_bytes_nofollow(v_fd, fname)
+                if _sha256_bytes(ex_b) != _sha256_bytes(raw_b):
+                    raise RollingVintageError(f"conflicting pre-existing vintage artifact {fname} in {final_vdir}")
         finally:
             os.close(v_fd)
-        if _sha256_bytes(ex_m) != v_man_sha or _sha256_bytes(ex_s) != _sha256_bytes(strat_bytes) or _sha256_bytes(ex_w) != _sha256_bytes(weights_bytes):
-            raise RollingVintageError(f"conflicting pre-existing vintage directory {final_vdir}")
     else:
         tmp_vdir = Path(tempfile.mkdtemp(prefix=f".stage_{vintage_id}_", dir=vintages_dir))
         os.chmod(tmp_vdir, 0o700)
         try:
-            atomic_write_file_bytes(tmp_vdir / strat_fname, strat_bytes, mode=0o444, sync_parent=False)
-            atomic_write_file_bytes(tmp_vdir / weights_fname, weights_bytes, mode=0o444, sync_parent=False)
+            for fname, raw_b in artifact_buffers:
+                atomic_write_file_bytes(tmp_vdir / fname, raw_b, mode=0o444, sync_parent=False)
             atomic_write_file_bytes(tmp_vdir / "vintage.manifest.json", v_man_bytes, mode=0o444, sync_parent=True)
             fsync_dir(tmp_vdir)
             rename_noreplace(tmp_vdir, final_vdir)
@@ -538,7 +776,7 @@ def _stage_immutable_vintage_dir(
                 tmp_vdir.rmdir()
             raise
 
-    # Verify reload & bit-exact (< 1e-11) prediction parity through canonical sota_rolling_runtime loader BEFORE publishing!
+    # Verify reload, bit-exact (< 1e-11) probability parity, and score_row candidate-membership parity BEFORE commit!
     probe_tr = {
         "vintage_id": vintage_id,
         "vintage_content_id": vintage_cid,
@@ -546,14 +784,36 @@ def _stage_immutable_vintage_dir(
         "scheduled_refit_utc": _utc_iso_whole(scheduled_refit_epoch),
         "valid_from_utc": _utc_iso_whole(valid_from_epoch),
         "valid_until_utc": _utc_iso_whole(valid_until_epoch),
-        "platt_coef": float(fit["platt_coef"]),
-        "platt_intercept": float(fit["platt_intercept"]),
+        "platt_coef": platt_coef_opt,
+        "platt_intercept": platt_int_opt,
     }
     reloaded = load_verified_vintage_book(book_vintage_dir, policy=policy, transition_rec=probe_tr, trusted_root=trusted_root)
     got_probs = reloaded.predict_probabilities(X_val_df, decision_epochs=val_epochs)
     max_diff = float(np.max(np.abs(got_probs - expected_val_probs))) if len(got_probs) else 0.0
     if not math.isfinite(max_diff) or max_diff >= 1e-11:
         raise ModelFitFailedError(f"reloaded rolling vintage parity diff {max_diff:.3e} >= 1e-11")
+    conf_thr = float(fit["conf_thr"])
+    for idx_i in range(len(X_val_df)):
+        ep_i = int(val_epochs[idx_i])
+        sc = reloaded.score_row(X_val_df.iloc[idx_i], ep_i)
+        if abs(sc.proba_up_raw - float(got_probs[idx_i])) >= 1e-11:
+            raise ModelFitFailedError(f"score_row parity diff at val row {idx_i}")
+        if (sc.calibrated_win_prob is None) != (policy.selection_mode == "raw_top_cov") and sc.direction in policy.allowed_sides:
+            raise ModelFitFailedError(f"score_row calibrated_win_prob contract violation for selection_mode={policy.selection_mode}")
+        exp_p = float(expected_val_probs[idx_i])
+        exp_dir = "UP" if exp_p > 0.5 else ("DOWN" if exp_p < 0.5 else "FLAT")
+        exp_conf = abs(exp_p - 0.5)
+        if abs(exp_conf - conf_thr) > 1e-10 and abs(exp_p - 0.5) > 1e-10:
+            exp_pass = (exp_dir in policy.allowed_sides) and (exp_conf >= conf_thr)
+            if policy.drop_ny_16h:
+                dt_ny = datetime.fromtimestamp(ep_i, tz=timezone.utc).astimezone(NY_TZ)
+                mod = dt_ny.hour * 60 + dt_ny.minute
+                if 960 <= mod < 995:
+                    exp_pass = False
+            if sc.gate_passed != exp_pass:
+                raise ModelFitFailedError(
+                    f"score_row candidate-membership mismatch at val row {idx_i}: got={sc.gate_passed} exp={exp_pass}"
+                )
     return vintage_id, vintage_cid, v_man_sha
 
 
@@ -605,6 +865,7 @@ def run_rolling_refit(
             max_vintage_age_days=policy.max_vintage_age_days,
             trusted_root=repo_root,
             dir_fd=lock_dir_fd,
+            require_positive_platt_slope=policy.require_positive_platt_slope,
         )
         start_seq = len(transitions)
         start_sha = str(transitions[-1]["transition_sha256"]) if transitions else "GENESIS"
@@ -674,11 +935,10 @@ def run_rolling_refit(
             trusted_root=repo_root,
         )
 
-    # 3. Exact causal settlement (explicit horizon_s=3600, tol_s=60!) & decision-time eligibility (explicit cutoff_utc=sched_ep!)
+    # 3. Exact causal settlement & decision-time eligibility (explicit horizon_s, tol_s, cutoff_utc=sched_ep!)
     fcols = list(policy.feature_cols)
     dec_ts = frame["decision_ts"].to_numpy(dtype=np.int64)
     horizon_s = policy.horizon_minutes * 60
-    assert horizon_s == 3600, f"expected 3600s horizon, got {horizon_s}"
     ret_arr, valid_arr, entry_true, exit_true = settle_with_intervals(
         dec_ts,
         ts_tgt,
@@ -689,7 +949,13 @@ def run_rolling_refit(
     del ts_tgt, px_tgt
     gc.collect()
 
-    elig_idx = build_decision_eligible_indices_60m(frame, fcols, cutoff_utc=sched_ep)
+    elig_idx = _build_decision_eligible_indices(
+        frame,
+        fcols,
+        horizon_minutes=policy.horizon_minutes,
+        settle_tol_s=policy.settle_tol_s,
+        cutoff_utc=sched_ep,
+    )
     X_all = frame[fcols].to_numpy(dtype=np.float32)
     del frame
     gc.collect()
@@ -706,18 +972,38 @@ def run_rolling_refit(
     )
     pool_idx = elig_idx[pool_mask]
 
-    fit = fit_rolling_window_ens5(
-        X_all,
-        dec_ts,
-        entry_true,
-        exit_true,
-        ret_arr,
-        pool_idx,
-        np.empty(0, dtype=np.int64),
-        cov=policy.coverage,
-        gap=policy.block_val_gap_s,
-        return_estimators=True,
-    )
+    if (
+        policy.model_kind == "nystroem-ens"
+        and policy.threshold_mode == "sym"
+        and policy.sample_weighting == "uniform"
+    ):
+        fit = fit_rolling_window_ens5(
+            X_all,
+            dec_ts,
+            entry_true,
+            exit_true,
+            ret_arr,
+            pool_idx,
+            np.empty(0, dtype=np.int64),
+            cov=policy.coverage,
+            gap=policy.block_val_gap_s,
+            return_estimators=True,
+        )
+    else:
+        fit = _fit_rolling_policy_window(
+            X_all,
+            dec_ts,
+            entry_true,
+            exit_true,
+            ret_arr,
+            pool_idx,
+            fcols=fcols,
+            model_kind=policy.model_kind,
+            threshold_mode=policy.threshold_mode,
+            sample_weighting=policy.sample_weighting,
+            cov=policy.coverage,
+            gap=policy.block_val_gap_s,
+        )
     train_window_utc = [_utc_iso_whole(train_lo_ep), _utc_iso_whole(sched_ep)]
     rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
 
@@ -732,7 +1018,7 @@ def run_rolling_refit(
         if pub_ep >= valid_until_ep:
             raise ValueError(f"fit completed past scheduled expiry ({pub_ep} >= {valid_until_ep}); discarding stale fit")
 
-        if not fit.get("platt_ok"):
+        if policy.require_positive_platt_slope and not fit.get("platt_ok"):
             rec = commit_rolling_transition(
                 book_vdir,
                 policy=policy,
@@ -776,6 +1062,7 @@ def run_rolling_refit(
             max_vintage_age_days=policy.max_vintage_age_days,
             trusted_root=repo_root,
             dir_fd=commit_dir_fd,
+            require_positive_platt_slope=policy.require_positive_platt_slope,
         )
         cur_seq = len(cur_transitions)
         cur_sha = str(cur_transitions[-1]["transition_sha256"]) if cur_transitions else "GENESIS"
@@ -819,6 +1106,16 @@ def run_rolling_refit(
         commit_now_ep = int(time.time()) if now_epoch is None else int(now_epoch)
         if commit_now_ep >= valid_until_ep:
             raise ValueError(f"fit crossed scheduled expiry during staging ({commit_now_ep} >= {valid_until_ep}); discarding stale fit")
+        raw_pc = fit.get("platt_coef")
+        raw_pi = fit.get("platt_intercept")
+        has_platt = (
+            raw_pc is not None
+            and raw_pi is not None
+            and math.isfinite(float(raw_pc))
+            and math.isfinite(float(raw_pi))
+        )
+        platt_coef_val = float(raw_pc) if has_platt else None
+        platt_int_val = float(raw_pi) if has_platt else None
         rec = commit_rolling_transition(
             book_vdir,
             policy=policy,
@@ -832,8 +1129,8 @@ def run_rolling_refit(
             valid_from_epoch=eff_valid_from,
             valid_until_epoch=valid_until_ep,
             train_window_utc=train_window_utc,
-            platt_coef=float(fit["platt_coef"]),
-            platt_intercept=float(fit["platt_intercept"]),
+            platt_coef=platt_coef_val,
+            platt_intercept=platt_int_val,
             trusted_root=repo_root,
             expected_prev_seq=start_seq,
             expected_prev_sha=start_sha,
@@ -854,8 +1151,8 @@ def run_rolling_refit(
         "valid_until_utc": rec["valid_until_utc"],
         "next_refit_utc": rec["next_refit_utc"],
         "conf_thr": float(fit["conf_thr"]),
-        "platt_coef": float(fit["platt_coef"]),
-        "platt_intercept": float(fit["platt_intercept"]),
+        "platt_coef": platt_coef_val,
+        "platt_intercept": platt_int_val,
         "n_fit": int(fit["n_fit"]),
         "n_val": int(fit["n_val"]),
         "archive_audit": audit_by_pair,
@@ -865,8 +1162,13 @@ def run_rolling_refit(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Strictly offline causal 14-day trailing-120-day rolling refitter")
-    ap.add_argument("--book-id", default=DEFAULT_BOOK_ID)
+    ap = argparse.ArgumentParser(description="Strictly offline causal 14-day rolling refitter")
+    ap.add_argument(
+        "--book-id",
+        action="append",
+        dest="book_ids",
+        help=f"Rolling book ID to refit (repeatable for sequential multi-book runs; defaults to {DEFAULT_BOOK_ID})",
+    )
     ap.add_argument("--archive-dir", default=str(REPO_ROOT / DEFAULT_ARCHIVE_DIR_REL))
     ap.add_argument("--vintage-root", default=str(REPO_ROOT / DEFAULT_ROLLING_VINTAGE_DIR_REL))
     ap.add_argument("--if-due", action="store_true", help="Skip cleanly when the current 14-day scheduled block is already published")
@@ -875,56 +1177,124 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--revoke-reason", default="", help="Immediately publish durable status='revoked' transition for this book")
     args = ap.parse_args(argv)
 
-    try:
-        if args.revoke_reason:
-            policy = load_rolling_policy(args.book_id, repo_root=REPO_ROOT, allow_demo_canary=True)
-            vroot_p = _resolve_confined_operational_dir(
-                args.vintage_root, repo_root=REPO_ROOT, allowed_parent_rel=Path("deriv_data"), label="--vintage-root"
-            )
-            book_vdir = _ensure_dir_nofollow(vroot_p / policy.book_id, mode=0o700, trusted_root=REPO_ROOT)
-            with acquire_rolling_transition_lock(book_vdir, exclusive=True, nonblocking=False, trusted_root=REPO_ROOT) as rev_dir_fd:
-                now_ep = int(time.time())
-                sched_ep, next_ep = compute_scheduled_refit_epoch(
-                    now_ep, origin_epoch=policy.cadence_origin_utc_epoch, cadence_days=policy.refit_cadence_days
-                )
-                rec = commit_rolling_transition(
-                    book_vdir,
-                    policy=policy,
-                    status="revoked",
-                    published_epoch=now_ep,
-                    scheduled_refit_epoch=sched_ep,
-                    next_refit_epoch=next_ep,
-                    reason=str(args.revoke_reason).strip(),
-                    trusted_root=REPO_ROOT,
-                    already_locked=True,
-                    dir_fd=rev_dir_fd,
-                )
-            print(json.dumps({"status": "revoked", "seq": rec["seq"], "transition_sha256": rec["transition_sha256"], "reason": rec["reason"]}, indent=2, sort_keys=True))
-            return 0
-
-        out = run_rolling_refit(
-            book_id=args.book_id,
-            repo_root=REPO_ROOT,
-            archive_dir=Path(args.archive_dir),
-            vintage_root=Path(args.vintage_root),
-            if_due=bool(args.if_due),
-            force=bool(args.force),
-            resume_after_revoke=bool(args.resume_after_revoke),
+    book_ids = list(args.book_ids) if args.book_ids else [DEFAULT_BOOK_ID]
+    if len(set(book_ids)) != len(book_ids):
+        print(
+            json.dumps({"status": "invalid_config_or_policy", "error": f"duplicate --book-id in {book_ids!r}"}, indent=2, sort_keys=True),
+            file=sys.stderr,
         )
-        print(json.dumps(out, indent=2, sort_keys=True))
-        return 0
-    except ArchiveLockBusyError as exc:
-        print(json.dumps({"status": "archive_lock_busy", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
-        return 75
-    except ArchiveIncompleteError as exc:
-        print(json.dumps({"status": "archive_incomplete_or_invalid", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
-        return 4
-    except ModelFitFailedError as exc:
-        print(json.dumps({"status": "model_fit_failed", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
-        return 5
-    except (ValueError, RollingVintageError) as exc:
-        print(json.dumps({"status": "invalid_config_or_policy", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
         return 2
+
+    if (args.revoke_reason or args.resume_after_revoke) and len(book_ids) != 1:
+        print(
+            json.dumps(
+                {"status": "invalid_config_or_policy", "error": "--revoke-reason and --resume-after-revoke require exactly one --book-id"},
+                indent=2,
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    if len(book_ids) == 1:
+        bid = book_ids[0]
+        try:
+            if args.revoke_reason:
+                policy = load_rolling_policy(bid, repo_root=REPO_ROOT, allow_demo_canary=True)
+                vroot_p = _resolve_confined_operational_dir(
+                    args.vintage_root, repo_root=REPO_ROOT, allowed_parent_rel=Path("deriv_data"), label="--vintage-root"
+                )
+                book_vdir = _ensure_dir_nofollow(vroot_p / policy.book_id, mode=0o700, trusted_root=REPO_ROOT)
+                with acquire_rolling_transition_lock(book_vdir, exclusive=True, nonblocking=False, trusted_root=REPO_ROOT) as rev_dir_fd:
+                    now_ep = int(time.time())
+                    sched_ep, next_ep = compute_scheduled_refit_epoch(
+                        now_ep, origin_epoch=policy.cadence_origin_utc_epoch, cadence_days=policy.refit_cadence_days
+                    )
+                    rec = commit_rolling_transition(
+                        book_vdir,
+                        policy=policy,
+                        status="revoked",
+                        published_epoch=now_ep,
+                        scheduled_refit_epoch=sched_ep,
+                        next_refit_epoch=next_ep,
+                        reason=str(args.revoke_reason).strip(),
+                        trusted_root=REPO_ROOT,
+                        already_locked=True,
+                        dir_fd=rev_dir_fd,
+                    )
+                print(json.dumps({"status": "revoked", "seq": rec["seq"], "transition_sha256": rec["transition_sha256"], "reason": rec["reason"]}, indent=2, sort_keys=True))
+                return 0
+
+            out = run_rolling_refit(
+                book_id=bid,
+                repo_root=REPO_ROOT,
+                archive_dir=Path(args.archive_dir),
+                vintage_root=Path(args.vintage_root),
+                if_due=bool(args.if_due),
+                force=bool(args.force),
+                resume_after_revoke=bool(args.resume_after_revoke),
+            )
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+        except ArchiveLockBusyError as exc:
+            print(json.dumps({"status": "archive_lock_busy", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
+            return 75
+        except ArchiveIncompleteError as exc:
+            print(json.dumps({"status": "archive_incomplete_or_invalid", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
+            return 4
+        except ModelFitFailedError as exc:
+            print(json.dumps({"status": "model_fit_failed", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
+            return 5
+        except (ValueError, RollingVintageError) as exc:
+            print(json.dumps({"status": "invalid_config_or_policy", "error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr)
+            return 2
+
+    # Sequential multi-book refit: isolate independent book failures so ready books publish while others await archive.
+    results: list[dict[str, Any]] = []
+    worst_rc = 0
+    for bid in book_ids:
+        try:
+            out = run_rolling_refit(
+                book_id=bid,
+                repo_root=REPO_ROOT,
+                archive_dir=Path(args.archive_dir),
+                vintage_root=Path(args.vintage_root),
+                if_due=bool(args.if_due),
+                force=bool(args.force),
+                resume_after_revoke=False,
+            )
+            results.append(out)
+        except ArchiveLockBusyError as exc:
+            print(
+                json.dumps(
+                    {"status": "archive_lock_busy", "book_id": bid, "error": str(exc), "completed_books": results},
+                    indent=2,
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 75
+        except ArchiveIncompleteError as exc:
+            results.append({"book_id": bid, "status": "archive_incomplete_or_invalid", "error": str(exc)})
+            if worst_rc == 0:
+                worst_rc = 4
+        except ModelFitFailedError as exc:
+            results.append({"book_id": bid, "status": "model_fit_failed", "error": str(exc)})
+            if worst_rc in (0, 4):
+                worst_rc = 5
+        except (ValueError, RollingVintageError) as exc:
+            results.append({"book_id": bid, "status": "invalid_config_or_policy", "error": str(exc)})
+            worst_rc = 2
+        except OSError as exc:
+            results.append({"book_id": bid, "status": "book_io_error", "error": str(exc)})
+            if worst_rc in (0, 4):
+                worst_rc = 5
+        finally:
+            gc.collect()
+
+    summary = {"status": "ok" if worst_rc == 0 else "partial_or_failed", "books": results}
+    print(json.dumps(summary, indent=2, sort_keys=True), file=(sys.stdout if worst_rc == 0 else sys.stderr))
+    return worst_rc
 
 
 if __name__ == "__main__":

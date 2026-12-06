@@ -1,0 +1,136 @@
+{
+  "allowed_sides": [
+    "UP"
+  ],
+  "artifacts": [
+    {
+      "bytes": 897606,
+      "file": "USDJPY.sota_absstack15_m90_up.v1_lgb_s0.txt",
+      "sha256": "349a032d716f8a4ccad89391652ac91ce1b188ce91b4aa5b5024aca732511931"
+    },
+    {
+      "bytes": 1883,
+      "file": "USDJPY.sota_absstack15_m90_up.v1_strategy.json",
+      "sha256": "ac1d9bcc09f4217edad84e5729e1d5554f77d6a85ecf9648939f56d574bb23d3"
+    },
+    {
+      "bytes": 32024383,
+      "file": "USDJPY.sota_absstack15_m90_up.v1_weights.npz",
+      "sha256": "c59f4a514da9e149be128e6d49420a976de71968ae94d1233147520a85a6d244"
+    }
+  ],
+  "content_id": "dfd10ee73aafabdf",
+  "created_utc": "2026-12-06T03:36:42Z",
+  "env": {
+    "libs": {
+      "lightgbm": "4.6.0",
+      "numpy": "2.4.6",
+      "pandas": "3.0.3",
+      "pyarrow": "24.0.0",
+      "scikit-learn": "1.8.0",
+      "scipy": "1.17.1"
+    },
+    "python": "/home/sean/binary-algo-venv/bin/python",
+    "python_version": "3.12.3"
+  },
+  "evidence_binding": {
+    "dev_dataset_parquet_sha256": "9d9072fbafd8b58937db4d3a1a24a200f092a3e6c55367f65f2a814ac0ae141f",
+    "dossier_path": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+    "dossier_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+    "usdjpy_dev_ticks_sha256": "4f434cfd799e237647776b7f3e3e14b04be305594bd55bf37344321be9185c4a"
+  },
+  "gate_certificates": {
+    "G1_cpcv": {
+      "disjoint_seeds_p10_wr": 0.648901,
+      "disjoint_seeds_paths_clear": 15,
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+      "evidence_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+      "forward_folds_clear": "4/4",
+      "forward_mean_ev": 0.282992,
+      "frozen_2025_to_2026_n": 74,
+      "frozen_2025_to_2026_wr": 0.621622,
+      "mean_wr": 0.687665,
+      "moved_up_rate": 0.563989,
+      "p10_wr": 0.62203,
+      "passed": true,
+      "paths_clear": 15,
+      "paths_counted": 15,
+      "tie_rate": 0.004051,
+      "validity_note": "Owner Decision 1 drift amendment + Owner Decision 17 (2026-12-05) (Demo-only) satisfied via 15/15 CPCV + disjoint seeds + G2 placebo + G4 rank 17/17 + frozen 2025->2026 OOS"
+    },
+    "G2_placebo": {
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+      "evidence_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+      "mean_excess_hour_vol": 0.10475,
+      "passed": true,
+      "paths_positive": 15,
+      "verdict": "SKILL BEYOND DRIFT TIMING"
+    },
+    "G3_entry_delay": {
+      "d29_p10_wr": 0.635175,
+      "d4_p10_wr": 0.630728,
+      "d4_paths_clear": 15,
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+      "evidence_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+      "passed": true,
+      "verdict_delay": "OPERATIONALLY ROBUST",
+      "verdict_staleness": "NOT A STALE-FEED ARTIFACT"
+    },
+    "G4_sign_null": {
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+      "evidence_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+      "null_max_p10": 0.546011,
+      "null_passes": 1,
+      "passed": true,
+      "real_p10_rank": "17/17",
+      "verdict": "SIGNIFICANT vs sign-null replay"
+    },
+    "G5_payout": {
+      "annual_floor_log_growth_p10": 0.840727,
+      "classification": "fixed_ratio_dev_sensitivity_only_not_decision5",
+      "decision5_per_trade_90m_payout_reading": "unavailable",
+      "dev_ref_payout_ratio": 1.82,
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_absstack15_m90_up_v1_result.json",
+      "evidence_sha256": "e30b8df4eb600ebcc6f1ee6032033c706eafabe9cb97336c6de50d4ea4a566e3",
+      "mean_ev": 0.237796,
+      "mean_ev_at_182": 0.25155,
+      "p10_ev": 0.119654,
+      "p10_ev_at_182": 0.132095,
+      "passed": true,
+      "paths_counted": 15,
+      "paths_ev_positive": 15,
+      "quoted_payout_ratio": 1.8,
+      "verdict": "FIXED_RATIO_SENSITIVITY_PASS"
+    },
+    "G6_holdout_or_prospective": {
+      "live_real_money_eligible": false,
+      "mode": "prospective_demo_venue_settled",
+      "passed": false,
+      "reason": "Sealed >= 2026-08-01 holdout preserved untouched; Demo-only under Owner Decision 17; requires >=50 prospective Demo VENUE_SETTLED trades with EV CI95_lo > 0 via scripts/deriv_live_pnl_ledger.py."
+    }
+  },
+  "horizon_minutes": 90,
+  "id": "USDJPY.sota_absstack15_m90_up.v1",
+  "lifecycle_status": "demo_venue_settled_canary",
+  "metrics": {
+    "annual_floor_log_growth_p10": 0.8407,
+    "cpcv_mean_ev": 0.2378,
+    "cpcv_mean_wr": 0.6877,
+    "cpcv_p10_ev": 0.1197,
+    "cpcv_p10_ev_at_182": 0.1321,
+    "cpcv_p10_wr": 0.622,
+    "cpcv_paths_clear": "15/15",
+    "decision5_per_trade_90m_payout_reading": "unavailable",
+    "est_trades_per_year": 175
+  },
+  "model_kind": "nystroem-lgb-stack",
+  "pair": "USDJPY",
+  "schema": "sota-book-manifest/v1",
+  "settlement_substrate": "deriv_1s_ticks",
+  "source": {
+    "git_sha": "099d5c566b764a87c03bd9fdecff560a3c7a4fa0",
+    "script": "scripts/build_sota_option1_books.py",
+    "source_sha256": "25c869bc9781621497fcab096cc163bd1cbc21b8e8c2c1d80b6fe3f02bcd9e1c"
+  },
+  "summary": "[USDJPY\u00b790m\u00b7UP] SOTA nystroem-lgb-stack (50/50 15-seed |ret|-weighted RBF Nystroem + unweighted LightGBM) on 66 native 1s-tick features (cov=0.06, qmode=sym, floor=1.80, Demo-only under Owner Decision 17 (2026-12-05)). Passed G1 (15/15, p10=0.6220, mean=0.6877, moved_up=0.5640, fwd=4/4, frozen26=0.6216 n=74), disjoint seeds (p10=0.6489), G2 (+0.1047, 15/15), G3 (+4s p10=0.6307, +29s p10=0.6352), G4 (rank 17/17, null_passes=1/16), and G5 (R=1.80 p10_ev=+0.1197, R=1.82 p10_ev=+0.1321)."
+}

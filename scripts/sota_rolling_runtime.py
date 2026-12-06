@@ -34,13 +34,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+import lightgbm as lgb
 import numpy as np
 
-from deriv_runtime_core_v2 import SUPPORTED_CONTRACT_FAMILIES, SUPPORTED_HORIZONS_MINUTES
+from deriv_dataset import PAIRS as MAJOR_PAIRS
+from deriv_runtime_core_v2 import SUPPORTED_CONTRACT_FAMILIES
 from sota_book_freeze import atomic_write_file_bytes, fsync_dir
 from sota_book_runtime import (
     REPO_ROOT,
     SOTA_MANIFEST_SCHEMA,
+    SOTA_SUPPORTED_HORIZONS_MINUTES,
+    VALID_SELECTION_MODES,
     LoadedSotaBook,
     SotaBookError,
     _check_book_id,
@@ -57,6 +61,9 @@ SOTA_ROLLING_VINTAGE_MANIFEST_SCHEMA = "sota-rolling-vintage-manifest/v1"
 SOTA_ROLLING_TRANSITION_SCHEMA = "sota-rolling-transition/v1"
 ROLLING_BOOK_MODE = "rolling_refit"
 DEMO_ROLLING_LIFECYCLE = "demo_rolling_refit_canary"
+VALID_ROLLING_MODEL_KINDS = frozenset({"nystroem-ens", "nystroem-lgb-stack"})
+VALID_THRESHOLD_MODES = frozenset({"sym", "sidecal"})
+VALID_SAMPLE_WEIGHTINGS = frozenset({"uniform", "absret"})
 REQUIRED_ROLLING_DEV_GATES: tuple[str, ...] = (
     "G1_rolling_oos",
     "G2_placebo",
@@ -452,6 +459,9 @@ class RollingSotaPolicy:
     protocol_amendment: str
     manifest: dict[str, Any]
     policy_dict: dict[str, Any]
+    threshold_mode: str = "sym"
+    sample_weighting: str = "uniform"
+    selection_mode: str = "platt_ev"
 
 
 def load_rolling_policy(
@@ -510,20 +520,40 @@ def load_rolling_policy(
     if str(pol.get("pair") or "").upper() != pair:
         raise RollingVintageError(f"{book_id}: policy pair mismatch")
     hm = _strict_int(manifest.get("horizon_minutes"))
-    if hm is None or hm not in SUPPORTED_HORIZONS_MINUTES or _strict_int(pol.get("horizon_minutes")) != hm:
+    if hm is None or hm not in SOTA_SUPPORTED_HORIZONS_MINUTES or _strict_int(pol.get("horizon_minutes")) != hm:
         raise RollingVintageError(f"{book_id}: unsupported or mismatched horizon_minutes")
     family = str(pol.get("contract_family") or "")
     if family not in SUPPORTED_CONTRACT_FAMILIES or family != "risefall":
         raise RollingVintageError(f"{book_id}: rolling policy currently supports risefall only, got {family!r}")
     model_kind = str(manifest.get("model_kind") or "")
-    if model_kind != "nystroem-ens" or pol.get("model_kind") != model_kind:
-        raise RollingVintageError(f"{book_id}: rolling policy supports nystroem-ens only, got {model_kind!r}")
+    if model_kind not in VALID_ROLLING_MODEL_KINDS or pol.get("model_kind") != model_kind:
+        raise RollingVintageError(f"{book_id}: unsupported rolling model_kind {model_kind!r}")
     allowed_sides = tuple(str(s).upper() for s in (pol.get("allowed_sides") or []))
     if allowed_sides != ("UP",) or tuple(str(s).upper() for s in (manifest.get("allowed_sides") or [])) != allowed_sides:
         raise RollingVintageError(f"{book_id}: rolling policy requires allowed_sides=['UP']")
     fcols = tuple(str(c) for c in (pol.get("feature_cols") or []))
-    if len(fcols) != 66 or len(set(fcols)) != 66:
-        raise RollingVintageError(f"{book_id}: rolling policy requires exact 66 unique core66 feature_cols")
+    expected_n_features = 66 if pair in MAJOR_PAIRS else 70
+    if len(fcols) != expected_n_features or len(set(fcols)) != expected_n_features:
+        raise RollingVintageError(
+            f"{book_id}: rolling policy requires exact {expected_n_features} unique feature_cols for {pair}"
+        )
+
+    threshold_mode = str(pol.get("threshold_mode", "sym"))
+    if threshold_mode not in VALID_THRESHOLD_MODES:
+        raise RollingVintageError(f"{book_id}: unsupported threshold_mode {threshold_mode!r}")
+    sample_weighting = str(pol.get("sample_weighting", "uniform"))
+    if sample_weighting not in VALID_SAMPLE_WEIGHTINGS:
+        raise RollingVintageError(f"{book_id}: unsupported sample_weighting {sample_weighting!r}")
+    selection_mode = str(pol.get("selection_mode", "platt_ev"))
+    if selection_mode not in VALID_SELECTION_MODES:
+        raise RollingVintageError(f"{book_id}: unsupported selection_mode {selection_mode!r}")
+    req_pos_platt = selection_mode == "platt_ev"
+    if "require_positive_platt_slope" in pol:
+        if type(pol.get("require_positive_platt_slope")) is not bool or pol.get("require_positive_platt_slope") is not req_pos_platt:
+            raise RollingVintageError(
+                f"{book_id}: require_positive_platt_slope={pol.get('require_positive_platt_slope')!r} "
+                f"contradicts selection_mode={selection_mode!r}"
+            )
 
     floors_raw = pol.get("rolling_oos_p10_floors")
     if not isinstance(floors_raw, dict) or "UP" not in floors_raw:
@@ -553,7 +583,6 @@ def load_rolling_policy(
         or origin_ep is None or origin_ep <= 0
         or val_gap is None or val_gap != hm * 60
         or tol_s is None or tol_s <= 0
-        or pol.get("require_positive_platt_slope") is not True
     ):
         raise RollingVintageError(f"{book_id}: invalid rolling policy numeric bounds or invariants")
 
@@ -574,7 +603,7 @@ def load_rolling_policy(
         cadence_origin_utc_epoch=origin_ep,
         block_val_gap_s=val_gap,
         settle_tol_s=tol_s,
-        require_positive_platt_slope=True,
+        require_positive_platt_slope=req_pos_platt,
         drop_ny_16h=bool(pol.get("drop_ny_16h", False)),
         min_payout_ratio=min_pay,
         payout_edge_margin=ev_margin,
@@ -583,6 +612,9 @@ def load_rolling_policy(
         protocol_amendment=str(manifest["protocol_amendment"]),
         manifest=manifest,
         policy_dict=pol,
+        threshold_mode=threshold_mode,
+        sample_weighting=sample_weighting,
+        selection_mode=selection_mode,
     )
 
 
@@ -600,6 +632,7 @@ def validate_transition_record(
     expected_prev_sha: str,
     min_published_epoch: int,
     max_vintage_age_days: int,
+    require_positive_platt_slope: bool = True,
 ) -> dict[str, Any]:
     if not isinstance(rec, dict):
         raise RollingVintageError("transition record must be a JSON object")
@@ -642,8 +675,10 @@ def validate_transition_record(
         vmsha = rec.get("vintage_manifest_sha256")
         vf = _strict_int(rec.get("valid_from_epoch"))
         vu = _strict_int(rec.get("valid_until_epoch"))
-        p_coef = _strict_float(rec.get("platt_coef"))
-        p_int = _strict_float(rec.get("platt_intercept"))
+        raw_p_coef = rec.get("platt_coef")
+        raw_p_int = rec.get("platt_intercept")
+        p_coef = _strict_float(raw_p_coef)
+        p_int = _strict_float(raw_p_int)
         if (
             type(vid) is not str or not _VINTAGE_ID_RE.fullmatch(vid)
             or type(vcid) is not str or not _HEX16_RE.fullmatch(vcid)
@@ -655,8 +690,14 @@ def validate_transition_record(
             raise RollingVintageError(f"invalid active validity window at seq={seq}")
         if rec.get("valid_from_utc") != _utc_iso_whole(vf) or rec.get("valid_until_utc") != _utc_iso_whole(vu):
             raise RollingVintageError(f"valid_from_utc/valid_until_utc mismatch at seq={seq}")
-        if p_coef is None or p_coef <= 0.0 or p_int is None:
-            raise RollingVintageError(f"active transition requires positive platt_coef at seq={seq}")
+        if require_positive_platt_slope:
+            if p_coef is None or p_coef <= 0.0 or p_int is None:
+                raise RollingVintageError(f"active transition requires positive platt_coef at seq={seq}")
+        else:
+            if (raw_p_coef is None) != (raw_p_int is None):
+                raise RollingVintageError(f"active transition platt_coef/platt_intercept must both be null or both finite at seq={seq}")
+            if raw_p_coef is not None and (p_coef is None or p_int is None):
+                raise RollingVintageError(f"active transition invalid diagnostic platt values at seq={seq}")
     else:
         if status == "abstained" and pub_ep < sched_ep:
             raise RollingVintageError(f"abstained transition published_epoch precedes scheduled_refit_epoch at seq={seq}")
@@ -675,6 +716,7 @@ def load_verified_transitions(
     max_vintage_age_days: int,
     trusted_root: Path | None = None,
     dir_fd: int | None = None,
+    require_positive_platt_slope: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Read and hash-chain-verify transitions.jsonl, writer_watermark.json & state.json via single-read O_NOFOLLOW."""
     owns_fd = dir_fd is None
@@ -716,9 +758,7 @@ def load_verified_transitions(
 
     lines = [ln for ln in j_bytes.splitlines() if ln.strip()]
     if not lines:
-        if has_state or has_writer_wm:
-            raise RollingVintageError("empty transitions.jsonl with present state.json/writer_watermark.json")
-        return [], None
+        raise RollingVintageError("empty transitions.jsonl")
 
     transitions: list[dict[str, Any]] = []
     prev_sha = "GENESIS"
@@ -732,6 +772,7 @@ def load_verified_transitions(
             expected_prev_sha=prev_sha,
             min_published_epoch=min_pub,
             max_vintage_age_days=max_vintage_age_days,
+            require_positive_platt_slope=require_positive_platt_slope,
         )
         transitions.append(rec)
         prev_sha = str(rec["transition_sha256"])
@@ -819,6 +860,7 @@ def repair_state_mirror_from_journal(
     max_vintage_age_days: int,
     trusted_root: Path | None = None,
     dir_fd: int | None = None,
+    require_positive_platt_slope: bool = True,
 ) -> list[dict[str, Any]]:
     """Under LOCK_EX on .transition.flock, verify transitions.jsonl and repair ONLY a missing or strict-prefix state.json.
 
@@ -841,6 +883,7 @@ def repair_state_mirror_from_journal(
             max_vintage_age_days=max_vintage_age_days,
             trusted_root=trusted_root,
             dir_fd=active_fd,
+            require_positive_platt_slope=require_positive_platt_slope,
         )
         if not transitions:
             return transitions
@@ -924,6 +967,7 @@ def commit_rolling_transition(
                 max_vintage_age_days=policy.max_vintage_age_days,
                 trusted_root=trusted_root,
                 dir_fd=active_fd,
+                require_positive_platt_slope=policy.require_positive_platt_slope,
             )
             prev_seq = len(transitions)
             prev_sha = str(transitions[-1]["transition_sha256"]) if transitions else "GENESIS"
@@ -983,6 +1027,7 @@ def commit_rolling_transition(
                 expected_prev_sha=prev_sha,
                 min_published_epoch=min_pub,
                 max_vintage_age_days=policy.max_vintage_age_days,
+                require_positive_platt_slope=policy.require_positive_platt_slope,
             )
             line_bytes = _canonical_json_bytes(rec) + b"\n"
             full_journal_bytes = b"".join(_canonical_json_bytes(t) + b"\n" for t in transitions) + line_bytes
@@ -1130,9 +1175,20 @@ def load_verified_vintage_book(
         ):
             raise RollingVintageError(f"{vid}: vintage manifest identity mismatch vs policy/transition")
 
+        strat_name = f"{policy.book_id}_strategy.json"
+        weights_name = f"{policy.book_id}_weights.npz"
+        lgb_name = f"{policy.book_id}_lgb_s0.txt"
+        expected_files = (
+            {strat_name, weights_name, lgb_name}
+            if policy.model_kind == "nystroem-lgb-stack"
+            else {strat_name, weights_name}
+        )
+
         arts = v_man.get("artifacts")
-        if not isinstance(arts, list) or len(arts) != 2:
-            raise RollingVintageError(f"{vid}: vintage manifest must list exact 2 artifacts")
+        if not isinstance(arts, list) or len(arts) != len(expected_files):
+            raise RollingVintageError(
+                f"{vid}: vintage manifest must list exact {len(expected_files)} artifacts for {policy.model_kind}"
+            )
         art_map: dict[str, bytes] = {}
         for art in arts:
             fname = str(art.get("file") or "")
@@ -1143,9 +1199,7 @@ def load_verified_vintage_book(
     finally:
         os.close(v_fd)
 
-    strat_name = f"{policy.book_id}_strategy.json"
-    weights_name = f"{policy.book_id}_weights.npz"
-    if set(art_map.keys()) != {strat_name, weights_name}:
+    if set(art_map.keys()) != expected_files:
         raise RollingVintageError(f"{vid}: unexpected vintage artifact names {sorted(art_map.keys())}")
     got_cid = compute_sota_content_id_from_buffers([(k, v) for k, v in art_map.items()])
     if got_cid != want_cid:
@@ -1164,6 +1218,10 @@ def load_verified_vintage_book(
         or _strict_int(strat.get("horizon_minutes")) != policy.horizon_minutes
         or tuple(str(s).upper() for s in (strat.get("allowed_sides") or [])) != policy.allowed_sides
         or str(strat.get("contract_family") or "") != policy.contract_family
+        or str(strat.get("model_kind") or "") != policy.model_kind
+        or str(strat.get("threshold_mode", "sym")) != policy.threshold_mode
+        or str(strat.get("sample_weighting", "uniform")) != policy.sample_weighting
+        or str(strat.get("selection_mode", "platt_ev")) != policy.selection_mode
         or tuple(str(c) for c in (strat.get("feature_cols") or [])) != policy.feature_cols
         or bool(strat.get("drop_ny_16h", False)) != policy.drop_ny_16h
         or "refit_cpcv_p10_floors" in strat
@@ -1188,15 +1246,48 @@ def load_verified_vintage_book(
     up_cal = platt_cal.get("UP") if isinstance(platt_cal, dict) else None
     p_coef = _strict_float(up_cal.get("coef")) if isinstance(up_cal, dict) else None
     p_int = _strict_float(up_cal.get("intercept")) if isinstance(up_cal, dict) else None
-    if p_coef is None or p_coef <= 0.0 or p_int is None:
-        raise RollingVintageError(f"{vid}: vintage platt_calibration['UP'] missing or non-positive")
-    if not math.isclose(p_coef, float(transition_rec["platt_coef"]), rel_tol=1e-9, abs_tol=1e-9):
-        raise RollingVintageError(f"{vid}: vintage platt_coef disagrees with transition record")
+    loaded_platt_cal: dict[str, dict[str, float]] = {}
+    if policy.require_positive_platt_slope:
+        if p_coef is None or p_coef <= 0.0 or p_int is None:
+            raise RollingVintageError(f"{vid}: vintage platt_calibration['UP'] missing or non-positive")
+        tr_pc = _strict_float(transition_rec.get("platt_coef"))
+        if tr_pc is None or not math.isclose(p_coef, tr_pc, rel_tol=1e-9, abs_tol=1e-9):
+            raise RollingVintageError(f"{vid}: vintage platt_coef disagrees with transition record")
+        loaded_platt_cal = {"UP": {"coef": p_coef, "intercept": p_int}}
+    else:
+        tr_raw_pc = transition_rec.get("platt_coef")
+        tr_raw_pi = transition_rec.get("platt_intercept")
+        if up_cal is None:
+            if tr_raw_pc is not None or tr_raw_pi is not None:
+                raise RollingVintageError(f"{vid}: vintage missing diagnostic platt_calibration['UP'] present in transition")
+            loaded_platt_cal = {}
+        else:
+            tr_pc = _strict_float(tr_raw_pc)
+            tr_pi = _strict_float(tr_raw_pi)
+            if p_coef is None or p_int is None or tr_pc is None or tr_pi is None:
+                raise RollingVintageError(f"{vid}: invalid diagnostic platt_calibration['UP'] in raw_top_cov vintage")
+            if not math.isclose(p_coef, tr_pc, rel_tol=1e-9, abs_tol=1e-9) or not math.isclose(p_int, tr_pi, rel_tol=1e-9, abs_tol=1e-9):
+                raise RollingVintageError(f"{vid}: vintage diagnostic platt values disagree with transition record")
+            loaded_platt_cal = {"UP": {"coef": p_coef, "intercept": p_int}}
 
-    # Parse weights strictly from the SAME authenticated in-memory bytes (zero re-open TOCTOU!)
+    # Parse weights & optional LightGBM booster strictly from the SAME authenticated in-memory bytes (zero re-open TOCTOU!)
     with np.load(io.BytesIO(art_map[weights_name]), allow_pickle=False) as z:
         weights_npz = {k: z[k].copy() for k in z.files}
     _validate_weights_npz(policy.book_id, policy.model_kind, weights_npz, len(policy.feature_cols))
+
+    boosters: list[lgb.Booster] | None = None
+    if policy.model_kind == "nystroem-lgb-stack":
+        try:
+            booster = lgb.Booster(model_str=art_map[lgb_name].decode("utf-8"))
+        except Exception as exc:
+            raise RollingVintageError(f"{vid}: failed loading LightGBM booster from authenticated bytes: {exc}") from exc
+        if int(booster.num_feature()) != len(policy.feature_cols):
+            raise RollingVintageError(
+                f"{vid}: LightGBM num_feature {booster.num_feature()} != {len(policy.feature_cols)}"
+            )
+        if list(booster.feature_name()) != list(policy.feature_cols):
+            raise RollingVintageError(f"{vid}: LightGBM feature_name mismatch vs policy.feature_cols")
+        boosters = [booster]
 
     return LoadedSotaBook(
         book_id=policy.book_id,
@@ -1214,11 +1305,12 @@ def load_verified_vintage_book(
         payout_edge_margin=policy.payout_edge_margin,
         min_payout_ratio=policy.min_payout_ratio,
         drop_ny_16h=policy.drop_ny_16h,
-        platt_calibration={"UP": {"coef": p_coef, "intercept": p_int}},
+        platt_calibration=loaded_platt_cal,
         content_id=want_cid,
         manifest=v_man,
         weights_npz=weights_npz,
-        boosters=None,
+        boosters=boosters,
+        selection_mode=policy.selection_mode,
     )
 
 
@@ -1351,6 +1443,10 @@ class RollingSotaBookHandle:
     def barrier_rel_half_width(self) -> float | None:
         return None
 
+    @property
+    def selection_mode(self) -> str:
+        return self.policy.selection_mode
+
     def side_floor(self, side: str) -> float:
         s = side.upper()
         if s not in self.allowed_sides or s not in self.policy.rolling_oos_p10_floors:
@@ -1395,6 +1491,7 @@ class RollingSotaBookHandle:
                 expected_policy_cid=self.policy.content_id,
                 max_vintage_age_days=self.policy.max_vintage_age_days,
                 trusted_root=self.trusted_root,
+                require_positive_platt_slope=self.policy.require_positive_platt_slope,
             )
             self._check_mem_watermark(transitions, ep)
             verify_and_update_rolling_watermark(
@@ -1508,6 +1605,7 @@ class RollingSotaBookHandle:
             max_vintage_age_days=self.policy.max_vintage_age_days,
             trusted_root=self.trusted_root,
             dir_fd=self._locked_dir_fd,
+            require_positive_platt_slope=self.policy.require_positive_platt_slope,
         )
         self._check_mem_watermark(transitions, ep_int)
         verify_and_update_rolling_watermark(

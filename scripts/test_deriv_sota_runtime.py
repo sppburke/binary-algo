@@ -5674,7 +5674,14 @@ def test_rolling_policy_index_journal_and_watermark() -> None:
     # 1. Static loader remains completely isolated from SOTA_ROLLING_INDEX.json
     static_books = load_enabled_sota_books(repo_root=repo_real, account_mode="demo")
     static_ids = {b.book_id for b in static_books}
-    assert bid not in static_ids and "AUDNZD.sota_ens30_m15_up.v1" in static_ids and "AUDNZD.sota_stack30_m30_up.v1" in static_ids and len(static_books) == 7
+    assert (
+        bid not in static_ids
+        and "AUDNZD.sota_ens30_m15_up.v1" in static_ids
+        and "AUDNZD.sota_stack30_m30_up.v1" in static_ids
+        and "USDJPY.sota_absstack15_m45_up.v1" in static_ids
+        and "USDJPY.sota_absstack15_m90_up.v1" in static_ids
+        and len(static_books) == 9
+    )
 
     # 2. Tracked rolling policy loads in demo, unconditionally refused in live
     r_idx = _srr.load_rolling_index(repo_root=repo_real)
@@ -21377,6 +21384,801 @@ def test_demo_transient_disconnect_auto_recovery() -> None:
         assert any(e.get("event") == "book_scored" and e.get("book_id") == bid for e in evs_p3), f"expected book_scored after probe recovery: {evs_p3}"
 
 
+def test_option1_13book_cutover_raw_mode_and_rolling_stacks() -> None:
+    """Suite 34: Option 1 13-book cohort, 45m/90m static stacks, raw_top_cov & rolling stacks, multi-book refit, activation, & MVT."""
+    import asyncio as _aio34
+    import contextlib as _ctx34
+    import io as _io34
+    import json as _json34
+    import os as _os34
+    import shutil as _sh34
+    import sqlite3 as _sq34
+    from datetime import date as _date34, timedelta as _td34
+    import lightgbm as _lgb34
+    from sklearn.kernel_approximation import Nystroem as _Nys34
+    from sklearn.linear_model import SGDClassifier as _Sgd34
+
+    import deriv_live_pnl_ledger as _pnl34
+    import deriv_runtime_core_v2 as _rc34
+    import deriv_sota_executor as _ex34
+    import deriv_sota_rolling_refit as _ref34
+    import sota_book_runtime as _rt34
+    import sota_rolling_runtime as _srr34
+    import vps_preflight as _pf34
+
+    repo_real = Path(__file__).resolve().parent.parent
+    opt1_ids = _ex34.OPTION1_13BOOK_ORDERED_BOOK_IDS
+    added_ids = _ex34.OPTION1_ADDED_BOOK_IDS
+    reserve_id = "USDJPY.sota_roll14d_stack_m45_up.v1"
+    assert len(opt1_ids) == 13 and opt1_ids[:6] == _ex34.PHASE1_6BOOK_ORDERED_BOOK_IDS and len(added_ids) == 7
+    assert reserve_id not in opt1_ids and _pnl34.DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS == opt1_ids
+
+    # ------------------------------------------------------------------
+    # Part 1: Load all 13 real books, verify 45m/90m stacks + 6 rolling policies + reserve exclusion + ops templates
+    # ------------------------------------------------------------------
+    loaded_13 = _srr34.load_enabled_sota_books_any(repo_root=repo_real, account_mode="demo", book_ids=list(opt1_ids))
+    assert [b.book_id for b in loaded_13] == list(opt1_ids)
+    by_id_13 = {b.book_id: b for b in loaded_13}
+
+    for st_bid, exp_hm in (("USDJPY.sota_absstack15_m45_up.v1", 45), ("USDJPY.sota_absstack15_m90_up.v1", 90)):
+        sb = by_id_13[st_bid]
+        assert isinstance(sb, _rt34.LoadedSotaBook)
+        assert sb.pair == "USDJPY" and sb.horizon_minutes == exp_hm and sb.model_kind == "nystroem-lgb-stack"
+        assert len(sb.feature_cols) == 66 and sb.min_payout_ratio == 1.80 and sb.selection_mode == "platt_ev"
+        assert sb.weights_npz is not None and int(sb.weights_npz["n_seeds"].reshape(-1)[0]) == 15
+        assert sb.boosters is not None and len(sb.boosters) == 1
+        sc_st = sb.score_row(pd.Series(0.0, index=sb.feature_cols), int(datetime(2026, 7, 1, 14, 0, tzinfo=timezone.utc).timestamp()))
+        assert math.isfinite(sc_st.proba_up_raw) and 0.0 <= sc_st.proba_up_raw <= 1.0
+        _expect_raises(_rt34.SotaBookError, _rt34.load_sota_book, st_bid, repo_root=repo_real, allow_demo_canary=False)
+
+    exp_rolling_specs = {
+        "USDJPY.sota_roll14d_m60_up.v1": ("USDJPY", 60, "nystroem-ens", 66, 120, "sym", "uniform", "platt_ev", True, 1.78),
+        "AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1": ("AUDJPY", 45, "nystroem-lgb-stack", 70, 180, "sidecal", "absret", "raw_top_cov", False, 1.80),
+        "USDJPY.sota_roll14d_m30_up.v1": ("USDJPY", 30, "nystroem-ens", 66, 120, "sidecal", "uniform", "platt_ev", True, 1.78),
+        "AUDNZD.sota_roll14d_stack_m30_up.v1": ("AUDNZD", 30, "nystroem-lgb-stack", 70, 120, "sym", "uniform", "raw_top_cov", False, 1.80),
+        "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1": ("USDJPY", 60, "nystroem-lgb-stack", 66, 180, "sidecal", "absret", "platt_ev", True, 1.78),
+        "AUDNZD.sota_roll14d_absret_m90_up.v1": ("AUDNZD", 90, "nystroem-ens", 70, 120, "sym", "absret", "raw_top_cov", False, 1.80),
+    }
+    for r_bid, (r_pair, r_hm, r_mk, r_nf, r_td, r_tm, r_sw, r_sm, r_req_p, r_mp) in exp_rolling_specs.items():
+        rh = by_id_13[r_bid]
+        assert isinstance(rh, _srr34.RollingSotaBookHandle)
+        pol = rh.policy
+        assert (pol.pair, pol.horizon_minutes, pol.model_kind, len(pol.feature_cols), pol.train_days) == (r_pair, r_hm, r_mk, r_nf, r_td)
+        assert (pol.threshold_mode, pol.sample_weighting, pol.selection_mode, pol.require_positive_platt_slope, pol.min_payout_ratio) == (r_tm, r_sw, r_sm, r_req_p, r_mp)
+        assert rh.selection_mode == r_sm
+        _expect_raises(_srr34.RollingVintageError, _srr34.load_rolling_policy, r_bid, repo_root=repo_real, allow_demo_canary=False)
+
+    # 14th certified reserve strictly excluded from both indexes & books/, dossier present in results/json/
+    assert reserve_id not in _rt34.load_sota_index(repo_root=repo_real)
+    assert reserve_id not in _srr34.load_rolling_index(repo_root=repo_real)
+    assert not (repo_real / "books" / reserve_id).exists()
+    assert (repo_real / "results" / "json" / "deriv_5gate_USDJPY_sota_roll14d_stack_m45_up_v1_result.json").is_file()
+
+    # Verify ops/ templates
+    opt1_conf_lines = (repo_real / "ops" / "deriv-sota-option1-cutover.conf").read_text(encoding="utf-8").splitlines()
+    pre_o1 = [ln for ln in opt1_conf_lines if ln.startswith("ExecStartPre=") and ln != "ExecStartPre="]
+    run_o1 = [ln for ln in opt1_conf_lines if ln.startswith("ExecStart=") and ln != "ExecStart="]
+    assert "MemoryHigh=1280M" in opt1_conf_lines and "MemoryMax=1792M" in opt1_conf_lines
+    assert len(pre_o1) == 1 and "--cutover option1" in pre_o1[0] and "--max-open-contracts 13 --max-usd-factor-open 8 --max-jpy-factor-open 9" in pre_o1[0]
+    assert "--demo-ignore-payout-gate" not in pre_o1[0] and "--demo-ignore-risk-limits" not in pre_o1[0]
+    assert len(run_o1) == 1 and "--cutover option1" in run_o1[0] and "--demo-ignore-payout-gate --demo-ignore-risk-limits" in run_o1[0]
+    assert ",".join(opt1_ids) in pre_o1[0] and ",".join(opt1_ids) in run_o1[0]
+    ref_svc = (repo_real / "ops" / "deriv-sota-rolling-refit.service").read_text(encoding="utf-8")
+    for r_bid in exp_rolling_specs:
+        assert f"--book-id {r_bid}" in ref_svc
+    assert "MemoryHigh=1280M" in ref_svc and "MemoryMax=1792M" in ref_svc
+    arc_svc = (repo_real / "ops" / "deriv-sota-tick-archive.service").read_text(encoding="utf-8")
+    assert "--rolling-days 205" in arc_svc and "frxAUDNZD frxAUDJPY" in arc_svc
+
+    # Verify AUDJPY currency leg exposure (JPY only, NOT USD!) and live core70 feature parity
+    aj_legs = _rc34.currency_leg_exposure("AUDJPY", "UP")
+    assert "JPY" in aj_legs and "AUD" in aj_legs and "USD" not in aj_legs
+    import deriv_sota_tick_stream as _ts34
+    _t0_aj = int(datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+    _ts_vec = np.arange(_t0_aj, _t0_aj + 4000, 10, dtype=np.int64)
+    _px_vec = 100.0 + 0.01 * np.sin(np.arange(len(_ts_vec), dtype=np.float64) * 0.05)
+    _ticks_aj = {p: (_ts_vec.copy(), _px_vec.copy()) for p in list(_ts34.MAJORS) + ["AUDJPY"]}
+    _fr_aj = _ts34.build_sota_feature_frame_from_ticks("AUDJPY", _ticks_aj)
+    _aj_fcols = [c for c in _fr_aj.columns if c not in ("bar_start_ts", "decision_ts")]
+    assert _aj_fcols == list(by_id_13["AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1"].feature_cols)
+
+    # ------------------------------------------------------------------
+    # Part 2: nystroem-lgb-stack + raw_top_cov rolling refit (negative Platt -> active, --if-due skip,
+    #         strict platt_ev abstention, atomic hot-reload & revocation, multi-book CLI isolation)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as td34:
+        root34 = Path(td34)
+        f_home34 = root34 / "home"
+        f_home34.mkdir()
+        f_repo34 = root34 / "repo"
+        _sh34.copytree(repo_real / "books", f_repo34 / "books")
+        q34 = f_repo34 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q34.parent.mkdir(parents=True, exist_ok=True)
+        log34 = f_repo34 / "logs" / "sota_runtime"
+        log34.mkdir(parents=True, exist_ok=True)
+        v34 = f_repo34 / "deriv_data" / "runtime" / "rolling_vintages"
+        v34.mkdir(parents=True, exist_ok=True)
+        arch34 = f_repo34 / "deriv_data" / "rolling_ticks_archive"
+        (arch34 / "ticks").mkdir(parents=True, exist_ok=True)
+
+        aj_bid = "AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1"
+        uj30_bid = "USDJPY.sota_roll14d_m30_up.v1"
+        an30_bid = "AUDNZD.sota_roll14d_stack_m30_up.v1"
+        aj_pol = _srr34.load_rolling_policy(aj_bid, repo_root=f_repo34, allow_demo_canary=True)
+        uj30_pol = _srr34.load_rolling_policy(uj30_bid, repo_root=f_repo34, allow_demo_canary=True)
+
+        sched_ep = 1754870400 + 34 * 14 * 86400  # exact cadence boundary
+        now_fit_ep = sched_ep + 120
+        rng34 = np.random.default_rng(3401)
+        n_rows_syn = 160
+        ts_syn = np.array([sched_ep - 10 * 86400 + i * 60 for i in range(n_rows_syn)], dtype=np.int64)
+        # Ensure weekday NY 10:00..12:40 UTC=14:00..16:40 for deterministic decision_ts
+        base_ny_ep = int(datetime(2026, 7, 15, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        ts_syn = np.array([base_ny_ep + i * 60 for i in range(n_rows_syn)], dtype=np.int64)
+        X70_syn = rng34.normal(0.0, 1.0, size=(n_rows_syn, 70)).astype(np.float64)
+        y_syn = (X70_syn[:, 0] > 0.0).astype(np.int64)
+
+        def _make_fake_stack_fit(X_in: np.ndarray, fcols_in: list[str], *, model_kind: str, platt_coef: float | None, platt_int: float | None) -> dict[str, Any]:
+            nf = len(fcols_in)
+            X_fit_m = np.asarray(X_in[:120], dtype=np.float64)
+            X_val_m = np.asarray(X_in[120:], dtype=np.float64)
+            y_fit_m = (X_fit_m[:, 0] > 0.0).astype(np.int64)
+            med_m = np.zeros(nf, dtype=np.float64)
+            mu_m = np.zeros(nf, dtype=np.float64)
+            sd_m = np.ones(nf, dtype=np.float64)
+            Zf_m = np.clip(X_fit_m, -5.0, 5.0)
+            Zv_m = np.clip(X_val_m, -5.0, 5.0)
+            nys_l, sgd_l = [], []
+            p_nys = np.zeros(len(X_val_m), dtype=np.float64)
+            for sd_i in range(5):
+                ny = _Nys34(kernel="rbf", gamma=1.0 / nf, n_components=20, random_state=sd_i).fit(Zf_m)
+                sgd = _Sgd34(loss="log_loss", penalty="l2", alpha=1e-4, max_iter=30, tol=1e-4, random_state=sd_i).fit(ny.transform(Zf_m), y_fit_m)
+                p_nys += sgd.predict_proba(ny.transform(Zv_m))[:, 1]
+                nys_l.append(ny)
+                sgd_l.append(sgd)
+            p_nys /= 5.0
+            lgb_m = None
+            if model_kind == "nystroem-lgb-stack":
+                lgb_m = _lgb34.LGBMClassifier(n_estimators=15, learning_rate=0.05, num_leaves=7, min_child_samples=5, random_state=42, deterministic=True, force_col_wise=True, n_jobs=1, verbose=-1)
+                lgb_m.fit(pd.DataFrame(X_fit_m, columns=list(fcols_in)), y_fit_m)
+                p_lgb = np.asarray(lgb_m.booster_.predict(X_val_m), dtype=np.float64)
+                p_v = 0.5 * p_nys + 0.5 * p_lgb
+            else:
+                p_v = p_nys
+            return {
+                "ok": True,
+                "conf_thr": max(0.0, float(np.quantile(p_v, 0.85, method="linear")) - 0.5),
+                "platt_ok": bool(platt_coef is not None and platt_coef > 0.0 and platt_int is not None),
+                "platt_coef": platt_coef,
+                "platt_intercept": platt_int,
+                "n_fit": 120,
+                "n_val": len(X_val_m),
+                "p_val": p_v,
+                "med": med_m,
+                "mu": mu_m,
+                "sd": sd_m,
+                "ny_list": nys_l,
+                "sgd_list": sgd_l,
+                "lgb_clf": lgb_m,
+                "val_idx": np.arange(120, len(X_in), dtype=np.int64),
+            }
+
+        orig_build = _ref34._build_streaming_feature_frame_and_target_ticks
+        orig_settle = _ref34.settle_with_intervals
+        orig_elig = _ref34._build_decision_eligible_indices
+        orig_fit_pol = _ref34._fit_rolling_policy_window
+        orig_ref_repo = _ref34.REPO_ROOT
+        try:
+            def _stub_build(ticks_root_arg: Path, pol_arg: Any, **kw: Any) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, dict[str, Any]]:
+                if pol_arg.book_id == an30_bid:
+                    raise _ref34.ArchiveIncompleteError("AUDNZD: archive backfill pending")
+                cols = list(pol_arg.feature_cols)
+                mat = X70_syn[:, :len(cols)].astype(np.float32)
+                df_f = pd.DataFrame(mat, columns=cols)
+                df_f["decision_ts"] = ts_syn
+                return df_f, ts_syn, np.full(len(ts_syn), 100.0, dtype=np.float64), {pol_arg.pair: {"complete_days": 180}}
+
+            def _stub_settle(dec_ts_a: np.ndarray, ts_a: np.ndarray, px_a: np.ndarray, *, horizon_s: int, tol_s: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                n_s = len(dec_ts_a)
+                return np.where(y_syn > 0, 0.001, -0.001), np.ones(n_s, dtype=bool), dec_ts_a + 1, dec_ts_a + horizon_s
+
+            def _stub_elig(df_a: pd.DataFrame, fc_a: list[str], **kw: Any) -> np.ndarray:
+                return np.arange(len(df_a), dtype=np.int64)
+
+            def _stub_fit(X_a: np.ndarray, ts_a: np.ndarray, ent_a: np.ndarray, ext_a: np.ndarray, ret_a: np.ndarray, pidx_a: np.ndarray, **kw: Any) -> dict[str, Any]:
+                mk = kw["model_kind"]
+                fc = kw["fcols"]
+                # Return NEGATIVE diagnostic Platt slope (-0.35): raw_top_cov MUST STILL publish active; platt_ev MUST abstain!
+                return _make_fake_stack_fit(X_a, fc, model_kind=mk, platt_coef=-0.35, platt_int=0.10)
+
+            _ref34._build_streaming_feature_frame_and_target_ticks = _stub_build  # type: ignore[assignment]
+            _ref34.settle_with_intervals = _stub_settle  # type: ignore[assignment]
+            _ref34._build_decision_eligible_indices = _stub_elig  # type: ignore[assignment]
+            _ref34._fit_rolling_policy_window = _stub_fit  # type: ignore[assignment]
+
+            # 2a. AUDJPY nystroem-lgb-stack + raw_top_cov with NEGATIVE diagnostic Platt slope publishes ACTIVE!
+            out_aj = _ref34.run_rolling_refit(
+                book_id=aj_bid, archive_dir=arch34, vintage_root=v34, repo_root=f_repo34, now_epoch=now_fit_ep
+            )
+            assert out_aj["status"] == "published_active" and out_aj["platt_coef"] == -0.35
+            aj_vdir = v34 / aj_bid / "vintages" / out_aj["vintage_id"]
+            assert (aj_vdir / f"{aj_bid}_lgb_s0.txt").is_file()
+            assert (aj_vdir / f"{aj_bid}_weights.npz").is_file()
+            assert (aj_vdir / f"{aj_bid}_strategy.json").is_file()
+
+            # 2b. Second --if-due run on raw_top_cov with negative Platt skips cleanly (proves repair_state_mirror_from_journal propagates require_positive_platt_slope=False!)
+            out_aj_due = _ref34.run_rolling_refit(
+                book_id=aj_bid, archive_dir=arch34, vintage_root=v34, repo_root=f_repo34, now_epoch=now_fit_ep + 30, if_due=True
+            )
+            assert out_aj_due["status"] == "skipped_not_due", out_aj_due
+
+            # 2c. Strict platt_ev rolling book (USDJPY 30m) STILL abstains on negative Platt slope!
+            out_uj30 = _ref34.run_rolling_refit(
+                book_id=uj30_bid, archive_dir=arch34, vintage_root=v34, repo_root=f_repo34, now_epoch=now_fit_ep
+            )
+            assert out_uj30["status"] == "abstained" and out_uj30["reason"] == "platt_nonpositive", out_uj30
+
+            # 2d. Repeatable --book-id CLI isolates book-local ArchiveIncompleteError without blocking ready books!
+            _ref34.REPO_ROOT = f_repo34
+            # Use current wall-clock schedule slot for CLI multi-book test
+            cli_err_buf = _io34.StringIO()
+            with _ctx34.redirect_stderr(cli_err_buf):
+                rc_multi = _ref34.main([
+                    "--book-id", aj_bid,
+                    "--book-id", an30_bid,
+                    "--archive-dir", str(arch34),
+                    "--vintage-root", str(v34),
+                    "--if-due",
+                ])
+            assert rc_multi == 4, f"expected rc=4 on partial archive incomplete, got {rc_multi}: {cli_err_buf.getvalue()}"
+            multi_rep = _json34.loads(cli_err_buf.getvalue())
+            by_b_rep = {r["book_id"]: r for r in multi_rep["books"]}
+            assert by_b_rep[aj_bid]["status"] in ("published_active", "skipped_not_due"), by_b_rep[aj_bid]
+            assert by_b_rep[an30_bid]["status"] == "archive_incomplete_or_invalid", by_b_rep[an30_bid]
+
+            # 2e. RollingSotaBookHandle hot-reloads AUDJPY stack vintage, emits calibrated_win_prob=None, drops on revoke!
+            import time as _time34
+            aj_handle = _srr34.RollingSotaBookHandle(aj_pol, runtime_vintage_root=v34, trusted_root=f_repo34)
+            now_live_ep = int(_time34.time())
+            v_book, v_tr, v_err = aj_handle.resolve_active_vintage(now_live_ep, conn=None, persist_watermark=False)
+            assert v_err is None and v_book is not None and v_tr is not None, f"expected active AUDJPY stack: {v_err}"
+            assert v_book.selection_mode == "raw_top_cov" and v_book.boosters is not None and len(v_book.boosters) == 1
+            sc_raw = v_book.score_row(pd.Series(X70_syn[125], index=v_book.feature_cols), base_ny_ep)
+            assert sc_raw.calibrated_win_prob is None, "raw_top_cov MUST emit calibrated_win_prob=None"
+            # Revoking the AUDJPY stack vintage immediately unloads & refuses scoring!
+            _srr34.commit_rolling_transition(
+                v34 / aj_bid,
+                policy=aj_pol,
+                status="revoked",
+                published_epoch=now_live_ep + 1,
+                scheduled_refit_epoch=int(v_tr["scheduled_refit_epoch"]),
+                next_refit_epoch=int(v_tr["next_refit_epoch"]),
+                reason="test_revoke_raw_stack",
+                trusted_root=f_repo34,
+            )
+            v_rev_b, _, v_rev_err = aj_handle.resolve_active_vintage(now_live_ep + 2, conn=None, persist_watermark=False)
+            assert v_rev_b is None and v_rev_err is not None and "revoked" in v_rev_err, f"expected revoked drop: {v_rev_err}"
+        finally:
+            _ref34._build_streaming_feature_frame_and_target_ticks = orig_build  # type: ignore[assignment]
+            _ref34.settle_with_intervals = orig_settle  # type: ignore[assignment]
+            _ref34._build_decision_eligible_indices = orig_elig  # type: ignore[assignment]
+            _ref34._fit_rolling_policy_window = orig_fit_pol  # type: ignore[assignment]
+            _ref34.REPO_ROOT = orig_ref_repo
+
+        # ------------------------------------------------------------------
+        # Part 3: raw_top_cov preflight + executor payout gate (Demo override OFF & ON), 45m/90m wire durations
+        # ------------------------------------------------------------------
+        # Preflight evaluate_live_smoke_proposal_result on raw_top_cov handle: clears 1.82, fails 1.79
+        aj_real_handle = by_id_13[aj_bid]
+        ev_raw_ok = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_raw_ok", "ask_price": "1.00", "payout": "1.82", "currency": "USD"},
+            expected_stake_cents=100,
+            absolute_breakeven_ceiling=0.60,
+            ev_margin=0.005,
+        )
+        assert ev_raw_ok["smoke_passed"] is True and ev_raw_ok["gate_passed_at_floor"] is True, ev_raw_ok
+        ev_raw_low = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_raw_low", "ask_price": "1.00", "payout": "1.79", "currency": "USD"},
+            expected_stake_cents=100,
+            absolute_breakeven_ceiling=0.60,
+            ev_margin=0.005,
+        )
+        assert ev_raw_low["smoke_passed"] is False and ev_raw_low["gate_reason"] == "payout_below_exact_rational_floor", ev_raw_low
+
+        # Executor process_one_signal: raw_top_cov with calibrated_win_prob=None passes strict (1.82) & Demo override (1.74),
+        # sends exact duration=45 / duration=90 & underlying_symbol=frxAUDJPY; platt_ev with None still fails closed!
+        c34 = _create_bound_v3_test_db(q34, "DMO34131313")
+        c34.close()
+
+        class _FakeClient34:
+            def __init__(self, payout_str: str, cid_base: int = 900000):
+                self.payout_str = payout_str
+                self.cid_base = cid_base
+                self.reqs: list[dict[str, Any]] = []
+                self.allow_buy = True
+
+            async def request(self, req: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
+                self.reqs.append(dict(req))
+                if "proposal" in req:
+                    return {
+                        "echo_req": dict(req),
+                        "proposal": {"id": f"p_{len(self.reqs)}", "ask_price": "1.00", "payout": self.payout_str, "currency": "USD"},
+                    }
+                if "buy" in req:
+                    cid_num = self.cid_base + len(self.reqs)
+                    st_ep = int(datetime(2026, 7, 15, 14, 0, 2, tzinfo=timezone.utc).timestamp())
+                    return {"buy": {"contract_id": cid_num, "buy_price": 1.0, "payout": float(self.payout_str), "purchase_time": st_ep, "start_time": st_ep}}
+                return {}
+
+        now_exec_dt = datetime(2026, 7, 15, 14, 0, 1, tzinfo=timezone.utc)
+        sig_close_iso = "2026-07-15T14:00:00Z"
+        for loop_i, (demo_ovr, pay_s, sel_m, cal_p, pair_t, hm_t, bid_t, expect_bought) in enumerate((
+            (False, "1.82", "raw_top_cov", None, "AUDJPY", 45, "USDJPY.sota_absstack15_m45_up.v1", True),
+            (True, "1.74", "raw_top_cov", None, "USDJPY", 90, "USDJPY.sota_absstack15_m90_up.v1", True),
+            (True, "1.82", "platt_ev", None, "USDJPY", 45, "USDJPY.sota_absstack15_m45_up.v1", False),
+        )):
+            cli34 = _FakeClient34(pay_s, cid_base=900000 + loop_i * 100)
+            ex34 = _ex34.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q34, log_dir=log34,
+                risk_cfg=_ex34.RiskBreakerConfig(max_open_contracts=13, max_usd_factor_open=8, max_jpy_factor_open=9),
+                absolute_breakeven_ceiling=0.60, ev_margin=0.005,
+                dry_run_proposal_only=False, demo_ignore_payout_gate=demo_ovr, demo_ignore_risk_limits=demo_ovr,
+                portfolio_cohort_mode="option1",
+            )
+            ex34.client = cli34  # type: ignore[assignment]
+            ex34.transport_kind = "options_otp"
+            ex34.last_venue_time_epoch = int(now_exec_dt.timestamp())
+            conn_e = _ex34.connect_sota_queue_v3(q34, expected_account_id="DMO34131313", expected_account_mode="demo")
+            try:
+                sig_p = {
+                    "book_id": bid_t, "pair": pair_t, "horizon_minutes": hm_t, "side": "UP",
+                    "lane": "wall", "offset_id": (1 if demo_ovr else 0) + (2 if sel_m == "platt_ev" else 0),
+                    "signal_close_utc": sig_close_iso, "effective_floor": 0.59,
+                    "calibrated_win_prob": cal_p, "selection_mode": sel_m,
+                    "min_payout_ratio": 1.80, "drop_ny_16h": False, "contract_family": "risefall",
+                    "book_content_id": by_id_13[bid_t].content_id, "portfolio_mode": "option1",
+                }
+                ins_ok, sid_e = _ex34.enqueue_sota_signal(conn_e, sig_p)
+                assert ins_ok
+                res_e = _aio34.run(ex34.process_one_signal(conn_e, sid_e, sig_p, now_utc=now_exec_dt))
+                if expect_bought:
+                    assert res_e["status"] == "bought", res_e
+                    prop_sent = next(r for r in cli34.reqs if "proposal" in r)
+                    assert prop_sent["duration"] == hm_t and prop_sent["duration_unit"] == "m"
+                    assert prop_sent["underlying_symbol"] == f"frx{pair_t}"
+                else:
+                    assert res_e["status"] != "bought" and res_e["reason"] == "missing_calibrated_probability", res_e
+            finally:
+                conn_e.close()
+
+        # ------------------------------------------------------------------
+        # Part 4: Option 1 cutover config, <15:20 NY smoke window, activation, preflight, & 13-book MVT + zero-fill ramp
+        # ------------------------------------------------------------------
+        q_mvt = f_repo34 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q_mvt.unlink()
+        c_m = _create_bound_v3_test_db(q_mvt, "DMO34131313")
+        rcpt34 = f_home34 / "rcpt34.json"
+        rcpt34.write_text(
+            _json34.dumps({
+                "schema": "sota-credential-isolation-receipt/v1",
+                "account_id": "DMO34131313", "account_mode": "demo",
+                "legacy_credentials_revoked": True, "attested_by": "test", "attested_utc": "2026-11-27T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        # Mutual exclusion & cap checks
+        _expect_raises(
+            _ex34.ExecutorError,
+            _ex34.resolve_and_validate_sota_runtime_config,
+            account_mode="demo", account_id="DMO34131313", book_ids_raw=",".join(opt1_ids),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=13, max_usd_factor_open=8, max_jpy_factor_open=9,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q_mvt), log_dir_raw=str(log34), credential_isolation_receipt_raw=str(rcpt34),
+            enforce_6book_cutover=True, cutover="option1",
+            fixture_home=f_home34, fixture_repo_root=f_repo34, allow_fixture=True,
+        )
+        _expect_raises(
+            _ex34.ExecutorError,
+            _ex34.resolve_and_validate_sota_runtime_config,
+            account_mode="demo", account_id="DMO34131313", book_ids_raw=",".join(opt1_ids),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=12, max_usd_factor_open=8, max_jpy_factor_open=9,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q_mvt), log_dir_raw=str(log34), credential_isolation_receipt_raw=str(rcpt34),
+            cutover="option1", fixture_home=f_home34, fixture_repo_root=f_repo34, allow_fixture=True,
+        )
+
+        # Seed 3/4/5-book cutoffs, seal 6-book cutoff, and register all 13 anchors (7 new added strictly prospective >= cut6)
+        t_c3 = int(datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c4 = int(datetime(2026, 7, 2, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c5 = int(datetime(2026, 7, 3, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c6 = int(datetime(2026, 7, 6, 17, 0, 0, tzinfo=timezone.utc).timestamp())  # Monday 13:00 NY (EDT = UTC-4)
+        for k_c, sch_c, ep_c in (
+            ("phase1_3book_cohort_cutoff", "sota-3book-cohort-cutoff/v1", t_c3),
+            ("phase1_4book_cohort_cutoff", "sota-4book-cohort-cutoff/v1", t_c4),
+            ("phase1_5book_cohort_cutoff", "sota-5book-cohort-cutoff/v1", t_c5),
+        ):
+            iso_c = datetime.fromtimestamp(ep_c, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            c_m.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                (k_c, _json34.dumps({"schema": sch_c, "account_id": "DMO34131313", "reason": "test", "cutoff_epoch": ep_c, "cutoff_utc": iso_c, "sealed_utc": iso_c}), iso_c),
+            )
+        c_m.commit()
+        c_m.close()
+
+        c6_iso = datetime.fromtimestamp(t_c6, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        s6_out = _ex34.seal_6book_cohort_cutoff(
+            queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+            cutoff_utc=c6_iso, reason="cutover_to_option1", receipt_path=rcpt34, pw_home=f_home34,
+        )
+        assert s6_out["status"] == "sealed"
+
+        anc_start_iso = datetime.fromtimestamp(t_c6 + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for bid_i in opt1_ids:
+            reg_i = _ex34.register_cohort_anchor(
+                queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                book_id=bid_i, cohort_start_utc=anc_start_iso, venue_time_epoch=t_c6,
+                receipt_path=rcpt34, repo_root=f_repo34, pw_home=f_home34,
+            )
+            assert reg_i["status"] in ("registered", "idempotent_existing_anchor")
+
+        def _write_opt1_smoke(dst_p: Path, cap_iso: str) -> None:
+            props13 = [
+                {
+                    "book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes, "side": "UP",
+                    "ask": "1.00", "payout": "1.82", "smoke_passed": True,
+                    "gate_passed_at_floor": True, "payout_whole_cents_ok": True,
+                }
+                for b in loaded_13
+            ]
+            dst_p.write_text(
+                _json34.dumps({
+                    "schema": "deriv-sota-vps-preflight/v1",
+                    "captured_utc": cap_iso, "account_mode": "demo", "passed": True,
+                    "checks": [
+                        {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex34.redact_account_id("DMO34131313"), "book_ids": list(opt1_ids)},
+                        {"check": "network_proposal_smoke", "passed": True, "proposals": props13},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+        # Late NY smoke at 15:25 EDT (19:25 UTC) MUST be refused (>= 15:20 NY when 90m is closed!)
+        sm_late = root34 / "smoke_late.json"
+        t_late = int(datetime(2026, 7, 6, 19, 25, 0, tzinfo=timezone.utc).timestamp())
+        _write_opt1_smoke(sm_late, datetime.fromtimestamp(t_late, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        _expect_raises(
+            _ex34.ExecutorError,
+            _ex34.record_option1_activation,
+            queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+            smoke_receipt_path=sm_late, receipt_path=rcpt34,
+            repo_root=f_repo34, pw_home=f_home34, now_epoch=t_late + 10,
+        )
+
+        # Valid 13:00 NY (17:00 UTC) smoke passes activation & offline preflight!
+        sm_ok = root34 / "smoke_ok.json"
+        _write_opt1_smoke(sm_ok, c6_iso)
+        argv_o1 = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--cutover", "option1",
+            "--account-mode", "demo", "--book-ids", ",".join(opt1_ids),
+            "--rolling-vintage-dir", str(v34), "--stake", "1.0",
+            "--max-open-contracts", "13", "--max-usd-factor-open", "8", "--max-jpy-factor-open", "9",
+            "--queue-db", str(q_mvt), "--log-dir", str(log34),
+            "--credential-isolation-receipt", str(rcpt34),
+            "--fixture-home", str(f_home34), "--fixture-repo-root", str(f_repo34),
+        ]
+        orig_acct34 = _os34.environ.get("DERIV_ACCOUNT_ID")
+        try:
+            _os34.environ["DERIV_ACCOUNT_ID"] = "DMO34131313"
+            buf_pre_o1 = _io34.StringIO()
+            with _ctx34.redirect_stdout(buf_pre_o1):
+                rc_pre_o1 = _pf34.main(argv_o1)
+            assert rc_pre_o1 != 0 and _json34.loads(buf_pre_o1.getvalue())["passed"] is False
+
+            act_o1 = _ex34.record_option1_activation(
+                queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                smoke_receipt_path=sm_ok, receipt_path=rcpt34,
+                repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+            )
+            assert act_o1["status"] == "activated"
+            act_o1_idem = _ex34.record_option1_activation(
+                queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                smoke_receipt_path=sm_ok, receipt_path=rcpt34,
+                repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+            )
+            assert act_o1_idem["status"] == "idempotent_existing_activation"
+
+            buf_ok_o1 = _io34.StringIO()
+            with _ctx34.redirect_stdout(buf_ok_o1):
+                rc_ok_o1 = _pf34.main(argv_o1)
+            assert rc_ok_o1 == 0 and _json34.loads(buf_ok_o1.getvalue())["passed"] is True, buf_ok_o1.getvalue()
+        finally:
+            if orig_acct34 is None:
+                _os34.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os34.environ["DERIV_ACCOUNT_ID"] = orig_acct34
+
+        # 13-book MVT ledger during planned zero-fill virgin rolling ramp (5 rolling books have 0 fills & no journal yet;
+        # AUDJPY has 0 fills & valid raw_top_cov negative-Platt journal; 1 static Option 1 fill settled) -> HOLD_COLLECTING!
+        log_ev_dir = log34 / "sota_executor_demo"
+        log_ev_dir.mkdir(parents=True, exist_ok=True)
+        (log_ev_dir / "2026-07-06.jsonl").write_text(
+            _json34.dumps({"timestamp_utc": anc_start_iso, "event": "warmup_complete"}) + "\n",
+            encoding="utf-8",
+        )
+        # Remove uj30 abstention dir so 5 rolling books are genuinely virgin & only aj_bid has a valid raw_top_cov journal!
+        _sh34.rmtree(v34 / uj30_bid)
+        c_m = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+        m45_b = by_id_13["USDJPY.sota_absstack15_m45_up.v1"]
+        t_fill_s = t_c6 + 120
+        t_fill_e = t_fill_s + 45 * 60
+        fill_sc_iso = datetime.fromtimestamp(t_fill_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fill_cl_iso = datetime.fromtimestamp(t_fill_e + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sig_m45 = {
+            "book_id": m45_b.book_id, "pair": "USDJPY", "horizon_minutes": 45, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": fill_sc_iso,
+            "effective_floor": m45_b.effective_floor("UP"), "calibrated_win_prob": 0.65,
+            "min_payout_ratio": 1.80, "contract_family": "risefall",
+            "book_content_id": m45_b.content_id, "portfolio_mode": "option1",
+        }
+        _, sid_m45 = _ex34.enqueue_sota_signal(c_m, sig_m45)
+        c_m.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_m45,))
+        c_m.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+            ) VALUES (?, ?, ?, 'USDJPY', 45, 'UP', 'risefall', 0, 0, 1, 'DMO34131313', 'demo', ?, ?,
+                      100, 182, 182, 82, 'frxUSDJPY', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+            """,
+            ("opt1_c1", sid_m45, m45_b.book_id, m45_b.content_id, fill_sc_iso, t_fill_s, t_fill_e, fill_sc_iso, fill_cl_iso, fill_cl_iso),
+        )
+        c_m.commit()
+        c_m.close()
+
+        # Pre-cutover 6-book Demo override fill at $1.79 (below 1.80 floor) on an incumbent book MUST NOT poison Option 1!
+        an30_static = by_id_13["AUDNZD.sota_stack30_m30_up.v1"]
+        t_pre_s = t_c6 - 7200
+        t_pre_e = t_pre_s + 1800
+        pre_sc_iso = datetime.fromtimestamp(t_pre_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pre_cl_iso = datetime.fromtimestamp(t_pre_e + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_m = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+        # Backdate incumbent AUDNZD 30m anchor to strictly precede the pre-cutover 6-book fill (matching live 6-book history)
+        _pre_reg_iso = datetime.fromtimestamp(t_pre_s - 600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _pre_coh_iso = datetime.fromtimestamp(t_pre_s - 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _anc_k = f"g6_cohort_anchor:DMO34131313:{an30_static.book_id}:{an30_static.content_id}"
+        _anc_obj = _json34.loads(c_m.execute("SELECT value_json FROM sota_risk_state WHERE key=?", (_anc_k,)).fetchone()[0])
+        _anc_obj["registered_utc"] = _pre_reg_iso
+        _anc_obj["cohort_start_utc"] = _pre_coh_iso
+        c_m.execute(
+            "UPDATE sota_risk_state SET value_json=?, updated_utc=? WHERE key=?",
+            (_json34.dumps(_anc_obj), _pre_reg_iso, _anc_k),
+        )
+        sig_pre6 = {
+            "book_id": an30_static.book_id, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": pre_sc_iso,
+            "effective_floor": an30_static.effective_floor("UP"), "calibrated_win_prob": 0.62,
+            "min_payout_ratio": 1.80, "contract_family": "risefall",
+            "book_content_id": an30_static.content_id, "portfolio_mode": "6book",
+        }
+        _, sid_pre6 = _ex34.enqueue_sota_signal(c_m, sig_pre6)
+        c_m.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_pre6,))
+        c_m.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+            ) VALUES (?, ?, ?, 'AUDNZD', 30, 'UP', 'risefall', 0, 0, 1, 'DMO34131313', 'demo', ?, ?,
+                      100, 179, 179, 79, 'frxAUDNZD', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+            """,
+            ("pre6_low_payout", sid_pre6, an30_static.book_id, an30_static.content_id, pre_sc_iso, t_pre_s, t_pre_e, pre_sc_iso, pre_cl_iso, pre_cl_iso),
+        )
+        c_m.commit()
+        c_m.close()
+
+        eval_after_iso = datetime.fromtimestamp(t_fill_e + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mvt_o1 = _pnl34.evaluate_portfolio_mvt(
+            q_mvt,
+            book_ids=opt1_ids,
+            repo_root=f_repo34,
+            canonical_db_path=q_mvt,
+            canonical_log_dir=log34,
+            rolling_vintage_root=v34,
+            canonical_rolling_vintage_root_path=v34,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_after_iso,
+            log_dir=log34,
+        )
+        assert mvt_o1["verdict"] == "HOLD_COLLECTING", f"expected HOLD_COLLECTING during virgin rolling ramp: {mvt_o1}"
+        assert mvt_o1["pillar1_execution_and_parity"]["hard_blockers"] == [], mvt_o1["pillar1_execution_and_parity"]
+        assert mvt_o1["pillar3_portfolio_sequential_wr"]["n_independent"] == 1
+        assert mvt_o1["unfiltered_settled_summary"]["n_settled"] == 1
+        assert mvt_o1["by_book"][an30_bid]["n"] == 0 and mvt_o1["by_book"][an30_bid]["demo_rolling_g6_passed"] is False
+
+        # Negative security control A0: post-cutoff Option 1 signal with pre-cutoff venue_start MUST still fail closed!
+        c_m = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+        inv_sc_iso = datetime.fromtimestamp(t_c6 + 1, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inv_vs = t_c6 - 1
+        inv_ve = inv_vs + 1800
+        inv_cl_iso = datetime.fromtimestamp(inv_ve + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sig_inv = {
+            "book_id": an30_static.book_id, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": inv_sc_iso,
+            "effective_floor": an30_static.effective_floor("UP"), "calibrated_win_prob": 0.62,
+            "min_payout_ratio": 1.80, "contract_family": "risefall",
+            "book_content_id": an30_static.content_id, "portfolio_mode": "option1",
+        }
+        _, sid_inv = _ex34.enqueue_sota_signal(c_m, sig_inv)
+        c_m.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_inv,))
+        c_m.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+            ) VALUES (?, ?, ?, 'AUDNZD', 30, 'UP', 'risefall', 0, 0, 1, 'DMO34131313', 'demo', ?, ?,
+                      100, 182, 182, 82, 'frxAUDNZD', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+            """,
+            ("opt1_inv_clk", sid_inv, an30_static.book_id, an30_static.content_id, inv_sc_iso, inv_vs, inv_ve, inv_sc_iso, inv_cl_iso, inv_cl_iso),
+        )
+        c_m.commit()
+        c_m.close()
+        mvt_o1_inv = _pnl34.evaluate_portfolio_mvt(
+            q_mvt,
+            book_ids=opt1_ids,
+            repo_root=f_repo34,
+            canonical_db_path=q_mvt,
+            canonical_log_dir=log34,
+            rolling_vintage_root=v34,
+            canonical_rolling_vintage_root_path=v34,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_after_iso,
+            log_dir=log34,
+        )
+        assert mvt_o1_inv["verdict"] == "HALT_INVESTIGATE", mvt_o1_inv
+        assert "venue_start_precedes_signal_close" in mvt_o1_inv["by_book"][an30_static.book_id]["integrity_anomalies"]
+        c_m = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+        c_m.execute("DELETE FROM sota_contracts WHERE contract_id='opt1_inv_clk'")
+        c_m.execute("DELETE FROM sota_signals WHERE signal_id=?", (sid_inv,))
+        c_m.commit()
+        c_m.close()
+
+        # Negative security control A: existing 0-byte transitions.jsonl (even with 0 contracts & no watermark) MUST fail closed!
+        empty_j_dir = v34 / an30_bid
+        empty_j_dir.mkdir(parents=True, exist_ok=True)
+        (empty_j_dir / "transitions.jsonl").write_bytes(b"")
+        _expect_raises(
+            _srr34.RollingVintageError,
+            _srr34.load_verified_transitions,
+            empty_j_dir,
+            expected_book_id=an30_bid,
+            expected_policy_cid=by_id_13[an30_bid].content_id,
+            max_vintage_age_days=14,
+            trusted_root=f_repo34,
+            require_positive_platt_slope=False,
+        )
+        mvt_o1_emptyj = _pnl34.evaluate_portfolio_mvt(
+            q_mvt,
+            book_ids=opt1_ids,
+            repo_root=f_repo34,
+            canonical_db_path=q_mvt,
+            canonical_log_dir=log34,
+            rolling_vintage_root=v34,
+            canonical_rolling_vintage_root_path=v34,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_after_iso,
+            log_dir=log34,
+        )
+        assert mvt_o1_emptyj["verdict"] == "HALT_INVESTIGATE", mvt_o1_emptyj
+        assert "rolling_journal_invalid_or_missing" in mvt_o1_emptyj["by_book"][an30_bid]["integrity_anomalies"]
+        _sh34.rmtree(empty_j_dir)
+
+        # Multi-book refit isolation for weekend missing parquet & book-local OSError (must not starve book 2!)
+        wk_arch = root34 / "wk_arch_iso"
+        wk_tdir = wk_arch / "ticks" / "EURUSD"
+        wk_tdir.mkdir(parents=True, exist_ok=True)
+        wk_day = datetime(2026, 7, 18, tzinfo=timezone.utc).date()  # Saturday
+        (wk_tdir / f"EURUSD_{wk_day.isoformat()}_ticks.meta.json").write_text(
+            _json34.dumps({
+                "symbol": "frxEURUSD", "date": wk_day.isoformat(), "market_closed": False,
+                "complete": True, "parquet_sha256": "a" * 64,
+            }),
+            encoding="utf-8",
+        )
+        _expect_raises(
+            _ref34.ArchiveIncompleteError,
+            _ref34._audit_and_plan_pair_files,
+            wk_arch / "ticks", "EURUSD", first_day=wk_day, last_day=wk_day, trusted_root=root34,
+        )
+        orig_run_refit = _ref34.run_rolling_refit
+        seen_bids34: list[str] = []
+        def _fake_io_then_ok(**kw34):
+            seen_bids34.append(str(kw34["book_id"]))
+            if len(seen_bids34) == 1:
+                raise OSError("injected_book1_io_error")
+            return {"book_id": str(kw34["book_id"]), "status": "not_due_skipped"}
+        _ref34.run_rolling_refit = _fake_io_then_ok
+        try:
+            err_iso = _io34.StringIO()
+            with _ctx34.redirect_stderr(err_iso):
+                rc_iso = _ref34.main(["--book-id", uj30_bid, "--book-id", an30_bid, "--if-due"])
+            assert rc_iso == 5 and seen_bids34 == [uj30_bid, an30_bid], (rc_iso, seen_bids34)
+            iso_out = _json34.loads(err_iso.getvalue())
+            assert iso_out["books"][0]["status"] == "book_io_error" and iso_out["books"][1]["status"] == "not_due_skipped"
+        finally:
+            _ref34.run_rolling_refit = orig_run_refit
+
+        # 6-book MVT ledger is cleanly capped at phase1_6book_cohort_cutoff (post-cutoff option1 fill excluded!)
+        mvt_6_capped = _pnl34.evaluate_portfolio_mvt(
+            q_mvt,
+            book_ids=_pnl34.DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS,
+            repo_root=f_repo34,
+            canonical_db_path=q_mvt,
+            canonical_log_dir=log34,
+            rolling_vintage_root=v34,
+            canonical_rolling_vintage_root_path=v34,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_after_iso,
+            log_dir=log34,
+        )
+        assert mvt_6_capped["six_book_cohort_cutoff_utc"] == c6_iso
+        assert mvt_6_capped["unfiltered_settled_summary"]["n_settled"] == 1
+        assert mvt_6_capped["by_book"][an30_static.book_id]["integrity_anomalies"] == ["payout_below_min_floor"]
+
+        # Negative security control: a contract for an uninitialized rolling book WITHOUT transitions.jsonl MUST fail closed!
+        c_m = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+        an30_b = by_id_13[an30_bid]
+        sig_bad = {
+            "book_id": an30_bid, "pair": "AUDNZD", "horizon_minutes": 30, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": fill_sc_iso,
+            "effective_floor": an30_b.effective_floor("UP"), "calibrated_win_prob": None,
+            "min_payout_ratio": 1.80, "contract_family": "risefall",
+            "book_content_id": "deadbeefdeadbeef", "portfolio_mode": "option1",
+        }
+        _, sid_bad = _ex34.enqueue_sota_signal(c_m, sig_bad)
+        c_m.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_bad,))
+        c_m.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+            ) VALUES (?, ?, ?, 'AUDNZD', 30, 'UP', 'risefall', 0, 0, 1, 'DMO34131313', 'demo', 'deadbeefdeadbeef', ?,
+                      100, 182, 182, 82, 'frxAUDNZD', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+            """,
+            ("opt1_bad_roll", sid_bad, an30_bid, fill_sc_iso, t_fill_s, t_fill_s + 1800, fill_sc_iso, fill_cl_iso, fill_cl_iso),
+        )
+        c_m.commit()
+        c_m.close()
+        mvt_o1_bad = _pnl34.evaluate_portfolio_mvt(
+            q_mvt,
+            book_ids=opt1_ids,
+            repo_root=f_repo34,
+            canonical_db_path=q_mvt,
+            canonical_log_dir=log34,
+            rolling_vintage_root=v34,
+            canonical_rolling_vintage_root_path=v34,
+            enforce_canonical_db=True,
+            eval_now_utc=eval_after_iso,
+            log_dir=log34,
+        )
+        assert mvt_o1_bad["verdict"] == "HALT_INVESTIGATE", mvt_o1_bad
+        assert "rolling_journal_invalid_or_missing" in mvt_o1_bad["by_book"][an30_bid]["integrity_anomalies"], mvt_o1_bad["by_book"][an30_bid]
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -21412,6 +22214,7 @@ def main() -> int:
         test_warm_bridge_demo_payout_bypass_and_utc_rotation,
         test_audnzd_6book_cutover_and_demo_ignore_risk_limits,
         test_demo_transient_disconnect_auto_recovery,
+        test_option1_13book_cutover_raw_mode_and_rolling_stacks,
     ]
     for fn in tests:
         fn()

@@ -52,6 +52,52 @@
       "allowed_sides": [
         "UP"
       ],
+      "content_id": "73b0c753c620cac2",
+      "horizon_minutes": 45,
+      "id": "USDJPY.sota_absstack15_m45_up.v1",
+      "lifecycle_status": "demo_venue_settled_canary",
+      "manifest": "books/USDJPY.sota_absstack15_m45_up.v1/USDJPY.sota_absstack15_m45_up.v1.manifest.json",
+      "metrics": {
+        "annual_floor_log_growth_p10": 0.5174,
+        "cpcv_mean_ev": 0.1603,
+        "cpcv_mean_wr": 0.6446,
+        "cpcv_p10_ev": 0.062,
+        "cpcv_p10_ev_at_182": 0.0738,
+        "cpcv_p10_wr": 0.59,
+        "cpcv_paths_clear": "15/15",
+        "decision5_per_trade_45m_payout_reading": "unavailable",
+        "est_trades_per_year": 366
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "USDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "content_id": "dfd10ee73aafabdf",
+      "horizon_minutes": 90,
+      "id": "USDJPY.sota_absstack15_m90_up.v1",
+      "lifecycle_status": "demo_venue_settled_canary",
+      "manifest": "books/USDJPY.sota_absstack15_m90_up.v1/USDJPY.sota_absstack15_m90_up.v1.manifest.json",
+      "metrics": {
+        "annual_floor_log_growth_p10": 0.8407,
+        "cpcv_mean_ev": 0.2378,
+        "cpcv_mean_wr": 0.6877,
+        "cpcv_p10_ev": 0.1197,
+        "cpcv_p10_ev_at_182": 0.1321,
+        "cpcv_p10_wr": 0.622,
+        "cpcv_paths_clear": "15/15",
+        "decision5_per_trade_90m_payout_reading": "unavailable",
+        "est_trades_per_year": 175
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "USDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
       "content_id": "456b095585e5696b",
       "horizon_minutes": 15,
       "id": "USDJPY.sota_c2nysabs_m15_up.v1",

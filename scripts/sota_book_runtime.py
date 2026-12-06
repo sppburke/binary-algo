@@ -42,6 +42,8 @@ ACTIVE_LIFECYCLE = "active"
 DEMO_CANARY_LIFECYCLE = "demo_venue_settled_canary"
 INACTIVE_LIFECYCLE = "inactive_candidate"
 NY_TZ = ZoneInfo("America/New_York")
+SOTA_SUPPORTED_HORIZONS_MINUTES: tuple[int, ...] = tuple(sorted(set(SUPPORTED_HORIZONS_MINUTES) | {45, 90}))
+VALID_SELECTION_MODES: frozenset[str] = frozenset({"platt_ev", "raw_top_cov"})
 
 REQUIRED_DEV_GATES = ("G1_cpcv", "G2_placebo", "G3_entry_delay", "G4_sign_null", "G5_payout")
 
@@ -316,6 +318,7 @@ class LoadedSotaBook:
     min_stop_out_rel_dist: float = 0.0008
     barrier_contract_type: str | None = None
     barrier_rel_half_width: float | None = None
+    selection_mode: str = "platt_ev"
 
     def side_floor(self, side: str) -> float:
         s = side.upper()
@@ -436,6 +439,8 @@ class LoadedSotaBook:
         return preds
 
     def calibrate_side_prob(self, proba_up_raw: float, side: str) -> float | None:
+        if self.selection_mode == "raw_top_cov":
+            return None
         cal = self.platt_calibration.get(side.upper())
         if not cal:
             return None
@@ -602,8 +607,12 @@ def load_sota_book(
         raise SotaBookError(f"{book_id}: empty feature_cols")
 
     horizon_minutes = int(manifest["horizon_minutes"])
-    if horizon_minutes not in SUPPORTED_HORIZONS_MINUTES or int(strategy.get("horizon_minutes", horizon_minutes)) != horizon_minutes:
+    if horizon_minutes not in SOTA_SUPPORTED_HORIZONS_MINUTES or int(strategy.get("horizon_minutes", horizon_minutes)) != horizon_minutes:
         raise SotaBookError(f"{book_id}: unsupported or mismatched horizon_minutes {horizon_minutes}")
+
+    selection_mode = str(strategy.get("selection_mode", "platt_ev"))
+    if selection_mode not in VALID_SELECTION_MODES:
+        raise SotaBookError(f"{book_id}: unsupported selection_mode {selection_mode!r}")
 
     contract_family = str(strategy.get("contract_family", "risefall"))
     if contract_family not in SUPPORTED_CONTRACT_FAMILIES:
@@ -697,6 +706,8 @@ def load_sota_book(
         for s in allowed_sides:
             if s not in floors or isinstance(floors[s], bool) or not isinstance(floors[s], (int, float)) or not math.isfinite(float(floors[s])):
                 raise SotaBookError(f"{book_id}: missing refit_cpcv_p10_floors[{s!r}]")
+            if selection_mode == "raw_top_cov":
+                continue
             cal_s = platt_cal.get(s)
             if (
                 not isinstance(cal_s, dict)
@@ -742,6 +753,7 @@ def load_sota_book(
         min_stop_out_rel_dist=min_so_dist,
         barrier_contract_type=bct_opt,
         barrier_rel_half_width=brw_opt,
+        selection_mode=selection_mode,
     )
 
 

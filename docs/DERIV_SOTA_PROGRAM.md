@@ -1161,6 +1161,65 @@ quotes on `vultr` clearing the book's payout floor). Binding terms:
   (`payout_whole_cents_ok = true`, clearing `effective_floor = 0.5525`) via `--live-smoke` (`0` buy/sell frames sent) and
   `--record-5book-activation` commits `phase1_5book_activation`.
 
+**Answer of 2026-12-05 (Owner Decision 17 — Bounded Demo-Only Option 1 Expansion to 13 Live Paper Strategies + 14th Certified Reserve).**
+Put to the owner on `2026-12-05` after the strictly DEV-only (`< 2026-08-01`) 5-gate certification sweep across untested
+high-potential strategies (`45m`/`90m` horizons, `180d` trailing rolling windows, `|ret|`-weighted Nyström + LightGBM
+stacks, `sidecal` thresholds, `raw_top_cov` top-coverage selection, and native 1s `frxAUDJPY` ticks) yielded 8 newly
+certified strategies (`2` static `USDJPY` + `6` rolling policies across `USDJPY`, `AUDNZD`, and `AUDJPY`), and answered
+by selecting **Option 1** (`"ok go with 1 but keep that strategy recorded for potential later use"`): deploy **13 live
+paper strategies** concurrently on the Mexico VPS Demo account (`--cutover option1`, `13/8/9` open/USD/JPY caps) while
+keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack) recorded in Tier-2 records as an inactive
+`certified_reserve` (excluded from both executable book indexes and the live executor roster). Binding terms:
+
+- **Strict Demo-only scope (`live_real_money_eligible: false`):** All 7 newly deployed books (`2` frozen static
+  `demo_venue_settled_canary` books in `books/SOTA_INDEX.json`: `USDJPY.sota_absstack15_m45_up.v1`,
+  `USDJPY.sota_absstack15_m90_up.v1`; plus `5` `demo_rolling_refit_canary` policies in `books/SOTA_ROLLING_INDEX.json`:
+  `AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1`, `USDJPY.sota_roll14d_m30_up.v1`,
+  `AUDNZD.sota_roll14d_stack_m30_up.v1`, `USDJPY.sota_roll14d_w180d_absstack_m60_up.v1`,
+  `AUDNZD.sota_roll14d_absret_m90_up.v1`) are strictly Demo-only. Live real-money (`CR*`/`MF*`) trading remains
+  unconditionally refused. Byte-frozen `MODEL_REGISTRY.md`, `books/INDEX.json`, `scripts/deriv_runtime_core*.py`,
+  `scripts/live_features.py`, `scripts/deriv_sota_tick_stream.py`, `scripts/deriv_ticks_download_vps.py`,
+  `scripts/sota_book_freeze.py`, and all 6 incumbent book directories remain untouched.
+- **Static admission (`USDJPY` `45m`/`90m`):** Governed by Owner Decision 1's drift amendment (`moved_up_rate = 0.5502`
+  at `45m`, `0.5640` at `90m`, `tie_rate = 0.0066` / `0.0041`) with `15/15` primary CPCV paths clearing `0.541`
+  (`p10 = 0.5900` / `0.6220`, `mean = 0.6446` / `0.6877`), disjoint-seed stability `15/15` (`p10 = 0.5908` / `0.6489`),
+  `>= 3/4` forward folds clear, frozen `2025->2026` clear (`0.5828` `n=163` / `0.6216` `n=74`), `G2` `15/15` positive
+  (`+0.0811` / `+0.1048`), `G3` `+4s/+29s` `p10 >= 0.5866` / `0.6307`, `G4` `16/16` readable rank `17/17` (`0` / `1` null
+  pass), and `G5` fixed-ratio `R = 1.80` / `1.82` positive across `15/15` paths (`min_payout_ratio = 1.80`).
+- **Rolling admission (`5` deployed policies + `1` inactive `certified_reserve` — extending Owner Decision 15 to Option 1 Demo-only cohort):**
+  Primary `+0d` `sub15` `p10_wr >= 0.541` (`>= 80%` sub-paths clear, recorded as `rolling_oos_p10_floors`), primary `+0d`
+  `ev_ci95_lo > 0`, all 4 calendar boundary shifts (`+0d/+3d/+7d/+10d`) `wr >= 0.58` & `n >= 95` (honestly noting
+  `AUDJPY 45m` & `AUDNZD 90m` had shifted offsets whose 95% bootstrap CI crossed zero at `n = 108–151`, and
+  `USDJPY 60m 180d` had `min_n = 96` and `1/16` joint null pass while ranking `17/17` with `s0 = 68.5%` / worst shift
+  `65.6%`), `G2 > 0`, `G3 +4s/+29s >= 0.541`, and `G4` `16/16` readable rank `17/17` on WR & excess with `<= 1` joint
+  null pass. All 5 new policies share incumbent `cadence_origin_utc_epoch = 1754870400`, `refit_cadence_days = 14`,
+  `max_vintage_age_days = 14`, `warmup_days = 7`, `block_val_gap_s = horizon_minutes * 60`, `settle_tol_s = 60`, and
+  `payout_edge_margin = 0.005` (`min_payout_ratio = 1.78` on `USDJPY 30m/60m`, `1.80` on `45m`, `90m`, `AUDNZD`, and
+  `AUDJPY`).
+- **Explicit `selection_mode` contract (`platt_ev` vs `raw_top_cov`) & Demo-only unrestricted collection overrides:**
+  Rolling policies with `selection_mode = "platt_ev"` enforce `require_positive_platt_slope = true` (abstaining on
+  `platt_coef <= 0`) and row-level Platt calibrated EV; policies certified under `selection_mode = "raw_top_cov"`
+  (`AUDJPY 45m`, `AUDNZD 30m`, `AUDNZD 90m`) emit `calibrated_win_prob = None`, skip Platt abstention/row-EV checks,
+  and under strict mode (`scripts/vps_preflight.py` and non-override executor runs) keep exact whole-cent stake/payout,
+  `min_payout_ratio`, `effective_floor`, `absolute_breakeven_ceiling`, and `13/8/9` open/USD/JPY caps fail-closed.
+  Matching the incumbent 6-book Demo unit (`ops/deriv-sota-6book-cutover.conf`, commit `aa77c4e`), the Option 1 Demo
+  drop-in (`ops/deriv-sota-option1-cutover.conf`) pins `13/8/9` on both `ExecStartPre` and `ExecStart` and carries the
+  owner-directed Demo-only `--demo-ignore-payout-gate` and `--demo-ignore-risk-limits` flags on `ExecStart` only
+  (refused outside `account_mode = "demo"`) for unrestricted paper win-rate collection and venue open-trade-limit
+  observation; any below-floor fill admitted under that Demo override remains classified as a strict-MVT payout-floor
+  anomaly by `scripts/deriv_live_pnl_ledger.py` (while pre-cutover 6-book fills are scoped out of the Option 1 cohort
+  at `phase1_6book_cohort_cutoff`).
+- **Operational archive, activation, & separate VPS rollout gate:** Operational trailing tick archive on `vultr` expands
+  from `145d × 7 majors` to `205d × 9 pairs` (`7` majors + `frxAUDNZD` + `frxAUDJPY`; zero holdout touches; zero US
+  workstation Deriv traffic). Option 1 cutover (`--cutover option1`, `ops/deriv-sota-option1-cutover.conf`, `13/8/9` caps,
+  `MemoryHigh=1280M` / `MemoryMax=1792M`) requires drained 6-book cohort, sealed `phase1_6book_cohort_cutoff`, strictly
+  prospective G6 anchors for all 7 added books, shared weekday NY (`08:00–15:19` America/New_York, `< 15:20` so `90m` is
+  live) 13-book `--live-smoke` receipt clearing each added book's floor, and durable `phase1_option1_activation`.
+  Zero-fill uninitialized rolling books during the initial archive ramp remain cleanly pending in
+  `scripts/deriv_live_pnl_ledger.py` (`n = 0`, `demo_rolling_g6_passed = false`) and auto-activate on the 6-hourly refit
+  timer without restarting the buyer; any filled rolling contract or persisted watermark without a valid journal still
+  fails closed.
+
 ## Open owner decisions
 
 (Decision 1 is resolved above. Its background: strategy-eval §2 treats a moved up-rate outside [0.47, 0.53] as a
