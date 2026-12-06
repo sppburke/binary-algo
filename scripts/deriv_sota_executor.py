@@ -149,7 +149,7 @@ PHASE1_5BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = (
 )
 AUDNZD_6BOOK_ID = "AUDNZD.sota_stack30_m30_up.v1"
 PHASE1_6BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_5BOOK_ORDERED_BOOK_IDS + (AUDNZD_6BOOK_ID,)
-OPTION1_13BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_6BOOK_ORDERED_BOOK_IDS + (
+OPTION1_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_6BOOK_ORDERED_BOOK_IDS + (
     "USDJPY.sota_absstack15_m45_up.v1",
     "USDJPY.sota_absstack15_m90_up.v1",
     "AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1",
@@ -157,8 +157,9 @@ OPTION1_13BOOK_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_6BOOK_ORDERED_BOOK_IDS
     "AUDNZD.sota_roll14d_stack_m30_up.v1",
     "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1",
     "AUDNZD.sota_roll14d_absret_m90_up.v1",
+    "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
 )
-OPTION1_ADDED_BOOK_IDS: tuple[str, ...] = OPTION1_13BOOK_ORDERED_BOOK_IDS[len(PHASE1_6BOOK_ORDERED_BOOK_IDS):]
+OPTION1_ADDED_BOOK_IDS: tuple[str, ...] = OPTION1_ORDERED_BOOK_IDS[len(PHASE1_6BOOK_ORDERED_BOOK_IDS):]
 SUPPORTED_CUTOVER_PROFILES: frozenset[str] = frozenset({"option1"})
 SQLITE_INT64_MIN = -(1 << 63)
 SQLITE_INT64_MAX = (1 << 63) - 1
@@ -737,17 +738,17 @@ def resolve_and_validate_sota_runtime_config(
     if require_explicit_book_ids and not parsed_books:
         raise ExecutorError("explicit non-empty --book-ids is required")
     assert parsed_books is not None
-    # Rolling 4th-book, AUDNZD 5th/6th-book, and Option 1 13-book admission are strictly gated on cutover flags!
+    # Rolling 4th-book, AUDNZD 5th/6th-book, and Option 1 14-book admission are strictly gated on cutover flags!
     if cutover_norm == "option1":
-        if tuple(parsed_books) != OPTION1_13BOOK_ORDERED_BOOK_IDS:
+        if tuple(parsed_books) != OPTION1_ORDERED_BOOK_IDS:
             raise ExecutorError(
-                f"--cutover option1 requires exact ordered 13 books {OPTION1_13BOOK_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
+                f"--cutover option1 requires exact ordered {len(OPTION1_ORDERED_BOOK_IDS)} books {OPTION1_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
             )
-        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (13, 8, 9):
+        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (14, 8, 9):
             raise ExecutorError(
-                f"--cutover option1 requires 13/8/9 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
+                f"--cutover option1 requires 14/8/9 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
             )
-        open_cap_upper = 13
+        open_cap_upper = 14
         usd_cap_upper = 8
         jpy_cap_upper = 9
     elif enforce_6book_cutover:
@@ -5169,7 +5170,7 @@ def validate_option1_activation_record(
     expected_added_books: dict[str, dict[str, Any]],
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Validate durable phase1_option1_activation record across all 7 added books."""
+    """Validate durable phase1_option1_activation record across all Option 1 added books."""
     label = PHASE1_OPTION1_ACTIVATION_KEY
     if not isinstance(rec, dict):
         raise ExecutorError(f"invalid {label}: not a JSON object")
@@ -5237,7 +5238,7 @@ def _validate_ny_smoke_receipt_for_option1(
     expected_cut6_epoch: int,
     now_epoch: int,
 ) -> dict[str, Any]:
-    """Verify non-symlink 13-book --live-smoke receipt in weekday 08:00-15:19 NY window clearing every added book floor."""
+    """Verify non-symlink Option 1 --live-smoke receipt in weekday 08:00-15:19 NY window clearing every added book floor."""
     if smoke_receipt_path.is_symlink():
         raise ExecutorError(f"symlinked smoke receipt refused: {smoke_receipt_path}")
     fd = os.open(str(smoke_receipt_path), os.O_RDONLY | os.O_NOFOLLOW)
@@ -5281,15 +5282,15 @@ def _validate_ny_smoke_receipt_for_option1(
         not isinstance(cfg_chk, dict)
         or cfg_chk.get("passed") is not True
         or cfg_chk.get("account_id_sha256") != want_acct_sha
-        or tuple(cfg_chk.get("book_ids") or ()) != OPTION1_13BOOK_ORDERED_BOOK_IDS
+        or tuple(cfg_chk.get("book_ids") or ()) != OPTION1_ORDERED_BOOK_IDS
     ):
-        raise ExecutorError("smoke receipt account or 13-book option1 configuration binding mismatch")
+        raise ExecutorError(f"smoke receipt account or {len(OPTION1_ORDERED_BOOK_IDS)}-book option1 configuration binding mismatch")
     sm_chk = next((c for c in checks if isinstance(c, dict) and c.get("check") == "network_proposal_smoke"), None)
     if not isinstance(sm_chk, dict) or sm_chk.get("passed") is not True:
         raise ExecutorError("smoke receipt missing passed network_proposal_smoke check")
     props = sm_chk.get("proposals") or []
-    if not isinstance(props, list) or len(props) != len(OPTION1_13BOOK_ORDERED_BOOK_IDS):
-        raise ExecutorError(f"smoke receipt must include proposal results for all {len(OPTION1_13BOOK_ORDERED_BOOK_IDS)} ordered books")
+    if not isinstance(props, list) or len(props) != len(OPTION1_ORDERED_BOOK_IDS):
+        raise ExecutorError(f"smoke receipt must include proposal results for all {len(OPTION1_ORDERED_BOOK_IDS)} ordered books")
     props_by_id: dict[str, dict[str, Any]] = {}
     for p_ent in props:
         if (
@@ -5305,8 +5306,8 @@ def _validate_ny_smoke_receipt_for_option1(
         if p_ask != 100 or p_pay <= p_ask:
             raise ExecutorError(f"smoke receipt invalid stake/payout cents for {p_ent.get('book_id')!r}")
         props_by_id[p_ent["book_id"]] = p_ent
-    if tuple(p.get("book_id") for p in props) != OPTION1_13BOOK_ORDERED_BOOK_IDS:
-        raise ExecutorError("smoke receipt proposals do not match exact ordered 13 Option 1 book IDs")
+    if tuple(p.get("book_id") for p in props) != OPTION1_ORDERED_BOOK_IDS:
+        raise ExecutorError(f"smoke receipt proposals do not match exact ordered {len(OPTION1_ORDERED_BOOK_IDS)} Option 1 book IDs")
 
     added_quotes: dict[str, dict[str, int]] = {}
     for bid in OPTION1_ADDED_BOOK_IDS:
@@ -5340,7 +5341,7 @@ def assert_option1_cutover_activated(
     expected_added_books: dict[str, dict[str, Any]],
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Verify valid 3/4/5/6-book cutoffs, prospective anchors for all 7 added books, AND phase1_option1_activation."""
+    """Verify valid 3/4/5/6-book cutoffs, prospective anchors for all Option 1 added books, AND phase1_option1_activation."""
     cut6 = assert_option1_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
     cut6_ep = int(cut6["cutoff_epoch"])
     anchor_starts: dict[str, str] = {}
@@ -5401,7 +5402,7 @@ def record_option1_activation(
     pw_home: Path | None = None,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Durably record Option 1 (13-book) activation after verifying drain, 6-book cutoff, 7 anchors, and NY smoke receipt."""
+    """Durably record Option 1 (14-book) activation after verifying drain, 6-book cutoff, added anchors, and NY smoke receipt."""
     if account_mode != "demo" or not is_valid_demo_account_id(account_id):
         raise ExecutorError("--record-option1-activation requires a concrete demo account")
     validate_credential_isolation_receipt(
@@ -5478,7 +5479,7 @@ def record_option1_activation(
             rec = {
                 "schema": "sota-option1-activation/v1",
                 "account_id": account_id,
-                "ordered_book_ids": list(OPTION1_13BOOK_ORDERED_BOOK_IDS),
+                "ordered_book_ids": list(OPTION1_ORDERED_BOOK_IDS),
                 "six_book_cutoff_epoch": cut6_ep,
                 "six_book_cutoff_utc": cut6_rec["cutoff_utc"],
                 "ny_smoke_captured_utc": smoke_meta["captured_utc"],
@@ -5660,7 +5661,7 @@ def seal_6book_cohort_cutoff(
     receipt_path: Path,
     pw_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Durably seal the 6-book (6/4/4) observation cutoff in sota_risk_state prior to any Option 1 (13-book) cutover."""
+    """Durably seal the 6-book (6/4/4) observation cutoff in sota_risk_state prior to any Option 1 (14-book) cutover."""
     return _seal_cohort_cutoff(
         cli_flag="--seal-6book-cohort-cutoff",
         state_key="phase1_6book_cohort_cutoff",

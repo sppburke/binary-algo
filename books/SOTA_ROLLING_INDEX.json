@@ -131,8 +131,30 @@
       },
       "model_kind": "nystroem-ens",
       "pair": "AUDNZD"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "fef84cf189657e3d",
+      "horizon_minutes": 60,
+      "id": "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1/AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_60m_payout_reading": "unavailable",
+        "est_trades_per_year": 460.6,
+        "rolling_oos_mean_ev": 0.1507,
+        "rolling_oos_p10_ev": 0.0167,
+        "rolling_oos_p10_wr": 0.5586,
+        "rolling_oos_paths_clear": "14/15",
+        "rolling_oos_primary_wr": 0.6323
+      },
+      "model_kind": "nystroem-ens",
+      "pair": "AUDNZD"
     }
   ],
-  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05)",
+  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05) + Owner Decision 18 (2026-12-06)",
   "schema": "sota-rolling-book-index/v1"
 }

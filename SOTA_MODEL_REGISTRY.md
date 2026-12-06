@@ -26,7 +26,7 @@ All deployable SOTA books are registered in [SOTA_INDEX.json](books/SOTA_INDEX.j
 
 ---
 
-## 1b. Certified Rolling-Refit Policies (`books/SOTA_ROLLING_INDEX.json`, Demo-Only under Owner Decisions 15 & 17)
+## 1b. Certified Rolling-Refit Policies (`books/SOTA_ROLLING_INDEX.json`, Demo-Only under Owner Decisions 15, 17 & 18)
 
 | Policy Book ID (`policy_content_id`) | Key | Architecture, Window & Mode | DEV `+0d` Rolling-OOS & `sub15` Floor | G2 / G3 / G4 (`16x` Sign-Null) | Floor & Dossier |
 |---|---|---|---|---|---|
@@ -36,6 +36,7 @@ All deployable SOTA books are registered in [SOTA_INDEX.json](books/SOTA_INDEX.j
 | `AUDNZD.sota_roll14d_stack_m30_up.v1` (`5dcfe37d83f453bb`) | `[AUDNZD·30m·UP]` | 14d/`120d` `nystroem-lgb-stack` (`core70`, `sym`, `uniform`, `raw_top_cov`, `cov=0.04`) | `n=258`, `wr=0.6473`, `ev=+0.1781`, `sub15` `15/15` `p10=0.6000` | `G2 +0.1325`, `G3 +4s 0.6395/+29s 0.6357`, `G4 17/17` (`0/16` joint) | `min_payout=1.80`; `results/json/deriv_5gate_AUDNZD_sota_roll14d_stack_m30_up_v1_result.json` |
 | `USDJPY.sota_roll14d_w180d_absstack_m60_up.v1` (`1217574e94b9eafa`) | `[USDJPY·60m·UP]` | 14d/`180d` `nystroem-lgb-stack` (`core66`, `sidecal`, `absret`, `platt_ev`, `cov=0.04`) | `n=108`, `wr=0.6852`, `ev=+0.2470`, `sub15` `12/12` `p10=0.6534` | `G2 +0.1084`, `G3 +4s 0.6852/+29s 0.6944`, `G4 17/17` (`1/16` joint) | `min_payout=1.78`; `results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m60_up_v1_result.json` |
 | `AUDNZD.sota_roll14d_absret_m90_up.v1` (`85b360d430423291`) | `[AUDNZD·90m·UP]` | 14d/`120d` `nystroem-ens` (`core70`, `sym`, `absret`, `raw_top_cov`, `cov=0.04`) | `n=118`, `wr=0.6441`, `ev=+0.1722`, `sub15` `15/15` `p10=0.5986` | `G2 +0.1067`, `G3 +4s/+29s 0.6186`, `G4 17/17` (`0/16` joint) | `min_payout=1.80`; `results/json/deriv_5gate_AUDNZD_sota_roll14d_absret_m90_up_v1_result.json` |
+| `AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1` (`fef84cf189657e3d`) | `[AUDNZD·60m·UP]` | 14d/`180d` `nystroem-ens` (`core70`, `sidecal`, `uniform`, `raw_top_cov`, `cov=0.06`) | `n=155`, `wr=0.6323`, `ev=+0.1507`, `sub15` `14/15` `p10=0.5586` | `G2 +0.1069` (`min +0.0629`), `G3 +4s 0.6258/+29s 0.6065`, `G4 17/17` (`0/16` joint) | `min_payout=1.80`; `results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json` |
 
 ### 1c. Certified Reserve Strategies (Inactive — Strictly Excluded from Both Executable Indexes & Executor Roster)
 

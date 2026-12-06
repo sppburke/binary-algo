@@ -1,0 +1,101 @@
+{
+  "allowed_sides": [
+    "UP"
+  ],
+  "artifacts": [
+    {
+      "bytes": 2421,
+      "file": "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1_policy.json",
+      "sha256": "f60b61aeb78cf660f38ce939974fce0cd58fd69cff357ca8535e028034d60c09"
+    }
+  ],
+  "book_mode": "rolling_refit",
+  "content_id": "fef84cf189657e3d",
+  "created_utc": "2026-12-06T08:19:40Z",
+  "gate_certificates": {
+    "G1_rolling_oos": {
+      "est_trades_per_year": 460.6,
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+      "evidence_sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+      "min_shift_n": 143,
+      "min_shift_wr": 0.594406,
+      "note": "Overlapping C(6,2) rolling sub-block pair-paths on causal 14d/180d DEV stream (<2026-08-01); NOT strict_certificate CPCV.",
+      "p10_wr": 0.558621,
+      "passed": true,
+      "paths_clear_0541": 14,
+      "paths_counted": 15,
+      "primary_ev": 0.15071,
+      "primary_ev_ci95": [
+        0.021548,
+        0.279871
+      ],
+      "primary_n": 155,
+      "primary_wr": 0.632258,
+      "protocol_amendment": "Owner Decision 18 (2026-12-06)"
+    },
+    "G2_placebo": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+      "evidence_sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+      "min_shift_excess_hr_rv": 0.062918,
+      "passed": true,
+      "paths_positive": 15,
+      "primary_excess_hour_vol": 0.10688,
+      "verdict": "SKILL BEYOND DRIFT TIMING"
+    },
+    "G3_entry_delay": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+      "evidence_sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+      "min_shift_d29_wr": 0.606452,
+      "min_shift_d4_wr": 0.594406,
+      "passed": true,
+      "verdict_delay": "OPERATIONALLY ROBUST",
+      "verdict_staleness": "NOT A STALE-FEED ARTIFACT"
+    },
+    "G4_sign_null": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+      "evidence_sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+      "null_joint_passes": 0,
+      "null_max_wr": 0.595506,
+      "null_protocol": "circular_week_shift_donor_interval_purged_with_receiver_time_causal_blocks",
+      "passed": true,
+      "rank_excess_hr_rv": "17/17",
+      "rank_wr": "17/17",
+      "readable_nulls": 16
+    },
+    "G5_payout": {
+      "decision5_per_trade_60m_payout_reading": "unavailable",
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+      "evidence_sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+      "mean_ev": 0.15071,
+      "min_payout_ratio": 1.8,
+      "p10_ev": 0.01669,
+      "passed": true,
+      "quoted_payout_ratio": 1.82,
+      "verdict": "PAYOUT-CLEARED"
+    },
+    "G6_holdout_or_prospective": {
+      "live_real_money_eligible": false,
+      "mode": "prospective_demo_venue_settled_rotating_vintage",
+      "passed": false,
+      "reason": "Demo-only rotating-vintage canary under Owner Decision 18 (2026-12-06); requires >=50 prospective Demo VENUE_SETTLED trades with EV CI95_lo > 0 verified against canonical transitions.jsonl; never authorizes live CR* trading."
+    }
+  },
+  "horizon_minutes": 60,
+  "id": "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
+  "lifecycle_status": "demo_rolling_refit_canary",
+  "metrics": {
+    "decision5_per_trade_60m_payout_reading": "unavailable",
+    "est_trades_per_year": 460.6,
+    "rolling_oos_mean_ev": 0.1507,
+    "rolling_oos_p10_ev": 0.0167,
+    "rolling_oos_p10_wr": 0.5586,
+    "rolling_oos_paths_clear": "14/15",
+    "rolling_oos_primary_wr": 0.6323
+  },
+  "model_kind": "nystroem-ens",
+  "pair": "AUDNZD",
+  "protocol_amendment": "Owner Decision 18 (2026-12-06)",
+  "schema": "sota-book-manifest/v1",
+  "settlement_substrate": "deriv_1s_ticks",
+  "summary": "[AUDNZD\u00b760m\u00b7UP] Bounded Demo-only 14d trailing-180d causal rolling-refit policy (nystroem-ens, core70, weighting=uniform, threshold=sidecal, selection=raw_top_cov, cov=0.06, min_payout=1.80) under Owner Decision 18 (2026-12-06). DEV +0d wr=0.6323 (n=155, sub15 p10=0.5586), G4 rank 17/17 (joint_passes=0/16)."
+}

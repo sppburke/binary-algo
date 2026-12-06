@@ -1219,6 +1219,51 @@ keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack)
   `scripts/deriv_live_pnl_ledger.py` (`n = 0`, `demo_rolling_g6_passed = false`) and auto-activate on the 6-hourly refit
   timer without restarting the buyer; any filled rolling contract or persisted watermark without a valid journal still
   fails closed.
+- **Decision 18 (2026-12-06) — Standing Demo Auto-Promotion Authorization, Option A 4-Track Research Closure, & Pre-Cutover Option 1 Expansion to 14 Live Paper Strategies (`14/8/9`):**
+  On 2026-12-05T22:00-06:00 the owner approved Option A local-disk-only DEV (`< 2026-08-01`, zero holdout touches, zero
+  US workstation Deriv traffic) research across 4 tracks (`4,428` RTX 5050 GPU discovery arms + `21` exact-CPU full
+  5-gate certifications, archived under `/mnt/data/deriv-sota-lab/archive/option_a_20261206/{screens,certs}/`) and
+  granted standing authorization to automatically deploy newly certified, recommended strategies to Demo paper trading
+  once all verification gates pass (strictly Demo-only, `live_real_money_eligible = false`, never real money).
+  - **Exhaustive Option A negative closures (do not re-mine):**
+    - **Gold (`frxXAUUSD`, Track 2):** Evaluated at Deriv's true quoted `1.737` payout (`57.57%` breakeven, per
+      `step0_quotes_barriers_multipliers.json` `30m–120m PUT = 1.735–1.738`, not `1.82`): `1,224` GPU arms (`15m–120m`,
+      both directions, static & `60d/120d/180d` rolling) + exact-CPU `45m DOWN` yielded **`0` certified survivors** (lone
+      `gpu_xgb` `120m DOWN` screen blip at `worst_wr = 57.76%` is non-deployable noise at the `57.57%` breakeven line).
+    - **5 Major Stock Indices (`OTC_NDX`, `OTC_SPC`, `OTC_GDAXI`, `OTC_DJI`, `OTC_FTSE`, Track 3):** `2,736` GPU arms
+      (`15m–60m`, `1.80` payout) yielded `0/432` (`OTC_DJI`, `OTC_FTSE`), `0/624` (`OTC_GDAXI`, `OTC_NDX`), and `1/624`
+      (`OTC_SPC 30m UP` `w180d`), which failed exact-CPU 5-gate (`worst_wr = 54.63%`, `min_n = 77`) -> **`0` certified
+      survivors**.
+    - **2-Hour FX (`USDJPY`, `AUDNZD`, `AUDJPY` `120m`, Track 4):** `468` GPU arms + `12` exact-CPU full 5-gate runs
+      yielded **`0` promoted strategies**. `AUDNZD 120m` & `AUDJPY 120m` failed `G1`/`G2`/`G5`; static `USDJPY 120m`
+      failed `G1` (`0/4` forward folds); `USDJPY 120m` rolling `ens5`/`stack`/`absstack` failed `G2` or `G4` (`16/17`
+      `G2` rank or `2/16` null joint passes); and `USDJPY 120m w180d absret platt_ev` failed the strict Option 1 rolling
+      packager recompute (`scripts/build_sota_option1_books.py`) on shift `+10d` aggregate `min_shift_g2` (`-0.0057`
+      below the `61.86%` always-UP drift baseline) and `min_shift_n` (`93 < 95`), with shift `+10d` diagnostics also
+      degrading (`sub15_p10 = 0.5395 < 0.541`, `fresh_midchg_le2s = 0.5306`) — fail closed with zero gate relaxation.
+  - **Single Certified Option A Promotion (`AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1`, `content_id = fef84cf189657e3d`):**
+    Track 1 (`AUDNZD 45m/60m 180d`) certified `[AUDNZD·60m·UP]` 14d trailing-`180d` causal rolling 5-seed RBF Nyström
+    (`nystroem-ens`, `core70`, `sidecal`, `uniform`, `raw_top_cov`, `cov = 0.06`, `min_payout_ratio = 1.80`,
+    `results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json`, `sha256 = d9dca5bc5e5af67c...`),
+    passing all 5 DEV gates AND every strict packager recompute check with zero rule relaxation (`+0d` `n = 155`,
+    `wr = 0.6323`, `ev@1.82 = +0.1507`, `ci95 = [+0.0215, +0.2799]`, `sub15` `14/15` clear `p10 = 0.5586`, `15/15`
+    `G2 > 0`; all 4 calendar shifts `wr = 0.5944–0.6438`, `min_n = 143`, `min_g2 = +0.0629` over a drift-free
+    `52.5%–53.1%` baseline; `G3 +4s = 0.6258 / +29s = 0.6065`; `G4` `16/16` readable `rank_wr = 17/17`, `rank_g2 = 17/17`,
+    `0/16` joint nulls; vs 13-book Option 1 baseline on 90 common active days: `corr = 0.1706`, zero USD/JPY exposure,
+    `+$65.41/yr`, Calmar `40.89 -> 44.60` with unchanged `$17.60` max drawdown). Sibling `sym cov = 0.06` also passed
+    5-gate with slightly higher primary (`63.91%`) and worst-shift (`61.98%`) win rates, but `sidecal` was selected for
+    stronger sample support (`n = 155` / `min_n = 143` vs `133` / `121`), `15/15` vs `14/15` positive `G2` sub-paths,
+    lower 13-book correlation (`0.1706` vs `0.1877`), higher annualized profit (`+$65.41` vs `+$60.76/yr`), and higher
+    portfolio Sharpe/Calmar; `sym` stays archived unshipped.
+  - **Pre-Cutover Option 1 Amendment (`13 -> 14` Live Paper Strategies, `14/8/9` Caps):** Because `vultr` has not yet cut
+    over from `6book` to `option1` (zero `phase1_6book_cohort_cutoff`, zero `phase1_option1_activation`, zero `option1`
+    fills), `--cutover option1` (`scripts/deriv_sota_executor.py`, `scripts/deriv_live_pnl_ledger.py`,
+    `ops/deriv-sota-option1-cutover.conf`, `ops/deriv-sota-rolling-refit.service`) is amended cleanly in place from 13 to
+    **14 live paper strategies** (`7` static + `7` rolling, `14/8/9` open/USD/JPY caps, shared weekday NY `< 15:20`
+    smoke window unchanged since max horizon stays `90m`, existing `205d × 9 pairs` tick archive unchanged; 14th certified
+    reserve `USDJPY.sota_roll14d_stack_m45_up.v1` remains inactive and excluded from both indexes). Suite #34 explicitly
+    verifies `scripts/deriv_live_pnl_ledger.py` enforces each rolling policy's `1.80` payout floor (`AUDNZD_60m`,
+    `AUDJPY_45m`, `AUDNZD_90m`).
 
 ## Open owner decisions
 

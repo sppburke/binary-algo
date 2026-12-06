@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Reproducible zero-pickle Option 1 packager: 2 static USDJPY books + 5 rolling policies + 14th reserve dossier.
+"""Reproducible zero-pickle Option 1 packager: 2 static USDJPY books + 6 rolling policies + certified reserve dossier.
 
 Strictly DEV-only (< 2026-08-01T00:00:00Z, zero holdout touches, zero network):
-1. Authenticates all 8 archived DEV 5-gate certification dossiers by exact SHA-256 (O_NOFOLLOW) and
-   copies them byte-for-byte into results/json/deriv_5gate_*_result.json (including the 14th certified
+1. Authenticates all 9 archived DEV 5-gate certification dossiers by exact SHA-256 (O_NOFOLLOW) and
+   copies them byte-for-byte into results/json/deriv_5gate_*_result.json (including the certified
    reserve USDJPY 45m rolling 120d dossier, which stays strictly outside books/ and both indexes).
 2. Fail-closed recomputes all 5 DEV gate predicates directly from raw per-path / per-shift arrays under
-   Owner Decision 1 + Owner Decision 15 + Owner Decision 17 (Demo-only, live_real_money_eligible=false).
+   Owner Decisions 1, 15, 17, and 18 (Demo-only, live_real_money_eligible=false).
 3. Deterministically fits and freezes the 2 static USDJPY books (`USDJPY.sota_absstack15_m45_up.v1` and
    `USDJPY.sota_absstack15_m90_up.v1`) via sota_book_freeze.freeze_sota_book with full 7-input <1e-11
-   reload parity verification and atomic books/SOTA_INDEX.json publication.
-4. Publishes the 5 new rolling policy bundles under books/<book_id>/ and atomically updates
-   books/SOTA_ROLLING_INDEX.json (keeping incumbent USDJPY.sota_roll14d_m60_up.v1 byte-identical) and
-   verifies every policy loads cleanly through sota_rolling_runtime.load_rolling_policy.
+   reload parity verification and atomic books/SOTA_INDEX.json publication (skipped under --rolling-only).
+4. Publishes the 6 new rolling policy bundles under books/<book_id>/ and atomically updates
+   books/SOTA_ROLLING_INDEX.json (keeping incumbent USDJPY.sota_roll14d_m60_up.v1 and existing published
+   bundles byte-identical under --rolling-only) and verifies every policy loads cleanly through
+   sota_rolling_runtime.load_rolling_policy.
 """
 
 from __future__ import annotations
@@ -79,6 +80,7 @@ from sota_rolling_runtime import (
 )
 
 DEFAULT_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/untested_highpot_20261205/certs")
+OPTION_A_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_a_20261206/certs")
 NY_TZ = ZoneInfo("America/New_York")
 PROGRAM_HURDLE_WR = 0.541
 DEV_REF_PAYOUT = 1.82
@@ -86,6 +88,7 @@ PAYOUT_EDGE_MARGIN = 0.005
 TOL_S = 60
 CADENCE_ORIGIN_UTC_EPOCH = 1754870400  # 2025-08-11T00:00:00Z (shared with incumbent USDJPY 60m rolling)
 PROTOCOL_AMENDMENT_17 = "Owner Decision 17 (2026-12-05)"
+PROTOCOL_AMENDMENT_18 = "Owner Decision 18 (2026-12-06)"
 
 LGB_PARAMS_BASE: dict[str, Any] = {
     "n_estimators": 250,
@@ -213,6 +216,25 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "sha256": "726e4a85b62e9269745578f8563003e3d546d76ddacddcdc8a33109506882c78",
     },
     {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 60,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core70",
+        "train_days": 180,
+        "cov": 0.06,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_18,
+        "archive_dir": OPTION_A_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_AUDNZD_m60_up_w180d_ens5_sidecal06_raw.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_ens5_m60_up_v1_result.json",
+        "sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
+    },
+    {
         "role": "reserve",
         "book_id": "USDJPY.sota_roll14d_stack_m45_up.v1",
         "pair": "USDJPY",
@@ -246,7 +268,8 @@ def _sync_and_verify_dossier(
         if got_sha != want_sha:
             raise SotaBookError(f"{spec['book_id']}: existing {dst} SHA-256 {got_sha} != {want_sha}")
     else:
-        src = archive_certs_dir / spec["archive_file"]
+        src_dir = Path(spec.get("archive_dir") or archive_certs_dir)
+        src = src_dir / spec["archive_file"]
         raw, _, got_sha = _read_regular_nofollow_bytes(src)
         if got_sha != want_sha:
             raise SotaBookError(f"{spec['book_id']}: archive {src} SHA-256 {got_sha} != {want_sha}")
@@ -375,6 +398,10 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     ):
         raise SotaBookError(f"{bid}: rolling dossier metadata mismatch")
 
+    gates = dossier.get("gates") or {}
+    if not all(gates.get(gk) is True for gk in ("G1", "G2", "G3", "G4", "G5")):
+        raise SotaBookError(f"{bid}: rolling dossier gates not all True ({gates})")
+
     shifts = dossier.get("shifts") or {}
     if set(shifts.keys()) != {"0", "3", "7", "10"}:
         raise SotaBookError(f"{bid}: expected 4 calendar boundary shifts 0/3/7/10")
@@ -382,12 +409,23 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     s0 = shifts["0"]
     sub15 = s0.get("sub15") or {}
     sub15_p10 = float(sub15["p10_wr"])
+    sub15_p10_ev = float(sub15["p10_ev"])
     sub15_clear = int(sub15["paths_clear_0541"])
     sub15_counted = int(sub15["paths_counted"])
-    if sub15_counted < 12 or sub15_p10 < PROGRAM_HURDLE_WR or sub15_clear / max(1, sub15_counted) < 0.80:
+    sub15_g2_pos = int(sub15["g2_paths_pos"])
+    if (
+        sub15_counted < 12
+        or sub15_p10 < PROGRAM_HURDLE_WR
+        or sub15_p10_ev <= 0.0
+        or sub15_clear / max(1, sub15_counted) < 0.80
+        or sub15_g2_pos < 12
+    ):
         raise SotaBookError(f"{bid}: +0d sub15 recompute failed ({sub15})")
     if float(s0["ev_ci95"][0]) <= 0.0:
         raise SotaBookError(f"{bid}: +0d ev_ci95_lo <= 0 ({s0['ev_ci95']})")
+    fresh0 = s0.get("freshness") or {}
+    if int(fresh0.get("fresh_midchg_le2s_n", 0)) < 30 or float(fresh0.get("fresh_midchg_le2s_wr", 0.0)) < PROGRAM_HURDLE_WR:
+        raise SotaBookError(f"{bid}: +0d fresh_midchg_le2s check failed ({fresh0})")
 
     min_shift_wr = min(float(shifts[k]["wr"]) for k in ("0", "3", "7", "10"))
     min_shift_n = min(int(shifts[k]["n"]) for k in ("0", "3", "7", "10"))
@@ -726,6 +764,7 @@ def _publish_rolling_policy_bundle(
 ) -> dict[str, Any]:
     bid = spec["book_id"]
     hm = int(spec["horizon_minutes"])
+    proto_amend = str(spec.get("protocol_amendment") or PROTOCOL_AMENDMENT_17)
     req_pos_platt = spec["selection_mode"] == "platt_ev"
     evidence_rel = str(dossier_path.resolve().relative_to(repo_root.resolve()))
     created_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -734,7 +773,7 @@ def _publish_rolling_policy_bundle(
         "schema": SOTA_ROLLING_POLICY_SCHEMA,
         "book_id": bid,
         "book_mode": ROLLING_BOOK_MODE,
-        "protocol_amendment": PROTOCOL_AMENDMENT_17,
+        "protocol_amendment": proto_amend,
         "pair": spec["pair"],
         "horizon_minutes": hm,
         "allowed_sides": ["UP"],
@@ -784,7 +823,7 @@ def _publish_rolling_policy_bundle(
         "schema": SOTA_MANIFEST_SCHEMA,
         "id": bid,
         "book_mode": ROLLING_BOOK_MODE,
-        "protocol_amendment": PROTOCOL_AMENDMENT_17,
+        "protocol_amendment": proto_amend,
         "pair": spec["pair"],
         "horizon_minutes": hm,
         "allowed_sides": ["UP"],
@@ -799,7 +838,7 @@ def _publish_rolling_policy_bundle(
         "gate_certificates": {
             "G1_rolling_oos": {
                 "passed": True,
-                "protocol_amendment": PROTOCOL_AMENDMENT_17,
+                "protocol_amendment": proto_amend,
                 "evidence_json": evidence_rel,
                 "evidence_sha256": dossier_sha,
                 "primary_n": recomp["primary_n"],
@@ -862,7 +901,7 @@ def _publish_rolling_policy_bundle(
                 "live_real_money_eligible": False,
                 "mode": "prospective_demo_venue_settled_rotating_vintage",
                 "reason": (
-                    f"Demo-only rotating-vintage canary under {PROTOCOL_AMENDMENT_17}; requires >=50 prospective "
+                    f"Demo-only rotating-vintage canary under {proto_amend}; requires >=50 prospective "
                     "Demo VENUE_SETTLED trades with EV CI95_lo > 0 verified against canonical transitions.jsonl; "
                     "never authorizes live CR* trading."
                 ),
@@ -873,7 +912,7 @@ def _publish_rolling_policy_bundle(
             f"[{spec['pair']}·{hm}m·UP] Bounded Demo-only 14d trailing-{spec['train_days']}d causal rolling-refit policy "
             f"({spec['model_kind']}, {spec['feature_set']}, weighting={spec['sample_weighting']}, "
             f"threshold={spec['threshold_mode']}, selection={spec['selection_mode']}, cov={spec['cov']:.2f}, "
-            f"min_payout={spec['min_payout_ratio']:.2f}) under {PROTOCOL_AMENDMENT_17}. "
+            f"min_payout={spec['min_payout_ratio']:.2f}) under {proto_amend}. "
             f"DEV +0d wr={recomp['primary_wr']:.4f} (n={recomp['primary_n']}, sub15 p10={recomp['sub15_p10_wr']:.4f}), "
             f"G4 rank {recomp['g4_rank_wr']} (joint_passes={recomp['g4_joint_passes']}/16)."
         ),
@@ -904,8 +943,11 @@ def build_all(
     repo_root: Path = REPO_ROOT,
     archive_certs_dir: Path = DEFAULT_ARCHIVE_CERTS_DIR,
     allow_overwrite: bool = False,
+    rolling_only: bool = False,
 ) -> dict[str, Any]:
-    # 1. Authenticate & copy all 8 DEV cert dossiers (7 Option 1 + 14th reserve) and recompute all 5 DEV gates
+    if rolling_only and allow_overwrite:
+        raise SotaBookError("--rolling-only refuses --allow-overwrite to preserve existing published bundles byte-identically")
+    # 1. Authenticate & copy all DEV cert dossiers (Option 1 + reserve) and recompute all 5 DEV gates
     verified: dict[str, dict[str, Any]] = {}
     for spec in DOSSIER_SPECS:
         dst_p, dossier, d_sha = _sync_and_verify_dossier(
@@ -919,50 +961,54 @@ def build_all(
         verified[spec["book_id"]] = {"spec": spec, "path": dst_p, "sha256": d_sha, "recomp": recomp}
         print(f"[build_option1] Verified DEV 5-gate dossier ({spec['role']}): {spec['book_id']} sha256={d_sha[:12]}", flush=True)
 
-    # 2. Load pinned <2026-08-01 USDJPY DEV dataset + 1s ticks ONCE and freeze the 2 static books
-    print("[build_option1] Loading pinned <2026-08-01 USDJPY DEV dataset + 1s ticks...", flush=True)
-    dev_manifest = load_pinned_dev_manifest(DEFAULT_DEV_DATASET_DIR)
-    df_dev = load_pinned_dev_parquet("USDJPY", DEFAULT_DEV_DATASET_DIR)
-    dataset_sha = str(PINNED_DEV_PARQUETS["USDJPY"][1])
-    fcols_core66 = select_core66_columns(df_dev)
-    ts_ticks, px_ticks, _ = load_pinned_dev_ticks(
-        "USDJPY",
-        dev_dir=DEFAULT_DEV_DATASET_DIR,
-        ticks_root=DEFAULT_TICKS_ROOT,
-        manifest=dev_manifest,
-    )
-    ticks_sha = str(DEV_MANIFEST_SHA256)
-
+    # 2. Load pinned <2026-08-01 USDJPY DEV dataset + 1s ticks ONCE and freeze the 2 static books (skipped under --rolling-only)
     static_out: dict[str, Any] = {}
-    for spec in DOSSIER_SPECS:
-        if spec["role"] != "static":
-            continue
-        bid = spec["book_id"]
-        v = verified[bid]
-        print(f"[build_option1] Fitting & freezing static {bid}...", flush=True)
-        m_path = _freeze_static_usdjpy_absstack15(
-            spec,
-            dossier_path=v["path"],
-            dossier_sha=v["sha256"],
-            recomp=v["recomp"],
-            df_dev=df_dev,
-            fcols=fcols_core66,
-            ts_ticks=ts_ticks,
-            px_ticks=px_ticks,
-            dataset_sha=dataset_sha,
-            ticks_sha=ticks_sha,
-            allow_overwrite=allow_overwrite,
-            repo_root=repo_root,
+    fcols_core66: list[str] | None = None
+    if not rolling_only:
+        print("[build_option1] Loading pinned <2026-08-01 USDJPY DEV dataset + 1s ticks...", flush=True)
+        dev_manifest = load_pinned_dev_manifest(DEFAULT_DEV_DATASET_DIR)
+        df_dev = load_pinned_dev_parquet("USDJPY", DEFAULT_DEV_DATASET_DIR)
+        dataset_sha = str(PINNED_DEV_PARQUETS["USDJPY"][1])
+        fcols_core66 = select_core66_columns(df_dev)
+        ts_ticks, px_ticks, _ = load_pinned_dev_ticks(
+            "USDJPY",
+            dev_dir=DEFAULT_DEV_DATASET_DIR,
+            ticks_root=DEFAULT_TICKS_ROOT,
+            manifest=dev_manifest,
         )
-        man = json.loads(m_path.read_text(encoding="utf-8"))
-        static_out[bid] = {"content_id": man["content_id"], "manifest": str(m_path)}
+        ticks_sha = str(DEV_MANIFEST_SHA256)
 
-    # 3. Publish the 5 new rolling policies using canonical core66 / core70 ordered columns
+        for spec in DOSSIER_SPECS:
+            if spec["role"] != "static":
+                continue
+            bid = spec["book_id"]
+            v = verified[bid]
+            print(f"[build_option1] Fitting & freezing static {bid}...", flush=True)
+            m_path = _freeze_static_usdjpy_absstack15(
+                spec,
+                dossier_path=v["path"],
+                dossier_sha=v["sha256"],
+                recomp=v["recomp"],
+                df_dev=df_dev,
+                fcols=fcols_core66,
+                ts_ticks=ts_ticks,
+                px_ticks=px_ticks,
+                dataset_sha=dataset_sha,
+                ticks_sha=ticks_sha,
+                allow_overwrite=allow_overwrite,
+                repo_root=repo_root,
+            )
+            man = json.loads(m_path.read_text(encoding="utf-8"))
+            static_out[bid] = {"content_id": man["content_id"], "manifest": str(m_path)}
+
+    # 3. Publish rolling policies using canonical core66 / core70 ordered columns
     incumbent_roll_pol = json.loads(
         (repo_root / "books" / "USDJPY.sota_roll14d_m60_up.v1" / "USDJPY.sota_roll14d_m60_up.v1_policy.json").read_text(encoding="utf-8")
     )
     core66_cols = list(incumbent_roll_pol["feature_cols"])
-    if core66_cols != fcols_core66:
+    if len(core66_cols) != 66 or len(set(core66_cols)) != 66:
+        raise SotaBookError(f"unexpected core66 width {len(core66_cols)}")
+    if fcols_core66 is not None and core66_cols != fcols_core66:
         raise SotaBookError("core66 ordered feature list drift between incumbent rolling policy and dataset_dev_v0.1")
     incumbent_cross_strat = json.loads(
         (repo_root / "books" / "AUDNZD.sota_stack30_m30_up.v1" / "AUDNZD.sota_stack30_m30_up.v1_strategy.json").read_text(encoding="utf-8")
@@ -987,34 +1033,37 @@ def build_all(
         if spec["role"] != "rolling":
             continue
         bid = spec["book_id"]
-        v = verified[bid]
-        fcols_use = core66_cols if spec["feature_set"] == "core66" else core70_cols
-        ent = _publish_rolling_policy_bundle(
-            spec,
-            dossier_path=v["path"],
-            dossier_sha=v["sha256"],
-            recomp=v["recomp"],
-            feature_cols=fcols_use,
-            repo_root=repo_root,
-        )
+        if not allow_overwrite and bid in by_id_existing and (repo_root / "books" / bid / f"{bid}.manifest.json").is_file():
+            ent = by_id_existing[bid]
+        else:
+            v = verified[bid]
+            fcols_use = core66_cols if spec["feature_set"] == "core66" else core70_cols
+            ent = _publish_rolling_policy_bundle(
+                spec,
+                dossier_path=v["path"],
+                dossier_sha=v["sha256"],
+                recomp=v["recomp"],
+                feature_cols=fcols_use,
+                repo_root=repo_root,
+            )
         new_rolling_entries.append(ent)
         rolling_out[bid] = {"content_id": ent["content_id"], "manifest": ent["manifest"]}
 
     updated_r_idx = {
         "schema": SOTA_ROLLING_INDEX_SCHEMA,
-        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17}",
+        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18}",
         "books": new_rolling_entries,
     }
     atomic_write_file_bytes(r_idx_path, serialize_sota_strategy_bytes(updated_r_idx), mode=0o644, sync_parent=True)
 
-    # 4. Self-verify every rolling policy via canonical loader & assert 14th reserve stays strictly excluded!
+    # 4. Self-verify every rolling policy via canonical loader & assert certified reserve stays strictly excluded!
     for ent in new_rolling_entries:
         pol_loaded = load_rolling_policy(ent["id"], repo_root=repo_root, allow_demo_canary=True)
         if pol_loaded.content_id != ent["content_id"]:
             raise SotaBookError(f"{ent['id']}: reloaded content_id mismatch")
     reserve_id = "USDJPY.sota_roll14d_stack_m45_up.v1"
     if (repo_root / "books" / reserve_id).exists():
-        raise SotaBookError(f"14th certified reserve {reserve_id} must NOT exist under books/")
+        raise SotaBookError(f"certified reserve {reserve_id} must NOT exist under books/")
 
     return {
         "static_books": static_out,
@@ -1029,14 +1078,16 @@ def build_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Build & verify Option 1 static books, rolling policies, and 14th reserve dossier")
+    ap = argparse.ArgumentParser(description="Build & verify Option 1 static books, rolling policies, and reserve dossier")
     ap.add_argument("--archive-certs-dir", default=str(DEFAULT_ARCHIVE_CERTS_DIR))
     ap.add_argument("--allow-overwrite", action="store_true")
+    ap.add_argument("--rolling-only", action="store_true")
     args = ap.parse_args(argv)
     out = build_all(
         repo_root=REPO_ROOT,
         archive_certs_dir=Path(args.archive_certs_dir),
         allow_overwrite=bool(args.allow_overwrite),
+        rolling_only=bool(args.rolling_only),
     )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

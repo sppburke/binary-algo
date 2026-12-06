@@ -72,6 +72,7 @@ POLICY_SPRT_H1_WR_BY_BOOK: dict[str, float] = {
     "AUDNZD.sota_roll14d_stack_m30_up.v1": 0.625,
     "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1": 0.625,
     "AUDNZD.sota_roll14d_absret_m90_up.v1": 0.625,
+    "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1": 0.625,
 }
 _VALID_BOOK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _REQUIRED_CONTRACT_COLS = frozenset({
@@ -184,6 +185,7 @@ DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS = DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS + 
     "AUDNZD.sota_roll14d_stack_m30_up.v1",
     "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1",
     "AUDNZD.sota_roll14d_absret_m90_up.v1",
+    "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
 )
 DEFAULT_MIN_PAYOUT_BY_HORIZON = {15: 1.76, 30: 1.78, 60: 1.78}
 _ALLOWED_LOG_EVENTS = frozenset({
