@@ -1264,6 +1264,63 @@ keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack)
     reserve `USDJPY.sota_roll14d_stack_m45_up.v1` remains inactive and excluded from both indexes). Suite #34 explicitly
     verifies `scripts/deriv_live_pnl_ledger.py` enforces each rolling policy's `1.80` payout floor (`AUDNZD_60m`,
     `AUDJPY_45m`, `AUDNZD_90m`).
+- **Decision 19 (2026-12-06) — Option B Wave 1 Local-Disk Research (`15m`/`90m` Rolling + `7d` Retrain Cadence) & Pre-Cutover Option 1 Expansion to 18 Live Paper Strategies (`18/10/11`) + 4 New Certified Reserves:**
+  On 2026-12-06T08:26-06:00 the owner explicitly selected **Option B** (parallel local-disk DEV `< 2026-08-01` research across
+  untested `15m`/`90m` rolling windows and the new `7`-day rolling retrain cadence on `USDJPY`, `AUDNZD`, `AUDJPY`, plus
+  queued DEV-only historical tick downloads on `vultr` for `frxGBPJPY`, `frxAUDCAD`, `frxAUDCHF`, `frxGBPAUD` to run only
+  after the operational `205d × 9-pair` archive finishes), under the standing Demo-only auto-promotion authorization of
+  Decision 18 (`live_real_money_eligible = false`, zero real money, zero holdout touches, zero US workstation Deriv traffic).
+  - **Exhaustive Wave 1 screening & exact-CPU certification (`/mnt/data/deriv-sota-lab/archive/option_b_20261206/{screens,certs}/`):**
+    `34` RTX 5050 GPU discovery cells (`1,088` deployable model arms) yielded `81` strict 4-shift discovery passes; `22`
+    top-ranked candidates entered exact-CPU full 5-gate certification (`certify_option_b_5gate.py`, enforcing the exact
+    strict Option 1 packager pre-G4 bar and 16-shift circular week-shift sign-null `G4`), producing **`8` full 5-gate
+    certified strategies** (every winner ranking `17/17` on both WR and drift excess with **`0/16` null joint passes**) and
+    **`14` honest fail-closed rejections** (including `USDJPY 60m c7d w180d stack`, which hit `67.93%` primary WR but failed
+    `G4` on `2/16` null joint passes, `AUDJPY 45m c7d w180d absstack`, which failed `G1`/`G3`, and all `USDJPY 15m` rolling
+    variants, which failed `G1`/`G5` at the strict `1.80` 15-minute payout).
+  - **Joint Portfolio Optimization (`2^8 = 256` Subsets on Shared `[2026-03-30..2026-07-27]` 86-Day Common Window Across All 14 Incumbents):**
+    Exhaustive subset evaluation against **all 14 Option 1 incumbent books** (including legacy `USDJPY.sota_roll14d_m60_up.v1`
+    via `boundary_shifts.plus_0d`: `$874.45/yr` flat-`$1`, Sharpe `10.73`, MaxDD `$18.78`, Calmar `46.57`) confirmed a
+    **#1-Sharpe, strictly Pareto-undominated** 4-book addition (**2 `AUDNZD` + 2 `USDJPY`**, max pairwise correlation among
+    the 4 additions `0.279`):
+    1. `AUDNZD.sota_roll14d_w180d_absret_m15_up.v1` (`content_id = 22dd771b674afc0a`, `14d`/`180d`, `nystroem-ens`, `core70`,
+       `absret`, `sidecal`, `platt_ev`, `cov=0.04`, `settle_tol_s=30`, `min_payout=1.80`, `R=1.80`): `+0d` `n=245` `wr=0.6286`
+       `ev=+0.1314`, `worst=0.6059` (`min_n=203`), `sub15 15/15` `p10=0.5881` (`p10_ev=+0.0587`), `min_g2=+0.0910` (`15/15`),
+       `G4 17/17` (`0/16`, `null_max=0.5399` — every null shift lost money), all-14-incumbent `corr=+0.2878` (`+$106.66/yr`,
+       Sharpe `10.73 -> 10.83`, Calmar `46.57 -> 48.15`); `results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_absret_m15_up_v1_result.json`.
+    2. `AUDNZD.sota_roll7d_w120d_absret_m90_up.v1` (`content_id = c81f42e64871101d`, **`7d` cadence**/`120d`, `nystroem-ens`,
+       `core70`, `absret`, `sidecal`, `raw_top_cov`, `cov=0.04`, `min_payout=1.80`, `R=1.82`): `+0d` `n=131` `wr=0.6565`
+       `ev=+0.1948`, `worst=0.5873` (`min_n=118`), `sub15 15/15` `p10=0.6298` (`p10_ev=+0.1462`), `min_g2=+0.0447` (`15/15`),
+       `G4 17/17` (`0/16`, `null_max=0.6061`), all-14-incumbent `corr=+0.1212` (`+$53.04/yr`, Sharpe `10.73 -> 10.95`,
+       Calmar `46.57 -> 51.65`); `results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_absret_m90_up_v1_result.json`.
+    3. `USDJPY.sota_roll14d_w180d_absstack_m30_up.v1` (`content_id = 5afdeda419e014f1`, `14d`/`180d`, `nystroem-lgb-stack`,
+       `core66`, `absret`, `sidecal`, `platt_ev`, `cov=0.06`, `min_payout=1.78` matching all 3 incumbent `USDJPY 30m` books
+       for uniform Pillar 2 payout parity, `R=1.82`): `+0d` `n=235` `wr=0.6255` `ev=+0.1385`, `worst=0.6255` (`min_n=229`),
+       `sub15 15/15` `p10=0.5919` (`p10_ev=+0.0773` @ `1.82`, `+0.0537` @ `1.78`), `min_g2=+0.0679` (`15/15`), `G4 17/17`
+       (`0/16`, `null_max=0.5724`), all-14-incumbent `corr=+0.2176` (`+$56.03/yr`); `results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json`.
+    4. `USDJPY.sota_roll7d_w180d_stack_m90_up.v1` (`content_id = 7d3359ed03bc2a23`, **`7d` cadence**/`180d`,
+       `nystroem-lgb-stack`, `core66`, `uniform`, `sidecal`, `raw_top_cov`, `cov=0.06`, `min_payout=1.80`, `R=1.82`): `+0d`
+       `n=134` `wr=0.6567` `ev=+0.1952`, **`worst=0.6567`** across all 4 shifts (`min_n=132`), `sub15 15/15` `p10=0.5752`
+       (`p10_ev=+0.0469`), `min_g2=+0.0625` (`13/15`), `+4s/+29s = 0.6567`, `G4 17/17` (`0/16`, `null_max=0.6286`),
+       all-14-incumbent `corr=+0.3127` (`+$83.22/yr`, Sharpe `10.73 -> 10.92`, Calmar `46.57 -> 53.33`);
+       `results/json/deriv_5gate_USDJPY_sota_roll7d_w180d_stack_m90_up_v1_result.json`.
+    Together, these 4 additions lift simulated annual profit on the 86-day common window across all 14 incumbents by
+    **`+34.2%` (`$874.45 -> $1,173.40/yr`)** while lifting **Sharpe `10.73 -> 11.29` (`+0.56`, #1 of all 256 subsets)** and
+    **Calmar `46.57 -> 55.62` (`+19.4%`)** (MaxDD `$18.78 -> $21.10`, zero strictly dominating subsets).
+  - **4 Certified Reserve Dossiers (Inactive — Strictly Excluded from Both Indexes & Executor Roster):**
+    `AUDNZD.sota_roll7d_w120d_stack_m30_up.v1` (`corr=0.601` vs existing `AUDNZD 30m 14d` stack; lowers all-14 Sharpe
+    `10.73 -> 10.63` & Calmar `46.57 -> 43.94`), `USDJPY.sota_roll14d_w180d_ens5_m45_up.v1` (`min_g2=+0.0161`; lowers all-14
+    Sharpe `10.73 -> 10.50` & Calmar `46.57 -> 45.21`), `USDJPY.sota_roll7d_w180d_absstack_m45_up.v1` (lowers all-14 Sharpe
+    `10.73 -> 10.53` & Calmar `46.57 -> 41.73`), and `USDJPY.sota_roll14d_w180d_absstack_m90_up.v1` (`corr=0.576` with and
+    strictly dominated by promoted `7d` `USDJPY 90m` stack) are archived verbatim in `results/json/deriv_5gate_*_result.json`
+    as inactive `certified_reserve` strategies alongside `USDJPY.sota_roll14d_stack_m45_up.v1` (`5` total reserves).
+  - **Pre-Cutover Option 1 Amendment (`14 -> 18` Live Paper Strategies, `18/10/11` Caps, Native 7d & 14d Cadences):**
+    Because `vultr` has not yet cut over from `6book` to `option1`, `--cutover option1` (`scripts/deriv_sota_executor.py`,
+    `scripts/deriv_live_pnl_ledger.py`, `ops/deriv-sota-option1-cutover.conf`, `ops/deriv-sota-rolling-refit.service`) is
+    amended cleanly in place from 14 to **18 live paper strategies** (`7` static + `11` rolling: `9` at `14d` cadence and
+    `2` at `7d` cadence, all sharing Monday `00:00Z` `cadence_origin_utc_epoch = 1754870400` and served natively by the
+    existing 6-hourly `deriv-sota-rolling-refit.timer` with zero core runtime changes; exact `18/10/11` open/USD/JPY caps,
+    shared weekday NY `< 15:20` smoke window unchanged, `205d × 9 pairs` archive unchanged).
 
 ## Open owner decisions
 

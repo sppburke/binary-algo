@@ -158,6 +158,10 @@ OPTION1_ORDERED_BOOK_IDS: tuple[str, ...] = PHASE1_6BOOK_ORDERED_BOOK_IDS + (
     "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1",
     "AUDNZD.sota_roll14d_absret_m90_up.v1",
     "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
+    "AUDNZD.sota_roll14d_w180d_absret_m15_up.v1",
+    "AUDNZD.sota_roll7d_w120d_absret_m90_up.v1",
+    "USDJPY.sota_roll14d_w180d_absstack_m30_up.v1",
+    "USDJPY.sota_roll7d_w180d_stack_m90_up.v1",
 )
 OPTION1_ADDED_BOOK_IDS: tuple[str, ...] = OPTION1_ORDERED_BOOK_IDS[len(PHASE1_6BOOK_ORDERED_BOOK_IDS):]
 SUPPORTED_CUTOVER_PROFILES: frozenset[str] = frozenset({"option1"})
@@ -738,19 +742,19 @@ def resolve_and_validate_sota_runtime_config(
     if require_explicit_book_ids and not parsed_books:
         raise ExecutorError("explicit non-empty --book-ids is required")
     assert parsed_books is not None
-    # Rolling 4th-book, AUDNZD 5th/6th-book, and Option 1 14-book admission are strictly gated on cutover flags!
+    # Rolling 4th-book, AUDNZD 5th/6th-book, and Option 1 18-book admission are strictly gated on cutover flags!
     if cutover_norm == "option1":
         if tuple(parsed_books) != OPTION1_ORDERED_BOOK_IDS:
             raise ExecutorError(
                 f"--cutover option1 requires exact ordered {len(OPTION1_ORDERED_BOOK_IDS)} books {OPTION1_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
             )
-        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (14, 8, 9):
+        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (18, 10, 11):
             raise ExecutorError(
-                f"--cutover option1 requires 14/8/9 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
+                f"--cutover option1 requires 18/10/11 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
             )
-        open_cap_upper = 14
-        usd_cap_upper = 8
-        jpy_cap_upper = 9
+        open_cap_upper = 18
+        usd_cap_upper = 10
+        jpy_cap_upper = 11
     elif enforce_6book_cutover:
         if tuple(parsed_books) != PHASE1_6BOOK_ORDERED_BOOK_IDS:
             raise ExecutorError(
@@ -5402,7 +5406,7 @@ def record_option1_activation(
     pw_home: Path | None = None,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Durably record Option 1 (14-book) activation after verifying drain, 6-book cutoff, added anchors, and NY smoke receipt."""
+    """Durably record Option 1 (18-book) activation after verifying drain, 6-book cutoff, added anchors, and NY smoke receipt."""
     if account_mode != "demo" or not is_valid_demo_account_id(account_id):
         raise ExecutorError("--record-option1-activation requires a concrete demo account")
     validate_credential_isolation_receipt(
@@ -5661,7 +5665,7 @@ def seal_6book_cohort_cutoff(
     receipt_path: Path,
     pw_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Durably seal the 6-book (6/4/4) observation cutoff in sota_risk_state prior to any Option 1 (14-book) cutover."""
+    """Durably seal the 6-book (6/4/4) observation cutoff in sota_risk_state prior to any Option 1 (18-book) cutover."""
     return _seal_cohort_cutoff(
         cli_flag="--seal-6book-cohort-cutoff",
         state_key="phase1_6book_cohort_cutoff",

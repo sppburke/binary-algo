@@ -1,0 +1,101 @@
+{
+  "allowed_sides": [
+    "UP"
+  ],
+  "artifacts": [
+    {
+      "bytes": 2332,
+      "file": "USDJPY.sota_roll14d_w180d_absstack_m30_up.v1_policy.json",
+      "sha256": "17f63a5e97f0834882324257b0a2cd3a519d9b521763d1451946ef286d54eae9"
+    }
+  ],
+  "book_mode": "rolling_refit",
+  "content_id": "5afdeda419e014f1",
+  "created_utc": "2026-12-06T20:57:26Z",
+  "gate_certificates": {
+    "G1_rolling_oos": {
+      "est_trades_per_year": 549.82,
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+      "evidence_sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+      "min_shift_n": 229,
+      "min_shift_wr": 0.625532,
+      "note": "Overlapping C(6,2) rolling sub-block pair-paths on causal 14d/180d DEV stream (<2026-08-01); NOT strict_certificate CPCV.",
+      "p10_wr": 0.591944,
+      "passed": true,
+      "paths_clear_0541": 15,
+      "paths_counted": 15,
+      "primary_ev": 0.138468,
+      "primary_ev_ci95": [
+        0.029849,
+        0.254638
+      ],
+      "primary_n": 235,
+      "primary_wr": 0.625532,
+      "protocol_amendment": "Owner Decision 19 (2026-12-06)"
+    },
+    "G2_placebo": {
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+      "evidence_sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+      "min_shift_excess_hr_rv": 0.067859,
+      "passed": true,
+      "paths_positive": 15,
+      "primary_excess_hour_vol": 0.067859,
+      "verdict": "SKILL BEYOND DRIFT TIMING"
+    },
+    "G3_entry_delay": {
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+      "evidence_sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+      "min_shift_d29_wr": 0.620087,
+      "min_shift_d4_wr": 0.632231,
+      "passed": true,
+      "verdict_delay": "OPERATIONALLY ROBUST",
+      "verdict_staleness": "NOT A STALE-FEED ARTIFACT"
+    },
+    "G4_sign_null": {
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+      "evidence_sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+      "null_joint_passes": 0,
+      "null_max_wr": 0.57243,
+      "null_protocol": "circular_week_shift_donor_interval_purged_with_receiver_time_causal_blocks",
+      "passed": true,
+      "rank_excess_hr_rv": "17/17",
+      "rank_wr": "17/17",
+      "readable_nulls": 16
+    },
+    "G5_payout": {
+      "decision5_per_trade_30m_payout_reading": "unavailable",
+      "evidence_json": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+      "evidence_sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+      "mean_ev": 0.138468,
+      "min_payout_ratio": 1.78,
+      "p10_ev": 0.077338,
+      "passed": true,
+      "quoted_payout_ratio": 1.82,
+      "verdict": "PAYOUT-CLEARED"
+    },
+    "G6_holdout_or_prospective": {
+      "live_real_money_eligible": false,
+      "mode": "prospective_demo_venue_settled_rotating_vintage",
+      "passed": false,
+      "reason": "Demo-only rotating-vintage canary under Owner Decision 19 (2026-12-06); requires >=50 prospective Demo VENUE_SETTLED trades with EV CI95_lo > 0 verified against canonical transitions.jsonl; never authorizes live CR* trading."
+    }
+  },
+  "horizon_minutes": 30,
+  "id": "USDJPY.sota_roll14d_w180d_absstack_m30_up.v1",
+  "lifecycle_status": "demo_rolling_refit_canary",
+  "metrics": {
+    "decision5_per_trade_30m_payout_reading": "unavailable",
+    "est_trades_per_year": 549.82,
+    "rolling_oos_mean_ev": 0.1385,
+    "rolling_oos_p10_ev": 0.0773,
+    "rolling_oos_p10_wr": 0.5919,
+    "rolling_oos_paths_clear": "15/15",
+    "rolling_oos_primary_wr": 0.6255
+  },
+  "model_kind": "nystroem-lgb-stack",
+  "pair": "USDJPY",
+  "protocol_amendment": "Owner Decision 19 (2026-12-06)",
+  "schema": "sota-book-manifest/v1",
+  "settlement_substrate": "deriv_1s_ticks",
+  "summary": "[USDJPY\u00b730m\u00b7UP] Bounded Demo-only 14d trailing-180d causal rolling-refit policy (nystroem-lgb-stack, core66, weighting=absret, threshold=sidecal, selection=platt_ev, cov=0.06, min_payout=1.78) under Owner Decision 19 (2026-12-06). DEV +0d wr=0.6255 (n=235, sub15 p10=0.5919), G4 rank 17/17 (joint_passes=0/16)."
+}

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Reproducible zero-pickle Option 1 packager: 2 static USDJPY books + 6 rolling policies + certified reserve dossier.
+"""Reproducible zero-pickle Option 1 packager: 2 static USDJPY books + 10 rolling policies + 5 certified reserve dossiers.
 
 Strictly DEV-only (< 2026-08-01T00:00:00Z, zero holdout touches, zero network):
-1. Authenticates all 9 archived DEV 5-gate certification dossiers by exact SHA-256 (O_NOFOLLOW) and
-   copies them byte-for-byte into results/json/deriv_5gate_*_result.json (including the certified
-   reserve USDJPY 45m rolling 120d dossier, which stays strictly outside books/ and both indexes).
-2. Fail-closed recomputes all 5 DEV gate predicates directly from raw per-path / per-shift arrays under
-   Owner Decisions 1, 15, 17, and 18 (Demo-only, live_real_money_eligible=false).
+1. Authenticates all 17 archived DEV 5-gate certification dossiers by exact SHA-256 (O_NOFOLLOW) and
+   copies them byte-for-byte into results/json/deriv_5gate_*_result.json (including the 5 certified
+   reserve rolling dossiers, which stay strictly outside books/ and both indexes).
+2. Fail-closed recomputes all 5 DEV gate predicates from authenticated per-path, per-shift, and per-null
+   dossier records under Owner Decisions 1, 15, 17, 18, and 19 (Demo-only, live_real_money_eligible=false).
 3. Deterministically fits and freezes the 2 static USDJPY books (`USDJPY.sota_absstack15_m45_up.v1` and
    `USDJPY.sota_absstack15_m90_up.v1`) via sota_book_freeze.freeze_sota_book with full 7-input <1e-11
    reload parity verification and atomic books/SOTA_INDEX.json publication (skipped under --rolling-only).
-4. Publishes the 6 new rolling policy bundles under books/<book_id>/ and atomically updates
+4. Publishes the new rolling policy bundles under books/<book_id>/ and atomically updates
    books/SOTA_ROLLING_INDEX.json (keeping incumbent USDJPY.sota_roll14d_m60_up.v1 and existing published
    bundles byte-identical under --rolling-only) and verifies every policy loads cleanly through
    sota_rolling_runtime.load_rolling_policy.
@@ -81,6 +81,7 @@ from sota_rolling_runtime import (
 
 DEFAULT_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/untested_highpot_20261205/certs")
 OPTION_A_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_a_20261206/certs")
+OPTION_B_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_b_20261206/certs")
 NY_TZ = ZoneInfo("America/New_York")
 PROGRAM_HURDLE_WR = 0.541
 DEV_REF_PAYOUT = 1.82
@@ -89,6 +90,7 @@ TOL_S = 60
 CADENCE_ORIGIN_UTC_EPOCH = 1754870400  # 2025-08-11T00:00:00Z (shared with incumbent USDJPY 60m rolling)
 PROTOCOL_AMENDMENT_17 = "Owner Decision 17 (2026-12-05)"
 PROTOCOL_AMENDMENT_18 = "Owner Decision 18 (2026-12-06)"
+PROTOCOL_AMENDMENT_19 = "Owner Decision 19 (2026-12-06)"
 
 LGB_PARAMS_BASE: dict[str, Any] = {
     "n_estimators": 250,
@@ -235,6 +237,86 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "sha256": "d9dca5bc5e5af67c50249bc52a73755f423a84336ea8d834098f3047c06f255d",
     },
     {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll14d_w180d_absret_m15_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 15,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core70",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "absret",
+        "selection_mode": "platt_ev",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_AUDNZD_m15_up_c14d_w180d_absret_sidecal04_platt.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_absret_m15_up_v1_result.json",
+        "sha256": "d8e88792899021d36069f85efc01c337f32407f2b883a3435da3ee69ed79f8a8",
+    },
+    {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll7d_w120d_absret_m90_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 90,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core70",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "absret",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_AUDNZD_m90_up_c7d_w120d_absret_sidecal04_raw.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_absret_m90_up_v1_result.json",
+        "sha256": "99ed0f07b8d38b9f56dce7305a90dd32052187a53255c22093e436318233225a",
+    },
+    {
+        "role": "rolling",
+        "book_id": "USDJPY.sota_roll14d_w180d_absstack_m30_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core66",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.06,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "absret",
+        "selection_mode": "platt_ev",
+        "min_payout_ratio": 1.78,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_USDJPY_m30_up_c14d_w180d_absstack_sidecal06_platt.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m30_up_v1_result.json",
+        "sha256": "72e05c9a1d7d93198f257625c7a3c5ab650df977fd0e64d3a813f7db990c7353",
+    },
+    {
+        "role": "rolling",
+        "book_id": "USDJPY.sota_roll7d_w180d_stack_m90_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 90,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core66",
+        "train_days": 180,
+        "cadence_days": 7,
+        "cov": 0.06,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_USDJPY_m90_up_c7d_w180d_stack_sidecal06_raw.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll7d_w180d_stack_m90_up_v1_result.json",
+        "sha256": "98a85ca44680af38d4e41f46b74f85dbb7cb8c721051c91556050d0baf7900e1",
+    },
+    {
         "role": "reserve",
         "book_id": "USDJPY.sota_roll14d_stack_m45_up.v1",
         "pair": "USDJPY",
@@ -250,6 +332,86 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "archive_file": "cert_USDJPY_m45_up_roll14d_stack_sidecal04_raw.json",
         "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll14d_stack_m45_up_v1_result.json",
         "sha256": "93489c46aaad07740c00953682452e9915ceb53632faabc2df3c59246149526a",
+    },
+    {
+        "role": "reserve",
+        "book_id": "AUDNZD.sota_roll7d_w120d_stack_m30_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_AUDNZD_m30_up_c7d_w120d_stack_sidecal04_raw.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_stack_m30_up_v1_result.json",
+        "sha256": "b61bb9a3b20cb0167144c67b75f13f2dc2cbf592a2f192e0a9eda275d4d62de8",
+    },
+    {
+        "role": "reserve",
+        "book_id": "USDJPY.sota_roll14d_w180d_ens5_m45_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 45,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core66",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_USDJPY_m45_up_c14d_w180d_ens5_sidecal04_raw.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_ens5_m45_up_v1_result.json",
+        "sha256": "e0c9409fbad47b15d5f5eb111020ac50a2d3809d10c7b70229ca85b6f2d0ac81",
+    },
+    {
+        "role": "reserve",
+        "book_id": "USDJPY.sota_roll7d_w180d_absstack_m45_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 45,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core66",
+        "train_days": 180,
+        "cadence_days": 7,
+        "cov": 0.06,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "absret",
+        "selection_mode": "platt_ev",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_USDJPY_m45_up_c7d_w180d_absstack_sidecal06_platt.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll7d_w180d_absstack_m45_up_v1_result.json",
+        "sha256": "fc1354376b345b21b4ffd3b2adb58ef92171d459972ec56efb26f9a2c66b7d74",
+    },
+    {
+        "role": "reserve",
+        "book_id": "USDJPY.sota_roll14d_w180d_absstack_m90_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 90,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core66",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.06,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "absret",
+        "selection_mode": "raw_top_cov",
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_19,
+        "archive_dir": OPTION_B_ARCHIVE_CERTS_DIR,
+        "archive_file": "cert_USDJPY_m90_up_c14d_w180d_absstack_sidecal06_raw.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_absstack_m90_up_v1_result.json",
+        "sha256": "346f358612adfdb04c5454fa7484718b9937175dbe00d54140be8189af6fb6fc",
     },
 )
 
@@ -386,6 +548,9 @@ def _recompute_static_dossier(spec: dict[str, Any], dossier: dict[str, Any]) -> 
 
 def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) -> dict[str, Any]:
     bid = spec["book_id"]
+    cadence_days = int(spec.get("cadence_days", 14))
+    if cadence_days not in (7, 14):
+        raise SotaBookError(f"{bid}: unsupported rolling cadence_days={cadence_days}")
     if (
         dossier.get("pair") != spec["pair"]
         or int(dossier.get("horizon_min", -1)) != int(spec["horizon_minutes"])
@@ -394,6 +559,7 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
         or dossier.get("qmode") != spec["threshold_mode"]
         or dossier.get("selection_mode") != spec["selection_mode"]
         or int(dossier.get("train_days", -1)) != int(spec["train_days"])
+        or int(dossier.get("cadence_days", 14)) != cadence_days
         or dossier.get("all_5_gates_passed") is not True
     ):
         raise SotaBookError(f"{bid}: rolling dossier metadata mismatch")
@@ -402,9 +568,10 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     if not all(gates.get(gk) is True for gk in ("G1", "G2", "G3", "G4", "G5")):
         raise SotaBookError(f"{bid}: rolling dossier gates not all True ({gates})")
 
+    expected_shifts = ("0", "2", "4", "5") if cadence_days == 7 else ("0", "3", "7", "10")
     shifts = dossier.get("shifts") or {}
-    if set(shifts.keys()) != {"0", "3", "7", "10"}:
-        raise SotaBookError(f"{bid}: expected 4 calendar boundary shifts 0/3/7/10")
+    if set(shifts.keys()) != set(expected_shifts):
+        raise SotaBookError(f"{bid}: expected 4 calendar boundary shifts {'/'.join(expected_shifts)}")
 
     s0 = shifts["0"]
     sub15 = s0.get("sub15") or {}
@@ -413,25 +580,29 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     sub15_clear = int(sub15["paths_clear_0541"])
     sub15_counted = int(sub15["paths_counted"])
     sub15_g2_pos = int(sub15["g2_paths_pos"])
+    ref_payout = float(dossier.get("ref_payout", DEV_REF_PAYOUT))
+    min_payout = float(spec["min_payout_ratio"])
     if (
         sub15_counted < 12
         or sub15_p10 < PROGRAM_HURDLE_WR
         or sub15_p10_ev <= 0.0
+        or ref_payout < min_payout - 1e-12
+        or (min_payout * sub15_p10 - 1.0) <= 0.0
         or sub15_clear / max(1, sub15_counted) < 0.80
         or sub15_g2_pos < 12
     ):
-        raise SotaBookError(f"{bid}: +0d sub15 recompute failed ({sub15})")
+        raise SotaBookError(f"{bid}: +0d sub15 recompute failed ({sub15}, min_payout={min_payout}, ref_payout={ref_payout})")
     if float(s0["ev_ci95"][0]) <= 0.0:
         raise SotaBookError(f"{bid}: +0d ev_ci95_lo <= 0 ({s0['ev_ci95']})")
     fresh0 = s0.get("freshness") or {}
     if int(fresh0.get("fresh_midchg_le2s_n", 0)) < 30 or float(fresh0.get("fresh_midchg_le2s_wr", 0.0)) < PROGRAM_HURDLE_WR:
         raise SotaBookError(f"{bid}: +0d fresh_midchg_le2s check failed ({fresh0})")
 
-    min_shift_wr = min(float(shifts[k]["wr"]) for k in ("0", "3", "7", "10"))
-    min_shift_n = min(int(shifts[k]["n"]) for k in ("0", "3", "7", "10"))
-    min_shift_g2 = min(float(shifts[k]["g2_excess"]) for k in ("0", "3", "7", "10"))
-    min_shift_d4 = min(float(shifts[k]["delays"]["4"]["wr"]) for k in ("0", "3", "7", "10"))
-    min_shift_d29 = min(float(shifts[k]["delays"]["29"]["wr"]) for k in ("0", "3", "7", "10"))
+    min_shift_wr = min(float(shifts[k]["wr"]) for k in expected_shifts)
+    min_shift_n = min(int(shifts[k]["n"]) for k in expected_shifts)
+    min_shift_g2 = min(float(shifts[k]["g2_excess"]) for k in expected_shifts)
+    min_shift_d4 = min(float(shifts[k]["delays"]["4"]["wr"]) for k in expected_shifts)
+    min_shift_d29 = min(float(shifts[k]["delays"]["29"]["wr"]) for k in expected_shifts)
     if not (min_shift_wr >= 0.58 and min_shift_n >= 95 and min_shift_g2 > 0.0 and min_shift_d4 >= PROGRAM_HURDLE_WR and min_shift_d29 >= PROGRAM_HURDLE_WR):
         raise SotaBookError(
             f"{bid}: rolling shift bounds failed (wr={min_shift_wr:.4f}, n={min_shift_n}, g2={min_shift_g2:.4f}, d4={min_shift_d4:.4f}, d29={min_shift_d29:.4f})"
@@ -477,6 +648,8 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
         "g4_rank_wr": f"{len(readable) + 1 - wr_ge}/{len(readable) + 1}",
         "g4_rank_g2": f"{len(readable) + 1 - g2_ge}/{len(readable) + 1}",
         "est_trades_per_year": est_tpy,
+        "cadence_days": cadence_days,
+        "ref_payout": ref_payout,
     }
 
 
@@ -764,6 +937,7 @@ def _publish_rolling_policy_bundle(
 ) -> dict[str, Any]:
     bid = spec["book_id"]
     hm = int(spec["horizon_minutes"])
+    cadence_days = int(recomp["cadence_days"])
     proto_amend = str(spec.get("protocol_amendment") or PROTOCOL_AMENDMENT_17)
     req_pos_platt = spec["selection_mode"] == "platt_ev"
     evidence_rel = str(dossier_path.resolve().relative_to(repo_root.resolve()))
@@ -788,11 +962,11 @@ def _publish_rolling_policy_bundle(
         "selection_mode": spec["selection_mode"],
         "train_days": int(spec["train_days"]),
         "warmup_days": 7,
-        "refit_cadence_days": 14,
-        "max_vintage_age_days": 14,
+        "refit_cadence_days": cadence_days,
+        "max_vintage_age_days": cadence_days,
         "cadence_origin_utc_epoch": CADENCE_ORIGIN_UTC_EPOCH,
         "block_val_gap_s": hm * 60,
-        "settle_tol_s": TOL_S,
+        "settle_tol_s": 30 if hm <= 15 else TOL_S,
         "require_positive_platt_slope": req_pos_platt,
         "drop_ny_16h": False,
         "min_payout_ratio": float(spec["min_payout_ratio"]),
@@ -852,7 +1026,7 @@ def _publish_rolling_policy_bundle(
                 "min_shift_n": recomp["min_shift_n"],
                 "est_trades_per_year": recomp["est_trades_per_year"],
                 "note": (
-                    f"Overlapping C(6,2) rolling sub-block pair-paths on causal 14d/{spec['train_days']}d DEV stream "
+                    f"Overlapping C(6,2) rolling sub-block pair-paths on causal {cadence_days}d/{spec['train_days']}d DEV stream "
                     f"(<2026-08-01); NOT strict_certificate CPCV."
                 ),
             },
@@ -890,7 +1064,7 @@ def _publish_rolling_policy_bundle(
                 "evidence_json": evidence_rel,
                 "evidence_sha256": dossier_sha,
                 f"decision5_per_trade_{hm}m_payout_reading": "unavailable",
-                "quoted_payout_ratio": DEV_REF_PAYOUT,
+                "quoted_payout_ratio": round(float(recomp["ref_payout"]), 4),
                 "min_payout_ratio": float(spec["min_payout_ratio"]),
                 "mean_ev": round(recomp["primary_ev"], 6),
                 "p10_ev": round(recomp["sub15_p10_ev"], 6),
@@ -909,7 +1083,7 @@ def _publish_rolling_policy_bundle(
         },
         "metrics": metrics,
         "summary": (
-            f"[{spec['pair']}·{hm}m·UP] Bounded Demo-only 14d trailing-{spec['train_days']}d causal rolling-refit policy "
+            f"[{spec['pair']}·{hm}m·UP] Bounded Demo-only {cadence_days}d trailing-{spec['train_days']}d causal rolling-refit policy "
             f"({spec['model_kind']}, {spec['feature_set']}, weighting={spec['sample_weighting']}, "
             f"threshold={spec['threshold_mode']}, selection={spec['selection_mode']}, cov={spec['cov']:.2f}, "
             f"min_payout={spec['min_payout_ratio']:.2f}) under {proto_amend}. "
@@ -1051,29 +1225,36 @@ def build_all(
 
     updated_r_idx = {
         "schema": SOTA_ROLLING_INDEX_SCHEMA,
-        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18}",
+        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18} + {PROTOCOL_AMENDMENT_19}",
         "books": new_rolling_entries,
     }
     atomic_write_file_bytes(r_idx_path, serialize_sota_strategy_bytes(updated_r_idx), mode=0o644, sync_parent=True)
 
-    # 4. Self-verify every rolling policy via canonical loader & assert certified reserve stays strictly excluded!
+    # 4. Self-verify every rolling policy via canonical loader & assert certified reserves stay strictly excluded!
     for ent in new_rolling_entries:
         pol_loaded = load_rolling_policy(ent["id"], repo_root=repo_root, allow_demo_canary=True)
         if pol_loaded.content_id != ent["content_id"]:
             raise SotaBookError(f"{ent['id']}: reloaded content_id mismatch")
-    reserve_id = "USDJPY.sota_roll14d_stack_m45_up.v1"
-    if (repo_root / "books" / reserve_id).exists():
-        raise SotaBookError(f"certified reserve {reserve_id} must NOT exist under books/")
+    reserve_dossiers: list[dict[str, Any]] = []
+    for spec in DOSSIER_SPECS:
+        if spec["role"] != "reserve":
+            continue
+        reserve_id = spec["book_id"]
+        if (repo_root / "books" / reserve_id).exists():
+            raise SotaBookError(f"certified reserve {reserve_id} must NOT exist under books/")
+        reserve_dossiers.append(
+            {
+                "book_id": reserve_id,
+                "dossier": verified[reserve_id]["spec"]["dest_rel"],
+                "sha256": verified[reserve_id]["sha256"],
+                "status": "certified_reserve_excluded_from_indexes",
+            }
+        )
 
     return {
         "static_books": static_out,
         "rolling_policies": rolling_out,
-        "reserve_dossier": {
-            "book_id": reserve_id,
-            "dossier": verified[reserve_id]["spec"]["dest_rel"],
-            "sha256": verified[reserve_id]["sha256"],
-            "status": "certified_reserve_excluded_from_indexes",
-        },
+        "reserve_dossiers": reserve_dossiers,
     }
 
 
