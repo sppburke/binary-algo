@@ -21886,6 +21886,57 @@ def test_option1_cutover_raw_mode_and_rolling_stacks() -> None:
             ev_margin=0.005,
         )
         assert ev_raw_low["smoke_passed"] is False and ev_raw_low["gate_reason"] == "payout_below_exact_rational_floor", ev_raw_low
+        # Demo-only --demo-ignore-payout-gate live-smoke: accepts valid whole-cent low-payout quote (1.74),
+        # records true gate_passed_at_floor=False, still rejects bad cents/stake/currency/non-demo!
+        ev_raw_demo = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_raw_demo", "ask_price": "1.00", "payout": "1.74", "currency": "USD"},
+            expected_stake_cents=100,
+            absolute_breakeven_ceiling=0.60,
+            ev_margin=0.005,
+            demo_ignore_payout_gate=True,
+        )
+        assert ev_raw_demo["smoke_passed"] is True and ev_raw_demo["proposal_received"] is True
+        assert ev_raw_demo["gate_passed_at_floor"] is False and ev_raw_demo["demo_ignore_payout_gate"] is True
+        ev_bad_cents = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_bad_cents", "ask_price": "1.00", "payout": "1.745", "currency": "USD"},
+            expected_stake_cents=100,
+            demo_ignore_payout_gate=True,
+        )
+        assert ev_bad_cents["smoke_passed"] is False and ev_bad_cents["payout_whole_cents_ok"] is False
+        ev_bad_ask = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_bad_ask", "ask_price": "2.00", "payout": "3.48", "currency": "USD"},
+            expected_stake_cents=100,
+            demo_ignore_payout_gate=True,
+        )
+        assert ev_bad_ask["smoke_passed"] is False
+        ev_bad_ccy = _pf34.evaluate_live_smoke_proposal_result(
+            aj_real_handle,
+            {"id": "prop_bad_ccy", "ask_price": "1.00", "payout": "1.74", "currency": "EUR"},
+            expected_stake_cents=100,
+            demo_ignore_payout_gate=True,
+        )
+        assert ev_bad_ccy["smoke_passed"] is False
+        _expect_raises(
+            RuntimeError,
+            asyncio.run,
+            _pf34.run_network_proposal_smoke("live", [aj_real_handle], 1.0, demo_ignore_payout_gate=True, pace_s=0.0),
+        )
+        for bad_pf_argv in (
+            ["--offline-only", "--account-mode", "demo", "--demo-ignore-payout-gate"],
+            ["--live-smoke", "--account-mode", "live", "--demo-ignore-payout-gate"],
+        ):
+            buf_bp = _io34.StringIO()
+            with _ctx34.redirect_stdout(buf_bp):
+                rc_bp = _pf34.main(bad_pf_argv)
+            assert rc_bp == 2 and _json34.loads(buf_bp.getvalue())["passed"] is False
+        _expect_raises(
+            _ex34.ExecutorError,
+            _ex34.main,
+            ["--record-option1-activation", "--account-mode", "live", "--demo-ignore-payout-gate"],
+        )
 
         # Executor process_one_signal: raw_top_cov with calibrated_win_prob=None passes strict (1.82) & Demo override (1.74),
         # sends exact duration=45 / duration=90 & underlying_symbol=frxAUDJPY; platt_ev with None still fails closed!
@@ -22025,22 +22076,27 @@ def test_option1_cutover_raw_mode_and_rolling_stacks() -> None:
             )
             assert reg_i["status"] in ("registered", "idempotent_existing_anchor")
 
-        def _write_opt1_smoke(dst_p: Path, cap_iso: str) -> None:
+        def _write_opt1_smoke(dst_p: Path, cap_iso: str, *, demo_bypass: bool = False) -> None:
             props18 = [
                 {
                     "book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes, "side": "UP",
-                    "ask": "1.00", "payout": "1.82", "smoke_passed": True,
-                    "gate_passed_at_floor": True, "payout_whole_cents_ok": True,
+                    "proposal_received": True,
+                    "ask": "1.00", "payout": ("1.74" if demo_bypass else "1.82"), "smoke_passed": True,
+                    "gate_passed_at_floor": (not demo_bypass), "payout_whole_cents_ok": True,
+                    **({"demo_ignore_payout_gate": True} if demo_bypass else {}),
                 }
                 for b in loaded_18
             ]
+            sm_chk: dict[str, Any] = {"check": "network_proposal_smoke", "passed": True, "proposals": props18}
+            if demo_bypass:
+                sm_chk["demo_ignore_payout_gate"] = True
             dst_p.write_text(
                 _json34.dumps({
                     "schema": "deriv-sota-vps-preflight/v1",
                     "captured_utc": cap_iso, "account_mode": "demo", "passed": True,
                     "checks": [
                         {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex34.redact_account_id("DMO34131313"), "book_ids": list(opt1_ids)},
-                        {"check": "network_proposal_smoke", "passed": True, "proposals": props18},
+                        sm_chk,
                     ],
                 }),
                 encoding="utf-8",
@@ -22095,6 +22151,104 @@ def test_option1_cutover_raw_mode_and_rolling_stacks() -> None:
             with _ctx34.redirect_stdout(buf_ok_o1):
                 rc_ok_o1 = _pf34.main(argv_o1)
             assert rc_ok_o1 == 0 and _json34.loads(buf_ok_o1.getvalue())["passed"] is True, buf_ok_o1.getvalue()
+
+            # Demo-only --demo-ignore-payout-gate Option 1 activation on canonical q_mvt (backed up & restored):
+            # strict activation & strict assert MUST refuse bypassed receipt/record; demo bypass accepts!
+            q_mvt_bak = root34 / "sota_trade_queue_demo_strict.sqlite.bak"
+            _sh34.copy2(q_mvt, q_mvt_bak)
+            try:
+                c_bp = _ex34.connect_sota_queue_v3(q_mvt, expected_account_id="DMO34131313", expected_account_mode="demo")
+                c_bp.execute("DELETE FROM sota_risk_state WHERE key=?", (_ex34.PHASE1_OPTION1_ACTIVATION_KEY,))
+                c_bp.commit()
+                c_bp.close()
+                sm_bp = root34 / "smoke_demo_bypass.json"
+                _write_opt1_smoke(sm_bp, c6_iso, demo_bypass=True)
+                # Strict activation MUST refuse bypassed smoke receipt
+                _expect_raises(
+                    _ex34.ExecutorError,
+                    _ex34.record_option1_activation,
+                    queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                    smoke_receipt_path=sm_bp, receipt_path=rcpt34,
+                    repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+                    demo_ignore_payout_gate=False,
+                )
+                # Demo bypass activation MUST refuse strict non-bypassed receipt (no accidental mix)
+                _expect_raises(
+                    _ex34.ExecutorError,
+                    _ex34.record_option1_activation,
+                    queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                    smoke_receipt_path=sm_ok, receipt_path=rcpt34,
+                    repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+                    demo_ignore_payout_gate=True,
+                )
+                # Demo bypass activation succeeds with bypassed receipt & is idempotent ONLY with bypass=True
+                act_bp = _ex34.record_option1_activation(
+                    queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                    smoke_receipt_path=sm_bp, receipt_path=rcpt34,
+                    repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+                    demo_ignore_payout_gate=True,
+                )
+                assert act_bp["status"] == "activated" and act_bp["activation"].get("demo_ignore_payout_gate") is True
+                act_bp_idem = _ex34.record_option1_activation(
+                    queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                    smoke_receipt_path=sm_bp, receipt_path=rcpt34,
+                    repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+                    demo_ignore_payout_gate=True,
+                )
+                assert act_bp_idem["status"] == "idempotent_existing_activation"
+                _expect_raises(
+                    _ex34.ExecutorError,
+                    _ex34.record_option1_activation,
+                    queue_db=q_mvt, account_id="DMO34131313", account_mode="demo",
+                    smoke_receipt_path=sm_ok, receipt_path=rcpt34,
+                    repo_root=f_repo34, pw_home=f_home34, now_epoch=t_c6 + 30,
+                    demo_ignore_payout_gate=False,
+                )
+                # Startup assert MUST fail closed unless allow_demo_ignore_payout_gate=True (and NEVER on real account!)
+                exp_added_map = _ex34._build_option1_expected_added_books(loaded_18)
+                c_bp_ro = _ex34.open_sota_queue_readonly(q_mvt)
+                try:
+                    _expect_raises(
+                        _ex34.ExecutorError,
+                        _ex34.assert_option1_cutover_activated,
+                        c_bp_ro,
+                        expected_account_id="DMO34131313",
+                        expected_added_books=exp_added_map,
+                        allow_demo_ignore_payout_gate=False,
+                    )
+                    bp_ok = _ex34.assert_option1_cutover_activated(
+                        c_bp_ro,
+                        expected_account_id="DMO34131313",
+                        expected_added_books=exp_added_map,
+                        allow_demo_ignore_payout_gate=True,
+                    )
+                    assert bp_ok.get("demo_ignore_payout_gate") is True
+                finally:
+                    c_bp_ro.close()
+                # Real account ID MUST NEVER validate a demo_ignore_payout_gate activation record even with allow=True!
+                rec_real_bad = dict(act_bp["activation"], account_id="CR123456")
+                _expect_raises(
+                    _ex34.ExecutorError,
+                    _ex34.validate_option1_activation_record,
+                    rec_real_bad,
+                    expected_account_id="CR123456",
+                    expected_cut6_epoch=t_c6,
+                    expected_added_books=exp_added_map,
+                    now_epoch=t_c6 + 30,
+                    allow_demo_ignore_payout_gate=True,
+                )
+                # Offline preflight (ExecStartPre) succeeds on Demo account with bypassed Option 1 activation
+                buf_bp_pre = _io34.StringIO()
+                with _ctx34.redirect_stdout(buf_bp_pre):
+                    rc_bp_pre = _pf34.main(argv_o1)
+                bp_pre_obj = _json34.loads(buf_bp_pre.getvalue())
+                assert rc_bp_pre == 0 and bp_pre_obj["passed"] is True, buf_bp_pre.getvalue()
+                act_chk_bp = next(c for c in bp_pre_obj["checks"] if c["check"] == "option1_activation_recorded")
+                assert act_chk_bp["demo_ignore_payout_gate"] is True
+            finally:
+                _sh34.copy2(q_mvt_bak, q_mvt)
+                for suf in ("-wal", "-shm"):
+                    Path(str(q_mvt) + suf).unlink(missing_ok=True)
         finally:
             if orig_acct34 is None:
                 _os34.environ.pop("DERIV_ACCOUNT_ID", None)

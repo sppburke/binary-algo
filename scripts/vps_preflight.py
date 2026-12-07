@@ -221,6 +221,7 @@ def evaluate_live_smoke_proposal_result(
     absolute_breakeven_ceiling: float = 0.60,
     ev_margin: float = 0.005,
     echo_req: Any = _UNSET,
+    demo_ignore_payout_gate: bool = False,
 ) -> dict[str, Any]:
     """Strict per-book --live-smoke success predicate (spec §3.6 + B9)."""
     side = book.allowed_sides[0]
@@ -252,7 +253,7 @@ def evaluate_live_smoke_proposal_result(
             and math.isfinite(mdec.stop_out_rel_dist)
         )
         m_reason = (None if ccy_ok else "missing_or_non_usd_proposal_currency") or mdec.reason
-        return {
+        res_m: dict[str, Any] = {
             "book_id": book.book_id,
             "pair": book.pair,
             "horizon_minutes": book.horizon_minutes,
@@ -263,10 +264,13 @@ def evaluate_live_smoke_proposal_result(
             "stop_out_rel_dist": mdec.stop_out_rel_dist,
             "gate_passed_at_floor": bool(ccy_ok and mdec.passed),
             "gate_reason": m_reason,
-            "smoke_passed": bool(quote_ok and ccy_ok and mdec.passed),
+            "smoke_passed": bool(quote_ok and ccy_ok and (True if demo_ignore_payout_gate else mdec.passed)),
             "row_calibrated_evidence": False,
             "decision5_satisfied": False,
         }
+        if demo_ignore_payout_gate:
+            res_m["demo_ignore_payout_gate"] = True
+        return res_m
 
     # Exact rational quote-floor check (rejects 1.7799999999 vs 1.78!) + exact whole-cent stake & payout + USD!
     ask_f, pay_f, rat_f, rat_err = check_exact_rational_quote_floor(prop, min_payout_ratio=book.min_payout_ratio)
@@ -307,6 +311,7 @@ def evaluate_live_smoke_proposal_result(
         and dec.reason != "non_usd_proposal_currency"
     )
     gate_ok = bool(ccy_ok and rat_err is None and stake_ok and payout_whole_cents_ok and dec.passed)
+    demo_struct_ok = bool(quote_ok and ccy_ok and stake_ok and payout_whole_cents_ok)
     reason = (
         (None if ccy_ok else "missing_or_non_usd_proposal_currency")
         or rat_err
@@ -314,7 +319,7 @@ def evaluate_live_smoke_proposal_result(
         or (None if payout_whole_cents_ok else "proposal_payout_not_exact_whole_cents")
         or dec.reason
     )
-    return {
+    res_rf: dict[str, Any] = {
         "book_id": book.book_id,
         "pair": book.pair,
         "horizon_minutes": book.horizon_minutes,
@@ -327,10 +332,13 @@ def evaluate_live_smoke_proposal_result(
         "live_breakeven": dec.live_breakeven,
         "gate_passed_at_floor": gate_ok,
         "gate_reason": reason,
-        "smoke_passed": bool(quote_ok and gate_ok),
+        "smoke_passed": (demo_struct_ok if demo_ignore_payout_gate else bool(quote_ok and gate_ok)),
         "row_calibrated_evidence": False,
         "decision5_satisfied": False,
     }
+    if demo_ignore_payout_gate:
+        res_rf["demo_ignore_payout_gate"] = True
+    return res_rf
 
 
 async def run_network_proposal_smoke(
@@ -348,8 +356,13 @@ async def run_network_proposal_smoke(
     transport_kind_override: str | None = None,
     env_override: DerivEnv | None = None,
     pace_s: float = 2.6,
+    demo_ignore_payout_gate: bool = False,
 ) -> list[dict[str, Any]]:
     """Read-only proposal smoke through SotaDerivAsyncClient(allow_buy=False) under ONE bounded deadline covering OTP -> teardown."""
+    if demo_ignore_payout_gate and str(account_mode).strip().lower() != "demo":
+        raise RuntimeError(
+            f"demo_ignore_payout_gate is strictly forbidden outside account_mode='demo', got {account_mode!r}"
+        )
     expected_stake_cents = parse_exact_whole_cents(stake, allow_zero=False, allow_negative=False)
 
     def _smoke_handoff_guard(_primary: str, _payload: dict[str, Any]) -> None:
@@ -471,6 +484,7 @@ async def run_network_proposal_smoke(
                             absolute_breakeven_ceiling=absolute_breakeven_ceiling,
                             ev_margin=ev_margin,
                             echo_req=(False if resp["echo_req"] is None else resp["echo_req"]) if "echo_req" in resp else _UNSET,
+                            demo_ignore_payout_gate=bool(demo_ignore_payout_gate),
                         )
                     )
                 except Exception as exc:
@@ -523,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
     ap.add_argument("--offline-only", action="store_true")
     ap.add_argument("--live-smoke", action="store_true")
+    ap.add_argument("--demo-ignore-payout-gate", action="store_true")
     ap.add_argument("--allow-empty-index", action="store_true")
     ap.add_argument("--allow-unprovisioned-queue", action="store_true")
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
@@ -553,6 +568,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.offline_only and not args.live_smoke:
         print(json.dumps({"passed": False, "error": "must specify either --offline-only or --live-smoke"}))
         return 2
+    if args.demo_ignore_payout_gate:
+        if not args.live_smoke:
+            print(json.dumps({"passed": False, "error": "--demo-ignore-payout-gate is permitted only with --live-smoke"}))
+            return 2
+        if str(args.account_mode).strip().lower() != "demo":
+            print(json.dumps({"passed": False, "error": "--demo-ignore-payout-gate is strictly forbidden outside --account-mode demo"}))
+            return 2
 
     # BLOCKER #1: Non-empty fixture paths required AND only admitted with --offline-only!
     has_fh = args.fixture_home is not None
@@ -687,12 +709,14 @@ def main(argv: list[str] | None = None) -> int:
                                         ro,
                                         expected_account_id=cfg.account_id,
                                         expected_added_books=_build_option1_expected_added_books(opt1_added_b),
+                                        allow_demo_ignore_payout_gate=(cfg.account_mode == "demo"),
                                     )
                                     record(
                                         "option1_activation_recorded",
                                         True,
                                         activated_utc=act_opt1_rec["activated_utc"],
                                         ny_smoke_captured_utc=act_opt1_rec["ny_smoke_captured_utc"],
+                                        demo_ignore_payout_gate=bool(act_opt1_rec.get("demo_ignore_payout_gate", False)),
                                     )
                                 except Exception as act_exc:
                                     record("option1_activation_recorded", False, error=str(act_exc))
@@ -866,10 +890,14 @@ def main(argv: list[str] | None = None) -> int:
                             queue_db_path=cfg.queue_db,
                             kill_path=cfg.log_dir / "KILL",
                             smoke_timeout_s=effective_smoke_timeout_s,
+                            demo_ignore_payout_gate=bool(args.demo_ignore_payout_gate),
                         )
                     )
                 all_ok = bool(smoke) and all(x.get("smoke_passed") is True for x in smoke)
-                record("network_proposal_smoke", all_ok, proposals=smoke)
+                smoke_extra: dict[str, Any] = {"proposals": smoke}
+                if args.demo_ignore_payout_gate:
+                    smoke_extra["demo_ignore_payout_gate"] = True
+                record("network_proposal_smoke", all_ok, **smoke_extra)
             except Exception:
                 record("network_proposal_smoke", False, error="network_proposal_smoke_failed")
 

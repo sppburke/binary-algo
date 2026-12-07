@@ -5173,6 +5173,7 @@ def validate_option1_activation_record(
     expected_cut6_epoch: int,
     expected_added_books: dict[str, dict[str, Any]],
     now_epoch: int | None = None,
+    allow_demo_ignore_payout_gate: bool = False,
 ) -> dict[str, Any]:
     """Validate durable phase1_option1_activation record across all Option 1 added books."""
     label = PHASE1_OPTION1_ACTIVATION_KEY
@@ -5182,6 +5183,11 @@ def validate_option1_activation_record(
         raise ExecutorError(f"invalid {label} schema: {rec.get('schema')!r}")
     if rec.get("account_id") != expected_account_id:
         raise ExecutorError(f"{label} account_id mismatch")
+    demo_bypass = rec.get("demo_ignore_payout_gate", False)
+    if type(demo_bypass) is not bool:
+        raise ExecutorError(f"{label} invalid demo_ignore_payout_gate")
+    if demo_bypass and not (allow_demo_ignore_payout_gate and is_valid_demo_account_id(expected_account_id)):
+        raise ExecutorError(f"{label} demo_ignore_payout_gate activation requires explicit demo bypass authorization")
     if rec.get("six_book_cutoff_epoch") != int(expected_cut6_epoch):
         raise ExecutorError(f"{label} six_book_cutoff_epoch mismatch")
     act_dt = _parse_iso_utc(rec.get("activated_utc"))
@@ -5224,13 +5230,14 @@ def validate_option1_activation_record(
         pay_c = ent.get("ny_smoke_payout_cents")
         if type(ask_c) is not int or type(pay_c) is not int or ask_c != 100 or pay_c <= ask_c:
             raise ExecutorError(f"{label} invalid whole-cent NY smoke ask/payout for {bid}")
-        if Fraction(pay_c, ask_c) < Fraction(str(exp["min_payout_ratio"])):
-            raise ExecutorError(f"{label} NY smoke payout ratio below min_payout_ratio for {bid}")
         eff_fl = float(exp["effective_floor"])
         if not (math.isfinite(eff_fl) and 0.0 < eff_fl < 1.0):
             raise ExecutorError(f"invalid expected effective_floor for {bid}")
-        if Fraction(ask_c, pay_c) >= Fraction(str(eff_fl)):
-            raise ExecutorError(f"{label} NY smoke breakeven does not strictly clear effective_floor for {bid}")
+        if not demo_bypass:
+            if Fraction(pay_c, ask_c) < Fraction(str(exp["min_payout_ratio"])):
+                raise ExecutorError(f"{label} NY smoke payout ratio below min_payout_ratio for {bid}")
+            if Fraction(ask_c, pay_c) >= Fraction(str(eff_fl)):
+                raise ExecutorError(f"{label} NY smoke breakeven does not strictly clear effective_floor for {bid}")
     return rec
 
 
@@ -5241,8 +5248,11 @@ def _validate_ny_smoke_receipt_for_option1(
     expected_added_books: dict[str, dict[str, Any]],
     expected_cut6_epoch: int,
     now_epoch: int,
+    demo_ignore_payout_gate: bool = False,
 ) -> dict[str, Any]:
     """Verify non-symlink Option 1 --live-smoke receipt in weekday 08:00-15:19 NY window clearing every added book floor."""
+    if demo_ignore_payout_gate and not is_valid_demo_account_id(expected_account_id):
+        raise ExecutorError("demo_ignore_payout_gate smoke validation requires a concrete demo account")
     if smoke_receipt_path.is_symlink():
         raise ExecutorError(f"symlinked smoke receipt refused: {smoke_receipt_path}")
     fd = os.open(str(smoke_receipt_path), os.O_RDONLY | os.O_NOFOLLOW)
@@ -5292,6 +5302,13 @@ def _validate_ny_smoke_receipt_for_option1(
     sm_chk = next((c for c in checks if isinstance(c, dict) and c.get("check") == "network_proposal_smoke"), None)
     if not isinstance(sm_chk, dict) or sm_chk.get("passed") is not True:
         raise ExecutorError("smoke receipt missing passed network_proposal_smoke check")
+    receipt_bypass = sm_chk.get("demo_ignore_payout_gate", False)
+    if type(receipt_bypass) is not bool:
+        raise ExecutorError("smoke receipt invalid demo_ignore_payout_gate flag")
+    if receipt_bypass and not demo_ignore_payout_gate:
+        raise ExecutorError("smoke receipt used demo_ignore_payout_gate; refusing strict option1 activation")
+    if demo_ignore_payout_gate and not receipt_bypass:
+        raise ExecutorError("smoke receipt missing demo_ignore_payout_gate=true for demo bypass activation")
     props = sm_chk.get("proposals") or []
     if not isinstance(props, list) or len(props) != len(OPTION1_ORDERED_BOOK_IDS):
         raise ExecutorError(f"smoke receipt must include proposal results for all {len(OPTION1_ORDERED_BOOK_IDS)} ordered books")
@@ -5300,7 +5317,8 @@ def _validate_ny_smoke_receipt_for_option1(
         if (
             not isinstance(p_ent, dict)
             or p_ent.get("smoke_passed") is not True
-            or p_ent.get("gate_passed_at_floor") is not True
+            or (not demo_ignore_payout_gate and p_ent.get("gate_passed_at_floor") is not True)
+            or (demo_ignore_payout_gate and p_ent.get("proposal_received") is not True)
             or p_ent.get("payout_whole_cents_ok") is not True
             or not isinstance(p_ent.get("book_id"), str)
         ):
@@ -5326,10 +5344,11 @@ def _validate_ny_smoke_receipt_for_option1(
             raise ExecutorError(f"smoke receipt missing valid {bid} proposal metadata")
         ask_c = parse_exact_whole_cents(b_prop.get("ask"), allow_zero=False, allow_negative=False)
         pay_c = parse_exact_whole_cents(b_prop.get("payout"), allow_zero=False, allow_negative=False)
-        if Fraction(pay_c, ask_c) < Fraction(str(exp["min_payout_ratio"])):
-            raise ExecutorError(f"smoke receipt {bid} payout ratio below configured min_payout_ratio")
-        if Fraction(ask_c, pay_c) >= Fraction(str(float(exp["effective_floor"]))):
-            raise ExecutorError(f"smoke receipt {bid} live breakeven does not strictly clear effective_floor")
+        if not demo_ignore_payout_gate:
+            if Fraction(pay_c, ask_c) < Fraction(str(exp["min_payout_ratio"])):
+                raise ExecutorError(f"smoke receipt {bid} payout ratio below configured min_payout_ratio")
+            if Fraction(ask_c, pay_c) >= Fraction(str(float(exp["effective_floor"]))):
+                raise ExecutorError(f"smoke receipt {bid} live breakeven does not strictly clear effective_floor")
         added_quotes[bid] = {"ask_cents": ask_c, "payout_cents": pay_c}
     return {
         "captured_utc": cap_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -5344,6 +5363,7 @@ def assert_option1_cutover_activated(
     expected_account_id: str,
     expected_added_books: dict[str, dict[str, Any]],
     now_epoch: int | None = None,
+    allow_demo_ignore_payout_gate: bool = False,
 ) -> dict[str, Any]:
     """Verify valid 3/4/5/6-book cutoffs, prospective anchors for all Option 1 added books, AND phase1_option1_activation."""
     cut6 = assert_option1_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
@@ -5388,6 +5408,7 @@ def assert_option1_cutover_activated(
         expected_cut6_epoch=cut6_ep,
         expected_added_books=expected_added_books,
         now_epoch=now_epoch,
+        allow_demo_ignore_payout_gate=bool(allow_demo_ignore_payout_gate),
     )
     for bid in OPTION1_ADDED_BOOK_IDS:
         if act_valid["added_books"][bid]["anchor_cohort_start_utc"] != anchor_starts[bid]:
@@ -5405,10 +5426,12 @@ def record_option1_activation(
     repo_root: Path = LEXICAL_REPO_ROOT,
     pw_home: Path | None = None,
     now_epoch: int | None = None,
+    demo_ignore_payout_gate: bool = False,
 ) -> dict[str, Any]:
     """Durably record Option 1 (18-book) activation after verifying drain, 6-book cutoff, added anchors, and NY smoke receipt."""
     if account_mode != "demo" or not is_valid_demo_account_id(account_id):
         raise ExecutorError("--record-option1-activation requires a concrete demo account")
+    demo_bypass = bool(demo_ignore_payout_gate)
     validate_credential_isolation_receipt(
         receipt_path, expected_account_id=account_id, expected_account_mode=account_mode, pw_home=pw_home
     )
@@ -5434,6 +5457,7 @@ def record_option1_activation(
                     expected_cut6_epoch=cut6_ep,
                     expected_added_books=expected_added,
                     now_epoch=ref_now,
+                    allow_demo_ignore_payout_gate=demo_bypass,
                 )
                 return {"status": "idempotent_existing_activation", "activation": ex_obj}
             unresolved = int(conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent','buy_unknown')").fetchone()[0])
@@ -5470,6 +5494,7 @@ def record_option1_activation(
                 expected_added_books=expected_added,
                 expected_cut6_epoch=cut6_ep,
                 now_epoch=ref_now,
+                demo_ignore_payout_gate=demo_bypass,
             )
             act_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             added_rec: dict[str, dict[str, Any]] = {}
@@ -5480,7 +5505,7 @@ def record_option1_activation(
                     "ny_smoke_ask_cents": smoke_meta["added_quotes"][bid]["ask_cents"],
                     "ny_smoke_payout_cents": smoke_meta["added_quotes"][bid]["payout_cents"],
                 }
-            rec = {
+            rec: dict[str, Any] = {
                 "schema": "sota-option1-activation/v1",
                 "account_id": account_id,
                 "ordered_book_ids": list(OPTION1_ORDERED_BOOK_IDS),
@@ -5492,12 +5517,15 @@ def record_option1_activation(
                 "drained_prior_cohort_verified": True,
                 "activated_utc": act_iso,
             }
+            if demo_bypass:
+                rec["demo_ignore_payout_gate"] = True
             validate_option1_activation_record(
                 rec,
                 expected_account_id=account_id,
                 expected_cut6_epoch=cut6_ep,
                 expected_added_books=expected_added,
                 now_epoch=ref_now,
+                allow_demo_ignore_payout_gate=demo_bypass,
             )
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -7779,6 +7807,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     conn,
                     expected_account_id=env.account_id,
                     expected_added_books=_build_option1_expected_added_books(books),
+                    allow_demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
                 )
             elif cfg.enforce_6book_cutover:
                 an6_b = next((b for b in books if b.book_id == AUDNZD_6BOOK_ID), None)
@@ -11108,8 +11137,8 @@ def main(argv: list[str] | None = None) -> int:
     if len(actions) > 1:
         raise ExecutorError(f"mutually exclusive actions specified: {actions}")
     if args.demo_ignore_payout_gate:
-        if not args.run:
-            raise ExecutorError("--demo-ignore-payout-gate is permitted only with --run")
+        if not (args.run or args.record_option1_activation):
+            raise ExecutorError("--demo-ignore-payout-gate is permitted only with --run or --record-option1-activation")
         if str(args.account_mode).strip().lower() != "demo":
             raise ExecutorError(
                 f"--demo-ignore-payout-gate is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
@@ -11398,6 +11427,7 @@ def main(argv: list[str] | None = None) -> int:
             account_mode=args.account_mode,
             smoke_receipt_path=Path(args.smoke_receipt),
             receipt_path=Path(args.credential_isolation_receipt),
+            demo_ignore_payout_gate=bool(args.demo_ignore_payout_gate),
         )
         pub_out = dict(out)
         if isinstance(pub_out.get("activation"), dict):
