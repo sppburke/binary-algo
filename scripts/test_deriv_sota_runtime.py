@@ -8934,6 +8934,173 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         )
         assert open_m[0] == 1, f"Local ValueError should fail closed without retry, got opens={open_m[0]}"
 
+    # Case 4n (2026-12-07 Weekend Reopen Livelock Fix):
+    #   (a) 53.5h weekend empty-gap adaptive fast-skip under strict PAGE_CAP=1000 tail truncation
+    #       cuts requests from ~194/pair (>60m socket lifetime) to <=40/pair while preserving 100%
+    #       bit-for-bit tick parity (including an isolated mid-weekend tick inside the empty gap);
+    #   (b) mid-warmup 1001 connection-lifetime disconnect after 3 pairs finish preserves completed
+    #       pairs' staged history across attempt 0 -> attempt 1 without re-scanning them!
+    with tempfile.TemporaryDirectory() as td_n:
+        fri_wm_n = int(datetime(2026, 12, 4, 18, 33, 0, tzinfo=timezone.utc).timestamp())
+        fri_close_n = int(datetime(2026, 12, 4, 20, 55, 0, tzinfo=timezone.utc).timestamp())
+        sat_lone_n = int(datetime(2026, 12, 5, 12, 34, 56, tzinfo=timezone.utc).timestamp())
+        mon_open_n = int(datetime(2026, 12, 7, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        mon_now_n = mon_open_n + 600
+        clock_n = [float(mon_now_n)]
+        # Build dense Friday (every 5s -> >1700 ticks so wide probes hit PAGE_CAP=1000!) + Monday ticks
+        truth_n: dict[str, tuple[list[int], list[float]]] = {}
+        for p_n in _ts_w.MAJORS:
+            sym_n = SOTA_DERIV_SYMBOLS[p_n]
+            t_fri = list(range(fri_wm_n + 5, fri_close_n + 1, 5))
+            t_mon = list(range(mon_open_n + 10, mon_now_n, 10))
+            t_all = list(t_fri)
+            if p_n == "USDJPY":
+                t_all.append(sat_lone_n)  # Lone mid-weekend tick proves binary refinement never skips!
+            t_all.extend(t_mon)
+            base_px = 150.0 if p_n == "USDJPY" else 1.10
+            p_all = [round(base_px + 0.0001 * (idx % 17), 5) for idx in range(len(t_all))]
+            truth_n[sym_n] = (t_all, p_all)
+
+        reqs_by_sym_n: dict[str, list[tuple[int, int]]] = {SOTA_DERIV_SYMBOLS[p_n]: [] for p_n in _ts_w.MAJORS}
+
+        def _pub_weekend_gap_n(_u: str) -> _ScriptedWS:
+            def _h_n(_ws: _ScriptedWS, req: dict[str, Any]) -> Any:
+                rid = req["req_id"]
+                if "ticks" in req:
+                    sym = str(req["ticks"])
+                    base_px = 150.0 if sym == "frxUSDJPY" else 1.10
+                    return {
+                        "req_id": rid,
+                        "subscription": {"id": f"n-{sym}"},
+                        "tick": {"epoch": mon_now_n, "quote": base_px, "symbol": sym},
+                    }
+                if "ticks_history" in req:
+                    sym = str(req["ticks_history"])
+                    s_ep = int(req["start"])
+                    e_ep = int(req["end"])
+                    reqs_by_sym_n[sym].append((s_ep, e_ep))
+                    ts_a, px_a = truth_n[sym]
+                    pairs_in = [(t, px) for t, px in zip(ts_a, px_a) if s_ep <= t <= e_ep]
+                    # Strict Deriv PAGE_CAP=1000 tail truncation on wide queries!
+                    pairs_in = pairs_in[-1000:]
+                    return {
+                        "req_id": rid,
+                        "history": {"times": [x[0] for x in pairs_in], "prices": [x[1] for x in pairs_in]},
+                    }
+                return {"req_id": rid, "echo_req": req}
+
+            return _ScriptedWS(_h_n)
+
+        res_n = _run_patched_loop(
+            Path(td_n),
+            seed_end_epoch=fri_wm_n,
+            wall_clock=clock_n,
+            pub_opener=_pub_weekend_gap_n,
+            auth_handler=_std_auth_handler({"ready": False}, mon_now_n),
+            duration_s=0.6,
+        )
+        assert res_n["rc"] == 0
+        for p_n in _ts_w.MAJORS:
+            sym_n = SOTA_DERIV_SYMBOLS[p_n]
+            n_req_p = len(reqs_by_sym_n[sym_n])
+            assert n_req_p <= 45, f"Weekend empty-gap crawl not skipped on {p_n}: {n_req_p} ticks_history reqs!"
+            df_saved = pd.read_parquet(Path(td_n) / "repo" / "deriv_data" / "sota_ticks_1s" / f"{p_n}_ticks.parquet")
+            saved_map = {
+                int(ep): float(px)
+                for ep, px in zip(df_saved["epoch"].to_numpy(), df_saved["price"].to_numpy())
+                if fri_wm_n < int(ep) < mon_now_n
+            }
+            exp_map = {int(ep): float(px) for ep, px in zip(truth_n[sym_n][0], truth_n[sym_n][1])}
+            assert saved_map == exp_map, f"{p_n}: exact (epoch, price) parity mismatch!"
+
+    # Case 4n-b: Mid-warmup 1001 disconnect after first 3 pairs finish -> attempt 1 reuses cached history
+    #            AND recovers a boundary tick at mon_now_n that arrived AFTER attempt 0's history reply!
+    import websockets.frames as _ws_fr
+    with tempfile.TemporaryDirectory() as td_nb:
+        clock_nb = [float(mon_now_n)]
+        pub_opens_nb = [0]
+        reqs_conn_nb: dict[int, dict[str, int]] = {}
+        seen_order_s1: list[str] = []
+        boundary_px_nb = 150.7777
+
+        def _pub_1001_mid_warmup(_u: str) -> _ScriptedWS:
+            pub_opens_nb[0] += 1
+            cn = pub_opens_nb[0]
+            reqs_conn_nb[cn] = {}
+            if cn == 2:
+                clock_nb[0] = float(mon_now_n + 5)
+
+            def _h_nb(ws_self: _ScriptedWS, req: dict[str, Any]) -> Any:
+                rid = req["req_id"]
+                if "ticks" in req:
+                    sym = str(req["ticks"])
+                    base_px = boundary_px_nb if (cn == 1 and sym == "frxUSDJPY") else (150.0 if sym == "frxUSDJPY" else 1.10)
+                    return {
+                        "req_id": rid,
+                        "subscription": {"id": f"nb-{cn}-{sym}"},
+                        "tick": {"epoch": int(clock_nb[0]), "quote": base_px, "symbol": sym},
+                    }
+                if "ticks_history" in req:
+                    sym = str(req["ticks_history"])
+                    reqs_conn_nb[cn][sym] = reqs_conn_nb[cn].get(sym, 0) + 1
+                    if cn == 1:
+                        if sym not in seen_order_s1:
+                            seen_order_s1.append(sym)
+                        if len(seen_order_s1) == 4:
+                            # Simulate Deriv 60-minute 1001 connection lifetime drop after first 3 pairs finished!
+                            ws_self.inbox.put_nowait(
+                                _ws_exc.ConnectionClosedOK(
+                                    _ws_fr.Close(1001, "connection lifetime exceeded"),
+                                    _ws_fr.Close(1001, "connection lifetime exceeded"),
+                                    rcvd_then_sent=True,
+                                )
+                            )
+                            return None
+                    s_ep = int(req["start"])
+                    e_ep = int(req["end"])
+                    ts_a, px_a = truth_n[sym]
+                    pairs_in = [(t, px) for t, px in zip(ts_a, px_a) if s_ep <= t <= e_ep]
+                    # On socket 2, boundary tick mon_now_n is now present in history (absent on socket 1's history reply!)
+                    if cn >= 2 and s_ep <= mon_now_n <= e_ep:
+                        b_px = boundary_px_nb if sym == "frxUSDJPY" else 1.1055
+                        pairs_in.append((mon_now_n, b_px))
+                        pairs_in.sort(key=lambda x: x[0])
+                    pairs_in = pairs_in[-1000:]
+                    return {
+                        "req_id": rid,
+                        "history": {"times": [x[0] for x in pairs_in], "prices": [x[1] for x in pairs_in]},
+                    }
+                return {"req_id": rid, "echo_req": req}
+
+            return _ScriptedWS(_h_nb)
+
+        res_nb = _run_patched_loop(
+            Path(td_nb),
+            seed_end_epoch=fri_wm_n,
+            wall_clock=clock_nb,
+            pub_opener=_pub_1001_mid_warmup,
+            auth_handler=_std_auth_handler({"ready": False}, mon_now_n),
+            duration_s=0.6,
+        )
+        assert res_nb["rc"] == 0 and pub_opens_nb[0] >= 2 and len(seen_order_s1) == 4
+        # First 3 pairs completed on socket 1 MUST NOT re-scan the 53.5h weekend on socket 2 (only <=2 overlap bridge reqs)!
+        for done_sym in seen_order_s1[:3]:
+            assert reqs_conn_nb[1].get(done_sym, 0) >= 5, f"expected {done_sym} to warm on socket 1"
+            assert reqs_conn_nb[2].get(done_sym, 0) <= 2, (
+                f"cached pair {done_sym} re-scanned on socket 2 ({reqs_conn_nb[2].get(done_sym, 0)} reqs)!"
+            )
+        for p_n in _ts_w.MAJORS:
+            sym_n = SOTA_DERIV_SYMBOLS[p_n]
+            df_saved = pd.read_parquet(Path(td_nb) / "repo" / "deriv_data" / "sota_ticks_1s" / f"{p_n}_ticks.parquet")
+            saved_map = {
+                int(ep): float(px)
+                for ep, px in zip(df_saved["epoch"].to_numpy(), df_saved["price"].to_numpy())
+                if fri_wm_n < int(ep) <= mon_now_n
+            }
+            exp_map = {int(ep): float(px) for ep, px in zip(truth_n[sym_n][0], truth_n[sym_n][1])}
+            exp_map[mon_now_n] = boundary_px_nb if sym_n == "frxUSDJPY" else 1.1055
+            assert saved_map == exp_map, f"1001 retry parity/boundary-tick mismatch on {p_n}!"
+
 
 def test_audnzd_5book_cutover_config_preflight_and_mvt() -> None:
     """Comprehensive positive & adversarial verification for 5-book Demo expansion (`AUDNZD.sota_ens30_m15_up.v1`)."""

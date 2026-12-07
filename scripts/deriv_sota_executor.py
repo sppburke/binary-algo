@@ -7567,7 +7567,54 @@ PUBLIC_SHADOW_REDIAL_BACKOFF_S = 5.0
 PUBLIC_SHADOW_REDIAL_CAP_S = 60.0
 HISTORY_REQUEST_SPACING_S = 2.6
 WARM_BRIDGE_REQUEST_SPACING_S = 0.25
+WARMUP_CANONICAL_PAGE_S = 1000
+WARMUP_EMPTY_PROBE_TRIGGER = 2
+WARMUP_EMPTY_PROBE_MAX_SPAN_S = 131_072  # 128 * 1024s (~36.4h); wide probes ONLY prove emptiness, never commit ticks
 LOOP_SLEEP_S = 0.15
+
+
+def _step_adaptive_history_scan(
+    cursor: int,
+    w_start: int,
+    span_s: int,
+    empty_streak: int,
+    refining: bool,
+    *,
+    has_ticks: bool,
+) -> tuple[bool, int, int, int, bool]:
+    """Advance one backward ticks_history scan step committing ONLY canonical <=1000s windows.
+
+    Returns (commit_ticks, next_cursor, next_span_s, next_empty_streak, next_refining).
+    After >=2 consecutive empty 1000s windows, probes widen exponentially (4000 -> 16000 -> 64000 -> 131072s)
+    to cross multi-day weekend/holiday closures in O(log N) calls instead of crawling empty hours past Deriv's
+    60-minute WebSocket connection lifetime. Any wide probe (>1000s) that hits ticks is discarded and binary-
+    refined back down to <=1000s so Deriv PAGE_CAP=1000 truncation can never drop a single tick.
+    """
+    actual_span = cursor - w_start + 1
+    if not has_ticks:
+        next_cursor = w_start - 1
+        next_empty = empty_streak + 1
+        if refining:
+            if actual_span <= WARMUP_CANONICAL_PAGE_S:
+                next_refining = False
+                next_span = 4000 if next_empty >= WARMUP_EMPTY_PROBE_TRIGGER else WARMUP_CANONICAL_PAGE_S
+            else:
+                next_refining = True
+                next_span = max(WARMUP_CANONICAL_PAGE_S, actual_span // 2)
+        elif next_empty >= WARMUP_EMPTY_PROBE_TRIGGER:
+            next_refining = False
+            next_span = (
+                4000
+                if span_s <= WARMUP_CANONICAL_PAGE_S
+                else min(WARMUP_EMPTY_PROBE_MAX_SPAN_S, span_s * 4)
+            )
+        else:
+            next_refining = False
+            next_span = WARMUP_CANONICAL_PAGE_S
+        return False, next_cursor, next_span, next_empty, next_refining
+    if actual_span > WARMUP_CANONICAL_PAGE_S:
+        return False, cursor, max(WARMUP_CANONICAL_PAGE_S, actual_span // 2), empty_streak, True
+    return True, w_start - 1, WARMUP_CANONICAL_PAGE_S, 0, False
 MAX_VALID_TICK_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z; strictly inside int64 & pandas nanosecond Timestamp bounds
 MAX_FUTURE_TICK_SKEW_S = 5  # Reject future-dated ticks >5s ahead of receipt wall clock so one peer cannot poison watermark
 MAX_PAIR_LIVE_TICK_AGE_S = 120  # Reject scoring or warmup if a required pair's live tick is >120s old
@@ -8779,37 +8826,43 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                 return ("slot_error", [], [], None, f"malformed_history:{he_mal!r}"[:180])
 
                         cur_rp = anc_rp
+                        span_rp, emp_rp, ref_rp = WARMUP_CANONICAL_PAGE_S, 0, False
                         while cur_rp >= fwd_floor_rp:
                             if ex_max_rp is None and len(seen_m_rp) >= DEFAULT_WARMUP_MIN_BARS and cur_rp <= (anc_rp - 36 * 3600):
                                 break
-                            ws_rp = max(fwd_floor_rp, cur_rp - 999)
+                            ws_rp = max(fwd_floor_rp, cur_rp - span_rp + 1)
                             st_h1, tw_rp, pw_rp, nxt_h1, err_h1 = await _fetch_rp_hist_page(ws_rp, cur_rp)
                             if st_h1 is not None:
                                 return (st_h1, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_h1, err_h1, sub_mono_rp)
                             st_chk, nxt_chk, err_chk = _drain_rp_live()
                             if st_chk is not None:
                                 return (st_chk, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_chk, err_chk, sub_mono_rp)
-                            if tw_rp:
+                            commit_rp, cur_rp, span_rp, emp_rp, ref_rp = _step_adaptive_history_scan(
+                                cur_rp, ws_rp, span_rp, emp_rp, ref_rp, has_ticks=bool(tw_rp)
+                            )
+                            if commit_rp and tw_rp:
                                 stg_e_rp.extend(tw_rp)
                                 stg_p_rp.extend(pw_rp)
                                 seen_m_rp.update(t // 60 for t in tw_rp)
-                            cur_rp = ws_rp - 1
 
                         if len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS and ex_min_rp is not None:
                             cur_old_rp = ex_min_rp - 1
-                            while cur_old_rp > scan_floor_rp and len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS:
-                                ws_rp = max(scan_floor_rp, cur_old_rp - 999)
+                            span_rp2, emp_rp2, ref_rp2 = WARMUP_CANONICAL_PAGE_S, 0, False
+                            while cur_old_rp >= scan_floor_rp and len(seen_m_rp) < DEFAULT_WARMUP_MIN_BARS:
+                                ws_rp = max(scan_floor_rp, cur_old_rp - span_rp2 + 1)
                                 st_h2, tw_rp, pw_rp, nxt_h2, err_h2 = await _fetch_rp_hist_page(ws_rp, cur_old_rp)
                                 if st_h2 is not None:
                                     return (st_h2, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_h2, err_h2, sub_mono_rp)
                                 st_chk2, nxt_chk2, err_chk2 = _drain_rp_live()
                                 if st_chk2 is not None:
                                     return (st_chk2, p_rp, cli_rp, gen_rp, launch_rev, None, [], [], [], [], nxt_chk2, err_chk2, sub_mono_rp)
-                                if tw_rp:
+                                commit_rp2, cur_old_rp, span_rp2, emp_rp2, ref_rp2 = _step_adaptive_history_scan(
+                                    cur_old_rp, ws_rp, span_rp2, emp_rp2, ref_rp2, has_ticks=bool(tw_rp)
+                                )
+                                if commit_rp2 and tw_rp:
                                     stg_e_rp.extend(tw_rp)
                                     stg_p_rp.extend(pw_rp)
                                     seen_m_rp.update(t // 60 for t in tw_rp)
-                                cur_old_rp = ws_rp - 1
 
                         st_fin, nxt_fin, err_fin = _drain_rp_live()
                         if st_fin is not None:
@@ -8880,6 +8933,9 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                     """Open a fresh single-generation public tick session and repair strictly from each pair's last committed tick."""
                     assert tick_buf is not None
                     assert_non_us_deriv_host()
+                    # Preserve completed pairs' validated historical ticks across an attempt 0 -> attempt 1
+                    # transport rotation (e.g. Deriv 60m 1001 lifetime reset) without mutating tick_buf early!
+                    cached_hist_by_pair: dict[str, tuple[list[int], list[float], int]] = {}
                     for attempt in range(2):
                         cand = SotaDerivAsyncClient(
                             PUBLIC_WS_URL,
@@ -9052,6 +9108,20 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
 
                                 # Single unified staged history repair strictly clamped to max_scan_floor (5-day cap)!
                                 forward_floor = max(ex_max + 1, max_scan_floor) if ex_max is not None else max_scan_floor
+                                cached_p = cached_hist_by_pair.get(p)
+                                if cached_p is not None:
+                                    c_he, c_hp, c_cov_end = cached_p
+                                    if c_he:
+                                        staged_hist_e[p].extend(c_he)
+                                        staged_hist_p[p].extend(c_hp)
+                                        seen_mins.update(t // 60 for t in c_he)
+                                    # Overlap the newest canonical 1000s page on retry so any tick that arrived
+                                    # at or near c_cov_end AFTER attempt 0's history reply (only seen on attempt 0's
+                                    # discarded live subscription) is always recovered on attempt 1!
+                                    forward_floor = max(
+                                        forward_floor,
+                                        c_cov_end - (WARMUP_CANONICAL_PAGE_S - 1),
+                                    )
                                 is_single_page_warm = (
                                     attempt == 0
                                     and ex_max is not None
@@ -9064,6 +9134,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     else None
                                 )
                                 cursor = pair_end
+                                span_fwd, emp_fwd, ref_fwd = WARMUP_CANONICAL_PAGE_S, 0, False
                                 opt_closed_here = False
                                 while cursor >= forward_floor:
                                     if (
@@ -9072,7 +9143,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         and cursor <= (pair_end - 36 * 3600)
                                     ):
                                         break
-                                    w_start = max(forward_floor, cursor - 999)
+                                    w_start = max(forward_floor, cursor - span_fwd + 1)
                                     t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(
                                         p, sym, w_start, cursor, spacing_s=fwd_spacing_s
                                     )
@@ -9095,7 +9166,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     if h_rot:
                                         retry_fresh_socket = True
                                         break
-                                    if t_w:
+                                    commit_w, cursor, span_fwd, emp_fwd, ref_fwd = _step_adaptive_history_scan(
+                                        cursor, w_start, span_fwd, emp_fwd, ref_fwd, has_ticks=bool(t_w)
+                                    )
+                                    if commit_w and t_w:
                                         staged_hist_e[p].extend(t_w)
                                         staged_hist_p[p].extend(px_w)
                                         seen_mins.update(t // 60 for t in t_w)
@@ -9119,12 +9193,18 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     if rotated:
                                         retry_fresh_socket = True
                                         break
-                                    cursor = w_start - 1
 
-                                if not opt_closed_here and not retry_fresh_socket and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS and ex_min is not None:
+                                if (
+                                    cached_p is None
+                                    and not opt_closed_here
+                                    and not retry_fresh_socket
+                                    and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS
+                                    and ex_min is not None
+                                ):
                                     cursor_old = ex_min - 1
-                                    while cursor_old > max_scan_floor and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS:
-                                        w_start = max(max_scan_floor, cursor_old - 999)
+                                    span_old, emp_old, ref_old = WARMUP_CANONICAL_PAGE_S, 0, False
+                                    while cursor_old >= max_scan_floor and len(seen_mins) < DEFAULT_WARMUP_MIN_BARS:
+                                        w_start = max(max_scan_floor, cursor_old - span_old + 1)
                                         t_w, px_w, h_closed, h_closed_prs, h_rot = await _fetch_page(p, sym, w_start, cursor_old)
                                         if h_closed is not None:
                                             if _is_optional_only_closed(h_closed_prs):
@@ -9138,13 +9218,17 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                     expected_gen=sub_gen,
                                                 )
                                                 if p in h_closed_prs:
+                                                    opt_closed_here = True
                                                     break
                                             else:
                                                 return None, {}, None, h_closed, h_closed_prs, {}, {}, {}, {}
                                         if h_rot:
                                             retry_fresh_socket = True
                                             break
-                                        if t_w:
+                                        commit_old, cursor_old, span_old, emp_old, ref_old = _step_adaptive_history_scan(
+                                            cursor_old, w_start, span_old, emp_old, ref_old, has_ticks=bool(t_w)
+                                        )
+                                        if commit_old and t_w:
                                             staged_hist_e[p].extend(t_w)
                                             staged_hist_p[p].extend(px_w)
                                             seen_mins.update(t // 60 for t in t_w)
@@ -9161,16 +9245,22 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                     expected_gen=sub_gen,
                                                 )
                                                 if p in c_prs:
+                                                    opt_closed_here = True
                                                     break
                                             else:
                                                 return None, {}, None, c_rsn, c_prs, {}, {}, {}, {}
                                         if rotated:
                                             retry_fresh_socket = True
                                             break
-                                        cursor_old = w_start - 1
 
                                 if retry_fresh_socket:
                                     break
+                                if not opt_closed_here:
+                                    cached_hist_by_pair[p] = (
+                                        list(staged_hist_e[p]),
+                                        list(staged_hist_p[p]),
+                                        int(pair_end),
+                                    )
 
                             if retry_fresh_socket:
                                 if attempt == 0:
