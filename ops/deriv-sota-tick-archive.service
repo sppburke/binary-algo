@@ -15,7 +15,7 @@ SuccessExitStatus=0 3
 # Cover WebSocket shutdown plus full 900s cooldown + 900s failed-persistence quiet drain before SIGKILL.
 TimeoutStopSec=1920
 # 205 calendar days covers train_days(180) + warmup_days(7) + max cadence lag(14) + 4d buffer across 7 majors + AUDNZD + AUDJPY.
-ExecStart=%h/binary-algo-venv/bin/python -B -E -s scripts/deriv_ticks_download_vps.py --data-dir deriv_data/rolling_ticks_archive --rolling-days 205 --symbols frxEURUSD frxGBPUSD frxUSDJPY frxUSDCHF frxUSDCAD frxAUDUSD frxNZDUSD frxAUDNZD frxAUDJPY --per-minute 20
+ExecStart=%h/binary-algo-venv/bin/python -B -E -s scripts/deriv_ticks_download_vps.py --data-dir deriv_data/rolling_ticks_archive --rolling-days 205 --symbols frxEURUSD frxGBPUSD frxUSDJPY frxUSDCHF frxUSDCAD frxAUDUSD frxNZDUSD frxAUDNZD frxAUDJPY --per-minute 24
 Nice=10
 MemoryHigh=512M
 MemoryMax=1G
