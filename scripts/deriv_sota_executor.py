@@ -6136,6 +6136,7 @@ def check_risk_and_exposure(
     signal_close_utc: str | None = None,
     venue_time_epoch: int | None = None,
     ignore_portfolio_limits: bool = False,
+    enforce_book_nonoverlap: bool = False,
 ) -> str | None:
     """Return rejection reason if latch, unresolved buy, cooldown, currency-leg cap, or unbounded-int risk cap trips."""
     now = (now_utc or utc_now()).astimezone(timezone.utc)
@@ -6154,13 +6155,13 @@ def check_risk_and_exposure(
     )
     if uncertain_sigs > 0 or unknown_contracts > 0:
         return "unresolved_buy_uncertainty_halt"
-    if ignore_portfolio_limits:
+    if ignore_portfolio_limits and not enforce_book_nonoverlap:
         return None
 
     open_rows = conn.execute(
         "SELECT book_id, pair, horizon_minutes, side, opened_utc FROM sota_contracts WHERE status = 'open'"
     ).fetchall()
-    if cfg.max_open_contracts > 0 and len(open_rows) >= cfg.max_open_contracts:
+    if not ignore_portfolio_limits and cfg.max_open_contracts > 0 and len(open_rows) >= cfg.max_open_contracts:
         return "max_open_contracts_reached"
     if any(str(r["book_id"]) == book_id for r in open_rows):
         return "same_book_open_contract_active"
@@ -6216,6 +6217,9 @@ def check_risk_and_exposure(
             prev_dt = _parse_iso_utc(r["sig_close"]) or _parse_iso_utc(r["opened_utc"])
             if prev_dt is not None and 0.0 <= (ref_dt - prev_dt).total_seconds() < float(min_gap) - 1e-6:
                 return "same_pair_horizon_cooldown"
+
+    if ignore_portfolio_limits:
+        return None
 
     want_legs = currency_leg_exposure(pair, side)
     leg_counts: dict[str, int] = {}
@@ -6346,6 +6350,7 @@ class SotaTradeExecutor:
         dry_run_proposal_only: bool = False,
         demo_ignore_payout_gate: bool = False,
         demo_ignore_risk_limits: bool = False,
+        demo_enforce_book_nonoverlap: bool = False,
         max_signal_age_s: float = 45.0,
         max_buy_dispatch_delay_s: float = 4.0,
         env: DerivEnv | None = None,
@@ -6363,6 +6368,14 @@ class SotaTradeExecutor:
             raise ExecutorError(
                 f"demo_ignore_risk_limits is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
             )
+        self.demo_enforce_book_nonoverlap = bool(demo_enforce_book_nonoverlap)
+        if self.demo_enforce_book_nonoverlap:
+            if self.account_mode != "demo":
+                raise ExecutorError(
+                    f"demo_enforce_book_nonoverlap is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
+                )
+            if not self.demo_ignore_risk_limits:
+                raise ExecutorError("demo_enforce_book_nonoverlap requires demo_ignore_risk_limits")
         self.portfolio_cohort_mode = str(portfolio_cohort_mode)
         self.stake_usd = float(stake_usd)
         self.db_path = Path(db_path)
@@ -6783,6 +6796,7 @@ class SotaTradeExecutor:
             signal_close_utc=str(payload["signal_close_utc"]),
             venue_time_epoch=self.last_venue_time_epoch,
             ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
+            enforce_book_nonoverlap=(self.demo_enforce_book_nonoverlap and self.account_mode == "demo"),
         )
         if risk_reason is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -7108,6 +7122,7 @@ class SotaTradeExecutor:
             signal_close_utc=str(payload["signal_close_utc"]),
             venue_time_epoch=self.last_venue_time_epoch,
             ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
+            enforce_book_nonoverlap=(self.demo_enforce_book_nonoverlap and self.account_mode == "demo"),
         )
         if post_quote_risk is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -8103,6 +8118,13 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
         raise ExecutorError(
             f"--demo-ignore-risk-limits is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
         )
+    if getattr(args, "demo_enforce_book_nonoverlap", False):
+        if str(getattr(args, "account_mode", "")).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-enforce-book-nonoverlap is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
+            )
+        if not getattr(args, "demo_ignore_risk_limits", False):
+            raise ExecutorError("--demo-enforce-book-nonoverlap requires --demo-ignore-risk-limits")
     env = DerivEnv.from_env()
     if getattr(args, "fixture_home", None) or getattr(args, "fixture_repo_root", None):
         raise ExecutorError("--fixture-home/--fixture-repo-root are forbidden on deriv_sota_executor.py")
@@ -8229,6 +8251,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 dry_run_proposal_only=args.dry_run_proposal_only,
                 demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
                 demo_ignore_risk_limits=bool(getattr(args, "demo_ignore_risk_limits", False)),
+                demo_enforce_book_nonoverlap=bool(getattr(args, "demo_enforce_book_nonoverlap", False)),
                 max_buy_dispatch_delay_s=cfg.max_buy_dispatch_delay_s,
                 env=env,
                 rolling_handles=rolling_handles,
@@ -11378,6 +11401,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                     if executor.demo_ignore_risk_limits
                                                     else {}
                                                 ),
+                                                **(
+                                                    {"demo_book_nonoverlap_enforced": True}
+                                                    if executor.demo_enforce_book_nonoverlap
+                                                    else {}
+                                                ),
                                             }
                                             if active_transition is not None:
                                                 sig["book_mode"] = ROLLING_BOOK_MODE
@@ -11491,6 +11519,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run-proposal-only", action="store_true")
     ap.add_argument("--demo-ignore-payout-gate", action="store_true")
     ap.add_argument("--demo-ignore-risk-limits", action="store_true")
+    ap.add_argument("--demo-enforce-book-nonoverlap", action="store_true")
     ap.add_argument("--queue-db", default=os.environ.get("DERIV_SOTA_QUEUE_DB", ""))
     ap.add_argument("--rolling-vintage-dir", default=os.environ.get("DERIV_SOTA_ROLLING_VINTAGE_DIR", str(DEFAULT_ROLLING_VINTAGE_DIR_REL)))
     ap.add_argument("--tick-store-dir", default=os.environ.get("DERIV_SOTA_TICK_STORE_DIR", str(DEFAULT_SOTA_TICK_STORE)))
@@ -11555,6 +11584,13 @@ def main(argv: list[str] | None = None) -> int:
         if str(args.account_mode).strip().lower() != "demo":
             raise ExecutorError(
                 f"--demo-ignore-risk-limits is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
+            )
+    if args.demo_enforce_book_nonoverlap:
+        if not args.run or not args.demo_ignore_risk_limits:
+            raise ExecutorError("--demo-enforce-book-nonoverlap is permitted only with --run and --demo-ignore-risk-limits")
+        if str(args.account_mode).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-enforce-book-nonoverlap is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
             )
     if len(actions) == 0:
         build_parser().print_help()

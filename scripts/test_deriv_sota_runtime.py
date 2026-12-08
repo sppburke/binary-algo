@@ -22658,8 +22658,8 @@ def test_option2_cutover_nypm_session_and_recency_decay() -> None:
     pre_o2 = [ln for ln in opt2_lines if ln.startswith("ExecStartPre=") and ln != "ExecStartPre="]
     run_o2 = [ln for ln in opt2_lines if ln.startswith("ExecStart=") and ln != "ExecStart="]
     assert len(pre_o2) == 1 and "--cutover option2" in pre_o2[0] and "--max-open-contracts 20 --max-usd-factor-open 12 --max-jpy-factor-open 13" in pre_o2[0]
-    assert "--demo-ignore-payout-gate" not in pre_o2[0] and "--demo-ignore-risk-limits" not in pre_o2[0]
-    assert len(run_o2) == 1 and "--cutover option2" in run_o2[0] and "--max-open-contracts 20 --max-usd-factor-open 12 --max-jpy-factor-open 13" in run_o2[0]
+    assert "--demo-ignore-payout-gate" not in pre_o2[0] and "--demo-ignore-risk-limits" not in pre_o2[0] and "--demo-enforce-book-nonoverlap" not in pre_o2[0]
+    assert len(run_o2) == 1 and "--cutover option2" in run_o2[0] and "--demo-ignore-payout-gate --demo-ignore-risk-limits --demo-enforce-book-nonoverlap" in run_o2[0] and "--max-open-contracts 20 --max-usd-factor-open 12 --max-jpy-factor-open 13" in run_o2[0]
     assert ",".join(opt2_ids) in pre_o2[0] and ",".join(opt2_ids) in run_o2[0]
     ref_svc2 = (repo_real / "ops" / "deriv-sota-rolling-refit.service").read_text(encoding="utf-8")
     for bid_new in added2_ids:
@@ -23080,6 +23080,228 @@ def test_option2_cutover_nypm_session_and_recency_decay() -> None:
         )
         assert mvt1_cap["option1_cohort_cutoff_utc"] == co1_iso
         assert mvt1_cap["unfiltered_settled_summary"]["n_settled"] == 0
+
+        # 6. Demo-only --demo-enforce-book-nonoverlap (Owner Option A): enforces 1 open trade & horizon/venue cooldown
+        #    per strategy while keeping portfolio open/leg/daily-loss/drawdown caps bypassed in Demo paper mode!
+        _expect_raises(
+            _ex35.ExecutorError,
+            _ex35.SotaTradeExecutor,
+            account_mode="live", stake_usd=1.0, db_path=q35, log_dir=log35,
+            risk_cfg=_ex35.RiskBreakerConfig(), demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True,
+        )
+        _expect_raises(
+            _ex35.ExecutorError,
+            _ex35.SotaTradeExecutor,
+            account_mode="demo", stake_usd=1.0, db_path=q35, log_dir=log35,
+            risk_cfg=_ex35.RiskBreakerConfig(), demo_ignore_risk_limits=False, demo_enforce_book_nonoverlap=True,
+        )
+        for bad_cli_no in (
+            ["--demo-enforce-book-nonoverlap"],
+            ["--run", "--account-mode", "demo", "--demo-enforce-book-nonoverlap"],
+            ["--run", "--account-mode", "live", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap"],
+        ):
+            _expect_raises(_ex35.ExecutorError, _ex35.main, bad_cli_no)
+
+        q_no = root35 / "nonoverlap_demo.sqlite"
+        c_no = _create_bound_v3_test_db(q_no, "DMO35202020")
+        try:
+            t_no = int(datetime(2026, 7, 7, 17, 30, 0, tzinfo=timezone.utc).timestamp())
+            no_iso = datetime.fromtimestamp(t_no, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Insert parent signals + a huge settled loss today (trips daily_loss & drawdown) + 1 open USDJPY contract on rec60_bid
+            c_no.execute(
+                "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("sig_loss", "USDJPY.sota_ens5_m15_up.v1", "USDJPY", 15, "UP", "wall", 0, "2026-07-07T14:00:00Z", 0.55, "{}", "bought", "2026-07-07T14:00:00Z", "2026-07-07T14:00:00Z"),
+            )
+            c_no.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                    is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                    book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                    profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                    venue_end_epoch, venue_terminal_status, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc
+                ) VALUES ('no_loss', 'sig_loss', 'USDJPY.sota_ens5_m15_up.v1', 'USDJPY', 15, 'UP', 'risefall',
+                          0, 0, 1, 'DMO35202020', 'demo', 'aaaaaaaaaaaaaaaa', ?, 5000, 9100, 0, -5000,
+                          'frxUSDJPY', 'CALL', ?, ?, 'lost', 'lost', ?, ?, ?, ?)
+                """,
+                ("2026-07-07T14:00:00Z", t_no - 12600, t_no - 11700, "2026-07-07T14:15:00Z", "2026-07-07T14:00:01Z", "2026-07-07T14:16:00Z", "2026-07-07T14:16:00Z"),
+            )
+            c_no.execute(
+                "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("sig_open1", rec60_bid, "USDJPY", 90, "UP", "wall", 0, no_iso, 0.55, "{}", "bought", no_iso, no_iso),
+            )
+            no_exp_iso = datetime.fromtimestamp(t_no + 5401, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            c_no.execute(
+                """
+                INSERT INTO sota_contracts (
+                    contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                    is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                    book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                    profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                    venue_end_epoch, venue_terminal_status, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc
+                ) VALUES ('no_open1', 'sig_open1', ?, 'USDJPY', 90, 'UP', 'risefall',
+                          0, 0, 1, 'DMO35202020', 'demo', 'bbbbbbbbbbbbbbbb', ?, 100, 182, NULL, NULL,
+                          'frxUSDJPY', 'CALL', ?, ?, NULL, 'open', ?, ?, NULL, ?)
+                """,
+                (rec60_bid, no_iso, t_no + 1, t_no + 5401, no_exp_iso, no_iso, no_iso),
+            )
+            c_no.commit()
+            tight_rcfg = _ex35.RiskBreakerConfig(
+                max_stake_usd=5.0, max_daily_loss_usd=5.0, max_drawdown_usd=5.0,
+                max_open_contracts=1, max_usd_factor_open=1, max_jpy_factor_open=1,
+            )
+            now_dt_no = datetime.fromtimestamp(t_no + 60, tz=timezone.utc)
+            sc_next_iso = now_dt_no.strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Same book MUST be blocked while open even with ignore_portfolio_limits=True!
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=rec60_bid, pair="USDJPY", horizon_minutes=90, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=now_dt_no, signal_close_utc=sc_next_iso,
+                venue_time_epoch=t_no + 60, ignore_portfolio_limits=True, enforce_book_nonoverlap=True,
+            ) == "same_book_open_contract_active"
+            # Different book (nypm_bid) MUST be ALLOWED despite max_open=1, max_usd=1, max_jpy=1, and -$50 daily loss/DD!
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=nypm_bid, pair="USDJPY", horizon_minutes=30, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=now_dt_no, signal_close_utc=sc_next_iso,
+                venue_time_epoch=t_no + 60, ignore_portfolio_limits=True, enforce_book_nonoverlap=True,
+            ) is None
+            # After rec60_bid settles early ('sold') before its venue_end_epoch, venue_clock_cooldown_active STILL blocks it!
+            c_no.execute(
+                "UPDATE sota_contracts SET status='sold', venue_terminal_status='sold', sell_price_cents=100, profit_cents=0, closed_utc=? WHERE contract_id='no_open1'",
+                (sc_next_iso,),
+            )
+            c_no.commit()
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=rec60_bid, pair="USDJPY", horizon_minutes=90, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=now_dt_no, signal_close_utc=sc_next_iso,
+                venue_time_epoch=t_no + 60, ignore_portfolio_limits=True, enforce_book_nonoverlap=True,
+            ) == "venue_clock_cooldown_active"
+            # Even with venue_time_epoch past venue_end_epoch, bar-close same_pair_horizon_cooldown STILL blocks within horizon!
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=rec60_bid, pair="USDJPY", horizon_minutes=90, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=now_dt_no, signal_close_utc=sc_next_iso,
+                venue_time_epoch=t_no + 5402, ignore_portfolio_limits=True, enforce_book_nonoverlap=True,
+            ) == "same_pair_horizon_cooldown"
+            # Once past both venue_end_epoch AND horizon gap, rec60_bid is allowed again!
+            after_dt_no = datetime.fromtimestamp(t_no + 5460, tz=timezone.utc)
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=rec60_bid, pair="USDJPY", horizon_minutes=90, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=after_dt_no,
+                signal_close_utc=after_dt_no.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                venue_time_epoch=t_no + 5460, ignore_portfolio_limits=True, enforce_book_nonoverlap=True,
+            ) is None
+            # Without enforce_book_nonoverlap, existing ignore_portfolio_limits=True behavior stays 100% backward compatible!
+            assert _ex35.check_risk_and_exposure(
+                c_no, book_id=rec60_bid, pair="USDJPY", horizon_minutes=90, side="UP",
+                stake_usd=1.0, cfg=tight_rcfg, now_utc=now_dt_no, signal_close_utc=sc_next_iso,
+                venue_time_epoch=t_no + 60, ignore_portfolio_limits=True, enforce_book_nonoverlap=False,
+            ) is None
+            # End-to-end SotaTradeExecutor.process_one_signal wiring check (pre-proposal AND post-quote!):
+            # Re-open no_open1 on rec60_bid, prove same-book signal is blocked pre-proposal (0 proposals sent),
+            # a different static book (USDJPY.sota_ens5_m15_up.v1) buys despite breached portfolio/daily limits,
+            # and a same-book overlap appearing during proposal is blocked post-quote before buy!
+            import asyncio as _aio35
+
+            c_no.execute(
+                "UPDATE sota_contracts SET status='open', venue_terminal_status=NULL, sell_price_cents=NULL, profit_cents=NULL, closed_utc=NULL WHERE contract_id='no_open1'"
+            )
+            c_no.commit()
+            prop_calls_35: list[dict[str, Any]] = []
+            buy_calls_35: list[dict[str, Any]] = []
+            inject_post_quote_overlap = False
+
+            class _FakeNonOverlapClient35:
+                reconnect_count = 0
+                generation = 1
+
+                async def request(self, payload: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+                    if "proposal" in payload:
+                        prop_calls_35.append(dict(payload))
+                        if inject_post_quote_overlap:
+                            c_no.execute(
+                                "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                ("sig_race_nypm", nypm_bid, "USDJPY", 30, "UP", "wall", 0, no_iso, 0.55, "{}", "bought", no_iso, no_iso),
+                            )
+                            c_no.execute(
+                                """
+                                INSERT INTO sota_contracts (
+                                    contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                                    is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                                    book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                                    profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                                    venue_end_epoch, venue_terminal_status, status, expected_expiry_utc, opened_utc, closed_utc, updated_utc
+                                ) VALUES ('no_race_nypm', 'sig_race_nypm', ?, 'USDJPY', 30, 'UP', 'risefall',
+                                          0, 0, 1, 'DMO35202020', 'demo', 'cccccccccccccccc', ?, 100, 182, NULL, NULL,
+                                          'frxUSDJPY', 'CALL', ?, ?, NULL, 'open', ?, ?, NULL, ?)
+                                """,
+                                (nypm_bid, no_iso, t_no + 1, t_no + 1801, datetime.fromtimestamp(t_no + 1801, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), no_iso, no_iso),
+                            )
+                            c_no.commit()
+                        return {"proposal": {"id": f"p35_no_{len(prop_calls_35)}", "ask_price": "1.00", "payout": "1.82", "currency": "USD"}}
+                    if "buy" in payload:
+                        buy_calls_35.append(dict(payload))
+                        return {
+                            "buy": {
+                                "contract_id": "no_buy_other",
+                                "buy_price": "1.00",
+                                "payout": "1.82",
+                                "purchase_time": t_no + 61,
+                            }
+                        }
+                    return {}
+
+            ex_no = _ex35.SotaTradeExecutor(
+                account_mode="demo", stake_usd=1.0, db_path=q_no, log_dir=root35 / "log_no",
+                risk_cfg=tight_rcfg, demo_ignore_payout_gate=True,
+                demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True,
+            )
+            ex_no.client = _FakeNonOverlapClient35()
+            ex_no._authorized_reconnect_epoch = 0
+            ex_no._set_venue_time_epoch(t_no + 60)
+
+            sig_same_book = {
+                "book_id": rec60_bid, "pair": "USDJPY", "horizon_minutes": 90, "side": "UP",
+                "lane": "wall", "offset_id": 0, "signal_close_utc": sc_next_iso,
+                "effective_floor": 0.556, "calibrated_win_prob": 0.65, "min_payout_ratio": 1.80,
+                "drop_ny_16h": False, "contract_family": "risefall", "book_content_id": "bbbbbbbbbbbbbbbb",
+                "portfolio_mode": "option2", "demo_risk_limits_ignored": True, "demo_book_nonoverlap_enforced": True,
+            }
+            ins_sb, sid_sb = _ex35.enqueue_sota_signal(c_no, sig_same_book)
+            assert ins_sb
+            res_sb = _aio35.run(ex_no.process_one_signal(c_no, sid_sb, sig_same_book, now_utc=now_dt_no))
+            assert res_sb["status"] == "rejected" and res_sb["reason"] == "same_book_open_contract_active", res_sb
+            assert len(prop_calls_35) == 0, f"same-book overlap must block before proposal, got {prop_calls_35}"
+
+            # Different book (USDJPY 15m static, prior loss was > 3h ago so no cooldown) succeeds despite breached portfolio/daily limits!
+            sig_diff_book = {
+                "book_id": "USDJPY.sota_ens5_m15_up.v1", "pair": "USDJPY", "horizon_minutes": 15, "side": "UP",
+                "lane": "wall", "offset_id": 0, "signal_close_utc": sc_next_iso,
+                "effective_floor": 0.556, "calibrated_win_prob": 0.65, "min_payout_ratio": 1.80,
+                "drop_ny_16h": False, "contract_family": "risefall", "book_content_id": "aaaaaaaaaaaaaaaa",
+                "portfolio_mode": "option2", "demo_risk_limits_ignored": True, "demo_book_nonoverlap_enforced": True,
+            }
+            ins_db, sid_db = _ex35.enqueue_sota_signal(c_no, sig_diff_book)
+            assert ins_db
+            res_db = _aio35.run(ex_no.process_one_signal(c_no, sid_db, sig_diff_book, now_utc=now_dt_no))
+            assert res_db["status"] == "bought" and res_db["contract_id"] == "no_buy_other", res_db
+            assert len(prop_calls_35) == 1 and len(buy_calls_35) == 1
+
+            # Post-quote overlap check: nypm_bid passes pre-proposal, overlap appears during proposal, post-quote blocks BEFORE buy!
+            inject_post_quote_overlap = True
+            sig_pq = {
+                "book_id": nypm_bid, "pair": "USDJPY", "horizon_minutes": 30, "side": "UP",
+                "lane": "wall", "offset_id": 0, "signal_close_utc": sc_next_iso,
+                "effective_floor": 0.556, "calibrated_win_prob": 0.65, "min_payout_ratio": 1.78,
+                "drop_ny_16h": False, "session_mode": "ny_pm", "contract_family": "risefall",
+                "book_content_id": "cccccccccccccccc",
+                "portfolio_mode": "option2", "demo_risk_limits_ignored": True, "demo_book_nonoverlap_enforced": True,
+            }
+            ins_pq, sid_pq = _ex35.enqueue_sota_signal(c_no, sig_pq)
+            assert ins_pq
+            res_pq = _aio35.run(ex_no.process_one_signal(c_no, sid_pq, sig_pq, now_utc=now_dt_no))
+            assert res_pq["status"] == "rejected" and res_pq["reason"] == "same_book_open_contract_active", res_pq
+            assert len(prop_calls_35) == 2 and len(buy_calls_35) == 1, f"post-quote overlap must block buy: props={len(prop_calls_35)} buys={len(buy_calls_35)}"
+        finally:
+            c_no.close()
 
 
 def main() -> int:
