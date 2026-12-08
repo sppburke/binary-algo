@@ -68,6 +68,7 @@ from sota_book_runtime import compute_sota_content_id_from_buffers
 from sota_rolling_runtime import (
     DEFAULT_ROLLING_VINTAGE_DIR_REL,
     SOTA_ROLLING_VINTAGE_MANIFEST_SCHEMA,
+    VALID_SESSION_MODES,
     RollingSotaPolicy,
     RollingVintageError,
     _ensure_dir_nofollow,
@@ -465,8 +466,11 @@ def _build_decision_eligible_indices(
     horizon_minutes: int,
     settle_tol_s: int,
     cutoff_utc: int,
+    session_mode: str = "ny",
 ) -> np.ndarray:
-    """Strictly decision-time Deriv NY session mask (08:00 <= NY < 16:50 - horizon_m, UTC < 21, <50% NaN)."""
+    """Strictly decision-time Deriv NY session mask (08:00 or 12:30 for ny_pm <= NY < 16:50 - horizon_m, UTC < 21, <50% NaN)."""
+    if session_mode not in VALID_SESSION_MODES:
+        raise ValueError(f"unsupported session_mode: {session_mode!r}")
     ts = df_dev["decision_ts"].to_numpy(dtype=np.int64)
     if len(ts) >= 2 and not bool(np.all(ts[:-1] < ts[1:])):
         raise ArchiveIncompleteError("feature frame decision_ts is not strictly ascending")
@@ -476,8 +480,9 @@ def _build_decision_eligible_indices(
     dt_ny = dt_utc.tz_convert(NY_TZ)
     wd = dt_ny.dayofweek.to_numpy()
     ny_mod = dt_ny.hour.to_numpy() * 60 + dt_ny.minute.to_numpy()
+    ny_start_mod = (12 * 60 + 30) if session_mode == "ny_pm" else (8 * 60)
     ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
-    in_ny = (wd < 5) & (ny_mod >= 480) & (ny_mod < ny_end_mod)
+    in_ny = (wd < 5) & (ny_mod >= ny_start_mod) & (ny_mod < ny_end_mod)
     utc_ok = dt_utc.hour.to_numpy() < 21
     horizon_s = int(horizon_minutes) * 60
     cutoff_ok = (ts + 1 + 29 + horizon_s + int(settle_tol_s)) < int(cutoff_utc)
@@ -500,13 +505,29 @@ def _fit_rolling_policy_window(
     gap: int,
     val_frac: float = 0.15,
     min_val: int = 500,
+    session_mode: str = "ny",
+    recency_half_life_days: float = 0.0,
+    refit_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Fit causal trailing rolling model (nystroem-ens or nystroem-lgb-stack) matching DEV certification bit-for-bit."""
+    if session_mode not in VALID_SESSION_MODES:
+        raise ValueError(f"unsupported session_mode: {session_mode!r}")
+    if isinstance(recency_half_life_days, bool) or not math.isfinite(float(recency_half_life_days)) or float(recency_half_life_days) < 0.0:
+        raise ValueError(f"invalid recency_half_life_days: {recency_half_life_days!r}")
+    rec_hl = float(recency_half_life_days)
+    if rec_hl > 0.0 and refit_epoch is None:
+        raise ValueError("refit_epoch is required when recency_half_life_days > 0")
+
+    eff_min_val = 350 if session_mode == "ny_pm" else int(min_val)
+    eff_min_pool = 1000 if session_mode == "ny_pm" else (eff_min_val + 1000)
+    eff_min_fit = 500 if session_mode == "ny_pm" else 800
+    eff_min_mv = 300 if session_mode == "ny_pm" else 400
+
     pool = np.asarray(pool_idx, dtype=np.int64)
-    if len(pool) < min_val + 1000:
+    if len(pool) < eff_min_pool:
         return {"ok": False, "reason": "pool_too_small"}
 
-    n_val = max(int(min_val), int(round(len(pool) * float(val_frac))))
+    n_val = max(eff_min_val, int(round(len(pool) * float(val_frac))))
     val_idx = pool[-n_val:]
     val_first_ts = int(ts_all[val_idx[0]])
     val_first_entry = int(entry_ts[val_idx[0]])
@@ -516,12 +537,12 @@ def _fit_rolling_policy_window(
         & (exit_ts[pool] < val_first_ts)
         & (exit_ts[pool] < val_first_entry)
     ]
-    if len(fit_all_idx) < 800:
+    if len(fit_all_idx) < eff_min_fit:
         return {"ok": False, "reason": "fit_pool_too_small"}
 
     mv_in_fit = ret_arr[fit_all_idx] != 0.0
     mv_fit_idx = fit_all_idx[mv_in_fit]
-    if len(mv_fit_idx) < 400:
+    if len(mv_fit_idx) < eff_min_mv:
         return {"ok": False, "reason": "mv_fit_too_small"}
     yf = (ret_arr[mv_fit_idx] > 0.0).astype(np.int64)
     if min(int(np.sum(yf)), int(len(yf) - np.sum(yf))) < 20:
@@ -542,10 +563,25 @@ def _fit_rolling_policy_window(
     Xv = X_all[val_idx]
     Zv = np.clip((np.where(np.isfinite(Xv), Xv, med).astype(np.float64) - mu) / sd, -5.0, 5.0)
 
+    w_rec: np.ndarray | None = None
+    if rec_hl > 0.0:
+        assert refit_epoch is not None
+        fit_ts_mv = ts_all[mv_fit_idx].astype(np.float64)
+        age_d = np.maximum(0.0, (float(refit_epoch) - fit_ts_mv) / 86_400.0)
+        w_rec = np.exp(-math.log(2.0) * age_d / rec_hl)
+        w_rec = w_rec / (float(w_rec.mean()) + 1e-18)
+
     sw_mv: np.ndarray | None = None
-    if sample_weighting == "absret":
+    if sample_weighting == "absret" and w_rec is not None:
+        abs_r = np.abs(ret_arr[mv_fit_idx]).astype(np.float64)
+        w_abs = abs_r / (float(abs_r.mean()) + 1e-18)
+        sw_mv = w_rec * w_abs
+        sw_mv = sw_mv / (float(sw_mv.mean()) + 1e-18)
+    elif sample_weighting == "absret":
         abs_r = np.abs(ret_arr[mv_fit_idx]).astype(np.float64)
         sw_mv = abs_r / (float(abs_r.mean()) + 1e-18)
+    elif w_rec is not None:
+        sw_mv = w_rec
 
     ny_list: list[Any] = []
     sgd_list: list[Any] = []
@@ -573,10 +609,14 @@ def _fit_rolling_policy_window(
 
     lgb_clf = None
     if model_kind == "nystroem-lgb-stack":
-        # LightGBM is ALWAYS fit unweighted on named feature DataFrame matching common_dev_eval.py verbatim.
+        # LightGBM is fit unweighted when recency_half_life_days == 0 (matching common_dev_eval.py verbatim),
+        # and with normalized exponential recency weights w_rec when recency_half_life_days > 0.
         X_lgb_fit = pd.DataFrame(np.asarray(Xf_all[mv_in_fit], dtype=np.float64), columns=list(fcols))
         lgb_clf = lgb.LGBMClassifier(**LGB_ROLLING_PARAMS_BASE)
-        lgb_clf.fit(X_lgb_fit, yf)
+        if w_rec is not None:
+            lgb_clf.fit(X_lgb_fit, yf, sample_weight=w_rec)
+        else:
+            lgb_clf.fit(X_lgb_fit, yf)
         p_lgb_val = np.asarray(lgb_clf.booster_.predict(np.asarray(Xv, dtype=np.float64)), dtype=np.float64)
         p_val = 0.5 * p_nys_val + 0.5 * p_lgb_val
     else:
@@ -706,6 +746,8 @@ def _stage_immutable_vintage_dir(
         ("threshold_mode", policy.threshold_mode),
         ("sample_weighting", policy.sample_weighting),
         ("selection_mode", policy.selection_mode),
+        ("session_mode", policy.session_mode),
+        ("recency_half_life_days", policy.recency_half_life_days),
     ):
         if opt_k in policy.policy_dict:
             base_strat[opt_k] = opt_v
@@ -955,6 +997,7 @@ def run_rolling_refit(
         horizon_minutes=policy.horizon_minutes,
         settle_tol_s=policy.settle_tol_s,
         cutoff_utc=sched_ep,
+        session_mode=policy.session_mode,
     )
     X_all = frame[fcols].to_numpy(dtype=np.float32)
     del frame
@@ -976,6 +1019,8 @@ def run_rolling_refit(
         policy.model_kind == "nystroem-ens"
         and policy.threshold_mode == "sym"
         and policy.sample_weighting == "uniform"
+        and policy.session_mode == "ny"
+        and policy.recency_half_life_days == 0.0
     ):
         fit = fit_rolling_window_ens5(
             X_all,
@@ -1003,6 +1048,9 @@ def run_rolling_refit(
             sample_weighting=policy.sample_weighting,
             cov=policy.coverage,
             gap=policy.block_val_gap_s,
+            session_mode=policy.session_mode,
+            recency_half_life_days=policy.recency_half_life_days,
+            refit_epoch=sched_ep,
         )
     train_window_utc = [_utc_iso_whole(train_lo_ep), _utc_iso_whole(sched_ep)]
     rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)

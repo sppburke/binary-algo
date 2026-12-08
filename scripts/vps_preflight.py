@@ -47,8 +47,10 @@ from deriv_sota_executor import (
     AUDNZD_5BOOK_ID,
     AUDNZD_6BOOK_ID,
     OPTION1_ADDED_BOOK_IDS,
+    OPTION2_ADDED_BOOK_IDS,
     SotaDerivAsyncClient,
     _build_option1_expected_added_books,
+    _build_option2_expected_added_books,
     acquire_ordered_locks,
     assert_4book_cutover_cutoff_sealed,
     assert_5book_cutover_activated,
@@ -57,6 +59,8 @@ from deriv_sota_executor import (
     assert_6book_cutover_cutoff_sealed,
     assert_option1_cutover_activated,
     assert_option1_cutover_cutoff_sealed,
+    assert_option2_cutover_activated,
+    assert_option2_cutover_cutoff_sealed,
     check_exact_rational_quote_floor,
     connect_sota_queue,
     default_queue_db_path,
@@ -531,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--enforce-4book-cutover", action="store_true")
     ap.add_argument("--enforce-5book-cutover", action="store_true")
     ap.add_argument("--enforce-6book-cutover", action="store_true")
-    ap.add_argument("--cutover", choices=("option1",), default=None)
+    ap.add_argument("--cutover", choices=("option1", "option2"), default=None)
     ap.add_argument("--strict-rolling-vintage-state", action="store_true")
     ap.add_argument("--account-mode", choices=("demo", "live"), default=os.environ.get("DERIV_ACCOUNT_MODE", "demo"))
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
@@ -665,7 +669,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.allow_unprovisioned_queue and using_fixture and not cfg.queue_db.exists():
                 record("sqlite_v3_queue", True, status="unprovisioned_fixture_allowed", db_path=str(cfg.queue_db))
-                if cfg.cutover == "option1":
+                if cfg.cutover == "option2":
+                    record("option1_cohort_cutoff_sealed", False, error="unprovisioned_queue_missing_option1_cohort_cutoff")
+                    if args.offline_only:
+                        record("option2_activation_recorded", False, error="unprovisioned_queue_missing_option2_activation")
+                elif cfg.cutover == "option1":
                     record("six_book_cohort_cutoff_sealed", False, error="unprovisioned_queue_missing_6book_cohort_cutoff")
                     if args.offline_only:
                         record("option1_activation_recorded", False, error="unprovisioned_queue_missing_option1_activation")
@@ -691,7 +699,36 @@ def main(argv: list[str] | None = None) -> int:
                             if args.live_smoke:
                                 raise RuntimeError("live-smoke refused on latched or KILL queue")
                         record("sqlite_v3_queue", True, db_path=str(cfg.queue_db), bound_account_sha256=redact_account_id(binding["account_id"]), latched=latch is not None)
-                        if cfg.cutover == "option1":
+                        if cfg.cutover == "option2":
+                            try:
+                                cut_opt1_rec = assert_option2_cutover_cutoff_sealed(ro, expected_account_id=cfg.account_id)
+                                record("option1_cohort_cutoff_sealed", True, cutoff_utc=cut_opt1_rec["cutoff_utc"])
+                            except Exception as cut_exc:
+                                record("option1_cohort_cutoff_sealed", False, error=str(cut_exc))
+                            if args.offline_only:
+                                try:
+                                    opt2_added_b = load_enabled_sota_books_any(
+                                        repo_root=cfg.repo_root,
+                                        account_mode="demo",
+                                        book_ids=list(OPTION2_ADDED_BOOK_IDS),
+                                        runtime_vintage_root=cfg.rolling_vintage_dir,
+                                    )
+                                    act_opt2_rec = assert_option2_cutover_activated(
+                                        ro,
+                                        expected_account_id=cfg.account_id,
+                                        expected_added_books=_build_option2_expected_added_books(opt2_added_b),
+                                        allow_demo_ignore_payout_gate=(cfg.account_mode == "demo"),
+                                    )
+                                    record(
+                                        "option2_activation_recorded",
+                                        True,
+                                        activated_utc=act_opt2_rec["activated_utc"],
+                                        ny_smoke_captured_utc=act_opt2_rec["ny_smoke_captured_utc"],
+                                        demo_ignore_payout_gate=bool(act_opt2_rec.get("demo_ignore_payout_gate", False)),
+                                    )
+                                except Exception as act_exc:
+                                    record("option2_activation_recorded", False, error=str(act_exc))
+                        elif cfg.cutover == "option1":
                             try:
                                 cut6_rec = assert_option1_cutover_cutoff_sealed(ro, expected_account_id=cfg.account_id)
                                 record("six_book_cohort_cutoff_sealed", True, cutoff_utc=cut6_rec["cutoff_utc"])
@@ -787,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         books: list[Any] = []
         try:
             idx = load_sota_index(repo_root=cfg.repo_root)
-            if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover or cfg.cutover == "option1":
+            if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover or cfg.cutover in {"option1", "option2"}:
                 r_idx = load_rolling_index(repo_root=cfg.repo_root)
                 books = load_enabled_sota_books_any(
                     repo_root=cfg.repo_root,

@@ -64,6 +64,7 @@ DEMO_ROLLING_LIFECYCLE = "demo_rolling_refit_canary"
 VALID_ROLLING_MODEL_KINDS = frozenset({"nystroem-ens", "nystroem-lgb-stack"})
 VALID_THRESHOLD_MODES = frozenset({"sym", "sidecal"})
 VALID_SAMPLE_WEIGHTINGS = frozenset({"uniform", "absret"})
+VALID_SESSION_MODES = frozenset({"ny", "ny_pm"})
 REQUIRED_ROLLING_DEV_GATES: tuple[str, ...] = (
     "G1_rolling_oos",
     "G2_placebo",
@@ -462,6 +463,8 @@ class RollingSotaPolicy:
     threshold_mode: str = "sym"
     sample_weighting: str = "uniform"
     selection_mode: str = "platt_ev"
+    session_mode: str = "ny"
+    recency_half_life_days: float = 0.0
 
 
 def load_rolling_policy(
@@ -547,6 +550,18 @@ def load_rolling_policy(
     selection_mode = str(pol.get("selection_mode", "platt_ev"))
     if selection_mode not in VALID_SELECTION_MODES:
         raise RollingVintageError(f"{book_id}: unsupported selection_mode {selection_mode!r}")
+    raw_session_mode = pol.get("session_mode", "ny")
+    if type(raw_session_mode) is not str or raw_session_mode not in VALID_SESSION_MODES:
+        raise RollingVintageError(f"{book_id}: unsupported session_mode {raw_session_mode!r}")
+    session_mode = raw_session_mode
+    if "recency_half_life_days" in pol:
+        rec_hl = _strict_float(pol.get("recency_half_life_days"))
+        if rec_hl is None or not (0.0 <= rec_hl <= 365.0):
+            raise RollingVintageError(
+                f"{book_id}: invalid recency_half_life_days={pol.get('recency_half_life_days')!r}"
+            )
+    else:
+        rec_hl = 0.0
     req_pos_platt = selection_mode == "platt_ev"
     if "require_positive_platt_slope" in pol:
         if type(pol.get("require_positive_platt_slope")) is not bool or pol.get("require_positive_platt_slope") is not req_pos_platt:
@@ -615,6 +630,8 @@ def load_rolling_policy(
         threshold_mode=threshold_mode,
         sample_weighting=sample_weighting,
         selection_mode=selection_mode,
+        session_mode=session_mode,
+        recency_half_life_days=rec_hl,
     )
 
 
@@ -1222,6 +1239,8 @@ def load_verified_vintage_book(
         or str(strat.get("threshold_mode", "sym")) != policy.threshold_mode
         or str(strat.get("sample_weighting", "uniform")) != policy.sample_weighting
         or str(strat.get("selection_mode", "platt_ev")) != policy.selection_mode
+        or type(strat.get("session_mode", "ny")) is not str
+        or strat.get("session_mode", "ny") != policy.session_mode
         or tuple(str(c) for c in (strat.get("feature_cols") or [])) != policy.feature_cols
         or bool(strat.get("drop_ny_16h", False)) != policy.drop_ny_16h
         or "refit_cpcv_p10_floors" in strat
@@ -1233,12 +1252,14 @@ def load_verified_vintage_book(
     mp_v = _strict_float(strat.get("min_payout_ratio"))
     em_v = _strict_float(strat.get("payout_edge_margin"))
     fl_v = _strict_float((strat.get("rolling_oos_p10_floors") or {}).get("UP"))
+    rec_hl_v = _strict_float(strat.get("recency_half_life_days", 0.0))
     if (
         cov_v is None or not math.isclose(cov_v, policy.coverage, abs_tol=1e-12)
         or thr_v is None or not (0.0 <= thr_v < 0.5)
         or mp_v is None or not math.isclose(mp_v, policy.min_payout_ratio, abs_tol=1e-12)
         or em_v is None or not math.isclose(em_v, policy.payout_edge_margin, abs_tol=1e-12)
         or fl_v is None or not math.isclose(fl_v, policy.rolling_oos_p10_floors["UP"], abs_tol=1e-12)
+        or rec_hl_v is None or not math.isclose(rec_hl_v, policy.recency_half_life_days, abs_tol=1e-12)
     ):
         raise RollingVintageError(f"{vid}: vintage numeric strategy parameters diverge from policy")
 
@@ -1446,6 +1467,14 @@ class RollingSotaBookHandle:
     @property
     def selection_mode(self) -> str:
         return self.policy.selection_mode
+
+    @property
+    def session_mode(self) -> str:
+        return self.policy.session_mode
+
+    @property
+    def recency_half_life_days(self) -> float:
+        return self.policy.recency_half_life_days
 
     def side_floor(self, side: str) -> float:
         s = side.upper()

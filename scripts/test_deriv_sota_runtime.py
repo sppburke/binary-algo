@@ -13387,10 +13387,10 @@ def test_dual_redundant_public_tick_slots() -> None:
         await asyncio.sleep(0.05)
         wall[0] += 10.0  # Triggers optional_closed_next_probe (> 0.05s fallback probe)
         for _ in range(100):
-            if len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids:
+            if len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs and "frxAUDNZD" in ws_all[2].sub_ids:
                 break
             await asyncio.sleep(0.02)
-        assert len(ws_all) >= 3 and "frxAUDNZD" in ws_all[2].sub_ids, "Slot 1 did not sync reopened AUDNZD!"
+        assert len(ws_all) >= 3 and len(ws_all[2].sub_ids) == n_all_pairs and "frxAUDNZD" in ws_all[2].sub_ids, "Slot 1 did not sync reopened AUDNZD!"
         # D2: Core pair USDJPY MarketIsClosed on Slot 1 (ws_all[2]) -> BOTH slots tear down & enter standby!
         await ws_all[2].push_error("frxUSDJPY", "MarketIsClosed", "This market is presently closed.")
         await asyncio.sleep(0.08)
@@ -22592,6 +22592,496 @@ def test_option1_cutover_raw_mode_and_rolling_stacks() -> None:
         assert "payout_below_min_floor" in mvt_o1_bad["by_book"][an15_roll_bid]["integrity_anomalies"], mvt_o1_bad["by_book"][an15_roll_bid]
 
 
+def test_option2_cutover_nypm_session_and_recency_decay() -> None:
+    """Suite 35: Option 2 20-book cutover, ny_pm DST session gating, 60d recency decay parity, vintage tamper checks, & MVT."""
+    import contextlib as _ctx35
+    import io as _io35
+    import json as _json35
+    import os as _os35
+    import shutil as _sh35
+
+    import deriv_live_pnl_ledger as _pnl35
+    import deriv_sota_executor as _ex35
+    import deriv_sota_rolling_refit as _ref35
+    import sota_book_freeze as _frz35
+    import sota_book_runtime as _rt35
+    import sota_rolling_runtime as _srr35
+    import vps_preflight as _pf35
+
+    repo_real = Path(__file__).resolve().parent.parent
+    opt1_ids = _ex35.OPTION1_ORDERED_BOOK_IDS
+    opt2_ids = _ex35.OPTION2_ORDERED_BOOK_IDS
+    added2_ids = _ex35.OPTION2_ADDED_BOOK_IDS
+    nypm_bid = "USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1"
+    rec60_bid = "USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1"
+    reserve2_specs = (
+        ("USDJPY.sota_roll14d_w180d_rec60_stack_m45_platt_up.v1", "deriv_5gate_USDJPY_sota_roll14d_w180d_rec60_stack_m45_platt_up_v1_result.json"),
+        ("USDJPY.sota_roll14d_w180d_rec60_stack_m45_raw_up.v1", "deriv_5gate_USDJPY_sota_roll14d_w180d_rec60_stack_m45_raw_up_v1_result.json"),
+    )
+    assert len(opt2_ids) == 20 and opt2_ids[:18] == opt1_ids and added2_ids == (nypm_bid, rec60_bid)
+    assert _pnl35.DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS == opt2_ids
+
+    # 1. Load all 20 real books, verify new policy modes, uniform Pillar 2 payout floors, reserve exclusions, & ops templates
+    loaded_20 = _srr35.load_enabled_sota_books_any(repo_root=repo_real, account_mode="demo", book_ids=list(opt2_ids))
+    assert [b.book_id for b in loaded_20] == list(opt2_ids)
+    by_id_20 = {b.book_id: b for b in loaded_20}
+
+    nypm_h = by_id_20[nypm_bid]
+    rec60_h = by_id_20[rec60_bid]
+    assert isinstance(nypm_h, _srr35.RollingSotaBookHandle) and isinstance(rec60_h, _srr35.RollingSotaBookHandle)
+    assert nypm_h.session_mode == "ny_pm" and nypm_h.recency_half_life_days == 0.0
+    assert nypm_h.policy.refit_cadence_days == 7 and nypm_h.policy.train_days == 180 and nypm_h.min_payout_ratio == 1.78
+    assert rec60_h.session_mode == "ny" and rec60_h.recency_half_life_days == 60.0
+    assert rec60_h.policy.refit_cadence_days == 7 and rec60_h.policy.train_days == 180 and rec60_h.min_payout_ratio == 1.80
+    # Existing rolling policies default cleanly to session_mode="ny" and recency_half_life_days=0.0
+    inc_roll = by_id_20["USDJPY.sota_roll14d_m60_up.v1"]
+    assert isinstance(inc_roll, _srr35.RollingSotaBookHandle)
+    assert inc_roll.session_mode == "ny" and inc_roll.recency_half_life_days == 0.0
+    # Demo-only refusal on real/live mode
+    for bid_new in added2_ids:
+        _expect_raises(_srr35.RollingVintageError, _srr35.load_rolling_policy, bid_new, repo_root=repo_real, allow_demo_canary=False)
+    # Uniform min_payout_ratio per (pair, horizon) group across all 20 books
+    floors_by_ph: dict[tuple[str, int], set[float]] = {}
+    for b20 in loaded_20:
+        floors_by_ph.setdefault((b20.pair, b20.horizon_minutes), set()).add(float(b20.min_payout_ratio))
+    for ph_k, fl_set in floors_by_ph.items():
+        assert len(fl_set) == 1, f"mixed min_payout_ratio inside Option 2 Pillar 2 group {ph_k}: {fl_set}"
+    # Certified reserves stay strictly excluded from both indexes & books/
+    sota_idx_r = _rt35.load_sota_index(repo_root=repo_real)
+    roll_idx_r = _srr35.load_rolling_index(repo_root=repo_real)
+    for res_bid, res_json in reserve2_specs:
+        assert res_bid not in sota_idx_r and res_bid not in roll_idx_r
+        assert not (repo_real / "books" / res_bid).exists()
+        assert (repo_real / "results" / "json" / res_json).is_file()
+    # Verify ops/ templates (option2 drop-in + 13-book refitter, option1 drop-in untouched!)
+    opt2_lines = (repo_real / "ops" / "deriv-sota-option2-cutover.conf").read_text(encoding="utf-8").splitlines()
+    pre_o2 = [ln for ln in opt2_lines if ln.startswith("ExecStartPre=") and ln != "ExecStartPre="]
+    run_o2 = [ln for ln in opt2_lines if ln.startswith("ExecStart=") and ln != "ExecStart="]
+    assert len(pre_o2) == 1 and "--cutover option2" in pre_o2[0] and "--max-open-contracts 20 --max-usd-factor-open 12 --max-jpy-factor-open 13" in pre_o2[0]
+    assert "--demo-ignore-payout-gate" not in pre_o2[0] and "--demo-ignore-risk-limits" not in pre_o2[0]
+    assert len(run_o2) == 1 and "--cutover option2" in run_o2[0] and "--max-open-contracts 20 --max-usd-factor-open 12 --max-jpy-factor-open 13" in run_o2[0]
+    assert ",".join(opt2_ids) in pre_o2[0] and ",".join(opt2_ids) in run_o2[0]
+    ref_svc2 = (repo_real / "ops" / "deriv-sota-rolling-refit.service").read_text(encoding="utf-8")
+    for bid_new in added2_ids:
+        assert f"--book-id {bid_new}" in ref_svc2
+    assert _pnl35._is_known_rolling_book_id(nypm_bid, {}) and _pnl35._is_known_rolling_book_id(rec60_bid, {})
+
+    # 2. ny_pm DST-exact boundary checks in BOTH _build_decision_eligible_indices AND pre_proposal_gate
+    # EDT (UTC-4): 2026-07-15 12:29 EDT = 16:29 UTC (reject), 12:30 EDT = 16:30 UTC (admit)
+    # EST (UTC-5): 2026-12-09 12:29 EST = 17:29 UTC (reject), 12:30 EST = 17:30 UTC (admit)
+    dt_edt_before = datetime(2026, 7, 15, 16, 29, 0, tzinfo=timezone.utc)
+    dt_edt_at = datetime(2026, 7, 15, 16, 30, 0, tzinfo=timezone.utc)
+    dt_est_before = datetime(2026, 12, 9, 17, 29, 0, tzinfo=timezone.utc)
+    dt_est_at = datetime(2026, 12, 9, 17, 30, 0, tzinfo=timezone.utc)
+    dt_sat_pm = datetime(2026, 7, 18, 17, 0, 0, tzinfo=timezone.utc)
+    assert not _ex35._is_ny_pm_session_utc(dt_edt_before) and _ex35._is_ny_pm_session_utc(dt_edt_at)
+    assert not _ex35._is_ny_pm_session_utc(dt_est_before) and _ex35._is_ny_pm_session_utc(dt_est_at)
+    assert not _ex35._is_ny_pm_session_utc(dt_sat_pm)
+
+    ts_b = np.array(
+        [int(dt_edt_before.timestamp()), int(dt_edt_at.timestamp()), int(dt_est_before.timestamp()), int(dt_est_at.timestamp())],
+        dtype=np.int64,
+    )
+    df_b = pd.DataFrame({"decision_ts": ts_b, "f0": np.zeros(4, dtype=np.float64)})
+    elig_ny = _ref35._build_decision_eligible_indices(
+        df_b, ["f0"], horizon_minutes=30, settle_tol_s=60, cutoff_utc=int(dt_est_at.timestamp()) + 86400, session_mode="ny"
+    )
+    elig_nypm = _ref35._build_decision_eligible_indices(
+        df_b, ["f0"], horizon_minutes=30, settle_tol_s=60, cutoff_utc=int(dt_est_at.timestamp()) + 86400, session_mode="ny_pm"
+    )
+    assert elig_ny.tolist() == [0, 1, 2, 3], elig_ny
+    assert elig_nypm.tolist() == [1, 3], elig_nypm
+    _expect_raises(
+        ValueError,
+        _ref35._build_decision_eligible_indices,
+        df_b, ["f0"], horizon_minutes=30, settle_tol_s=60, cutoff_utc=int(dt_est_at.timestamp()) + 86400, session_mode="london",
+    )
+
+    with tempfile.TemporaryDirectory() as td35:
+        root35 = Path(td35)
+        f_home35 = root35 / "home"
+        f_home35.mkdir()
+        f_repo35 = root35 / "repo"
+        _sh35.copytree(repo_real / "books", f_repo35 / "books")
+        log35 = f_repo35 / "logs" / "sota_runtime"
+        log35.mkdir(parents=True, exist_ok=True)
+        q35 = f_repo35 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        q35.parent.mkdir(parents=True, exist_ok=True)
+        v35 = f_repo35 / "deriv_data" / "runtime" / "rolling_vintages"
+        v35.mkdir(parents=True, exist_ok=True)
+
+        # Executor pre_proposal_gate enforces ny_pm against signal_close_utc & fails closed on invalid session_mode
+        ex_g = _ex35.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=q35, log_dir=log35,
+            risk_cfg=_ex35.RiskBreakerConfig(),
+        )
+        for dt_chk, exp_r in (
+            (dt_edt_before, "outside_ny_pm_session"),
+            (dt_edt_at, None),
+            (dt_est_before, "outside_ny_pm_session"),
+            (dt_est_at, None),
+        ):
+            r_g = ex_g.pre_proposal_gate(
+                {"horizon_minutes": 30, "signal_close_utc": dt_chk.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_mode": "ny_pm"},
+                now_utc=dt_chk + timedelta(seconds=1),
+            )
+            assert r_g == exp_r, (dt_chk, r_g, exp_r)
+        # Even if now_utc drifts to 12:30:01 NY, a 12:29:00 bar close MUST still be rejected as outside_ny_pm_session!
+        assert ex_g.pre_proposal_gate(
+            {"horizon_minutes": 30, "signal_close_utc": dt_edt_before.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_mode": "ny_pm"},
+            now_utc=dt_edt_at + timedelta(seconds=1),
+        ) == "outside_ny_pm_session"
+        for bad_sm in ("london", "asia", "", 123, None):
+            assert ex_g.pre_proposal_gate(
+                {"horizon_minutes": 30, "signal_close_utc": dt_edt_at.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_mode": bad_sm},
+                now_utc=dt_edt_at + timedelta(seconds=1),
+            ) == "unsupported_session_mode"
+
+        # 3. Policy loader fail-closed validation on invalid session_mode / recency_half_life_days
+        for bad_key, bad_val in (
+            ("session_mode", "london"),
+            ("session_mode", 7),
+            ("recency_half_life_days", -1.0),
+            ("recency_half_life_days", True),
+            ("recency_half_life_days", 400.0),
+            ("recency_half_life_days", "60"),
+        ):
+            bad_repo = root35 / f"badpol_{bad_key}_{str(bad_val)}"
+            _sh35.copytree(repo_real / "books", bad_repo / "books")
+            pol_p = bad_repo / "books" / nypm_bid / f"{nypm_bid}_policy.json"
+            man_p = bad_repo / "books" / nypm_bid / f"{nypm_bid}.manifest.json"
+            ridx_p = bad_repo / "books" / "SOTA_ROLLING_INDEX.json"
+            po = _json35.loads(pol_p.read_text(encoding="utf-8"))
+            po[bad_key] = bad_val
+            pb = _frz35.serialize_sota_strategy_bytes(po)
+            pol_p.write_bytes(pb)
+            new_cid = _rt35.compute_sota_content_id_from_buffers([(pol_p.name, pb)])
+            mo = _json35.loads(man_p.read_text(encoding="utf-8"))
+            mo["content_id"] = new_cid
+            mo["artifacts"][0]["bytes"] = len(pb)
+            mo["artifacts"][0]["sha256"] = _srr35._sha256_bytes(pb)
+            man_p.write_bytes(_frz35.serialize_sota_strategy_bytes(mo))
+            rio = _json35.loads(ridx_p.read_text(encoding="utf-8"))
+            for ent in rio["books"]:
+                if ent["id"] == nypm_bid:
+                    ent["content_id"] = new_cid
+            ridx_p.write_bytes(_frz35.serialize_sota_strategy_bytes(rio))
+            _expect_raises(_srr35.RollingVintageError, _srr35.load_rolling_policy, nypm_bid, repo_root=bad_repo, allow_demo_canary=True)
+
+        # 4. _fit_rolling_policy_window: ny_pm threshold admission + 60d recency weighting parity & vintage tamper checks
+        rng35 = np.random.default_rng(3501)
+        n_syn = 1150  # >= 1000 (ny_pm min_pool) and < 1500 (ny min_pool)
+        t0_syn = int(datetime(2026, 2, 1, 17, 0, 0, tzinfo=timezone.utc).timestamp())
+        ts_s = np.array([t0_syn + i * 7200 for i in range(n_syn)], dtype=np.int64)
+        ent_s = ts_s + 1
+        ext_s = ts_s + 1800
+        fcols_s = [f"f{i}" for i in range(8)]
+        X_s = rng35.normal(0.0, 1.0, size=(n_syn, 8)).astype(np.float32)
+        # Regime flip halfway through so recency_half_life_days=60.0 produces measurably different probabilities than hl=0.0!
+        half = n_syn // 2
+        sig_s = np.where(np.arange(n_syn) < half, -X_s[:, 0], X_s[:, 0])
+        ret_s = np.where(sig_s + rng35.normal(0.0, 0.25, size=n_syn) > 0.0, 0.002, -0.002).astype(np.float64)
+        pidx_s = np.arange(n_syn, dtype=np.int64)
+        ref_ep_s = int(ts_s[-1]) + 7200
+
+        # ny rejects 1150-row pool (< 1500), while ny_pm admits it (>= 1000)!
+        fit_ny_small = _ref35._fit_rolling_policy_window(
+            X_s, ts_s, ent_s, ext_s, ret_s, pidx_s,
+            fcols=fcols_s, model_kind="nystroem-lgb-stack", threshold_mode="sidecal", sample_weighting="absret",
+            cov=0.04, gap=1800, session_mode="ny", recency_half_life_days=0.0, refit_epoch=ref_ep_s,
+        )
+        assert fit_ny_small["ok"] is False and fit_ny_small["reason"] == "pool_too_small", fit_ny_small
+        fit_nypm_ok = _ref35._fit_rolling_policy_window(
+            X_s, ts_s, ent_s, ext_s, ret_s, pidx_s,
+            fcols=fcols_s, model_kind="nystroem-lgb-stack", threshold_mode="sidecal", sample_weighting="absret",
+            cov=0.04, gap=1800, session_mode="ny_pm", recency_half_life_days=0.0, refit_epoch=ref_ep_s,
+        )
+        assert fit_nypm_ok["ok"] is True and fit_nypm_ok["n_val"] == 350, fit_nypm_ok
+
+        # Missing refit_epoch with recency_half_life_days > 0 MUST raise ValueError
+        _expect_raises(
+            ValueError,
+            _ref35._fit_rolling_policy_window,
+            X_s, ts_s, ent_s, ext_s, ret_s, pidx_s,
+            fcols=fcols_s, model_kind="nystroem-lgb-stack", threshold_mode="sidecal", sample_weighting="absret",
+            cov=0.04, gap=1800, session_mode="ny_pm", recency_half_life_days=60.0, refit_epoch=None,
+        )
+        fit_rec60 = _ref35._fit_rolling_policy_window(
+            X_s, ts_s, ent_s, ext_s, ret_s, pidx_s,
+            fcols=fcols_s, model_kind="nystroem-lgb-stack", threshold_mode="sidecal", sample_weighting="absret",
+            cov=0.04, gap=1800, session_mode="ny_pm", recency_half_life_days=60.0, refit_epoch=ref_ep_s,
+        )
+        assert fit_rec60["ok"] is True
+        # Because signal flipped sign halfway, recency weighting MUST shift validation probabilities toward recent sign!
+        assert float(np.max(np.abs(fit_rec60["p_val"] - fit_nypm_ok["p_val"]))) > 0.05
+
+        # Stage a real vintage for rec60_bid & verify load_verified_vintage_book fails closed on session_mode or recency mismatch!
+        rec60_pol = _srr35.load_rolling_policy(rec60_bid, repo_root=f_repo35, allow_demo_canary=True)
+        X66_s = np.zeros((n_syn, 66), dtype=np.float32)
+        X66_s[:, :8] = X_s
+        fit_r60_66 = _ref35._fit_rolling_policy_window(
+            X66_s, ts_s, ent_s, ext_s, ret_s, pidx_s,
+            fcols=list(rec60_pol.feature_cols), model_kind="nystroem-lgb-stack", threshold_mode="sidecal",
+            sample_weighting="absret", cov=0.04, gap=1800, session_mode="ny_pm",
+            recency_half_life_days=60.0, refit_epoch=ref_ep_s,
+        )
+        assert fit_r60_66["ok"] is True
+        val_chk = fit_r60_66["val_idx"][-16:]
+        sched_r = 1754870400 + 69 * 7 * 86400
+        vid_r, vcid_r, vmsha_r = _ref35._stage_immutable_vintage_dir(
+            v35 / rec60_bid,
+            policy=rec60_pol,
+            fit=fit_r60_66,
+            X_val_df=pd.DataFrame(X66_s[val_chk].astype(np.float64), columns=list(rec60_pol.feature_cols)),
+            val_epochs=ts_s[val_chk],
+            expected_val_probs=np.asarray(fit_r60_66["p_val"][-16:], dtype=np.float64),
+            published_epoch=sched_r + 60,
+            scheduled_refit_epoch=sched_r,
+            valid_from_epoch=sched_r + 60,
+            valid_until_epoch=sched_r + 7 * 86400,
+            train_window_utc=[_srr35._utc_iso_whole(sched_r - 180 * 86400), _srr35._utc_iso_whole(sched_r)],
+            trusted_root=f_repo35,
+        )
+        # Confirm vintage strategy JSON explicitly carries session_mode="ny" and recency_half_life_days=60.0
+        st_j = _json35.loads((v35 / rec60_bid / "vintages" / vid_r / f"{rec60_bid}_strategy.json").read_text(encoding="utf-8"))
+        assert st_j["session_mode"] == "ny" and st_j["recency_half_life_days"] == 60.0
+        tr_probe = {
+            "vintage_id": vid_r, "vintage_content_id": vcid_r, "vintage_manifest_sha256": vmsha_r,
+            "scheduled_refit_utc": _srr35._utc_iso_whole(sched_r),
+            "valid_from_utc": _srr35._utc_iso_whole(sched_r + 60),
+            "valid_until_utc": _srr35._utc_iso_whole(sched_r + 7 * 86400),
+            "platt_coef": fit_r60_66["platt_coef"], "platt_intercept": fit_r60_66["platt_intercept"],
+        }
+        # Policy with mismatched recency_half_life_days or session_mode MUST fail closed!
+        from dataclasses import replace as _dc_replace
+        _expect_raises(
+            _srr35.RollingVintageError,
+            _srr35.load_verified_vintage_book,
+            v35 / rec60_bid,
+            policy=_dc_replace(rec60_pol, recency_half_life_days=30.0),
+            transition_rec=tr_probe,
+            trusted_root=f_repo35,
+        )
+        _expect_raises(
+            _srr35.RollingVintageError,
+            _srr35.load_verified_vintage_book,
+            v35 / rec60_bid,
+            policy=_dc_replace(rec60_pol, session_mode="ny_pm"),
+            transition_rec=tr_probe,
+            trusted_root=f_repo35,
+        )
+
+        # 5. Full Option 2 cutover chain: config caps 20/12/13, option1 cutoff sealing, anchors, smoke, activation, preflight, & MVT
+        c35 = _create_bound_v3_test_db(q35, "DMO35202020")
+        rcpt35 = f_home35 / "rcpt35.json"
+        rcpt35.write_text(
+            _json35.dumps({
+                "schema": "sota-credential-isolation-receipt/v1",
+                "account_id": "DMO35202020", "account_mode": "demo",
+                "legacy_credentials_revoked": True, "attested_by": "test", "attested_utc": "2026-11-27T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        # Wrong caps (18/10/11 or 20/11/13) or wrong book list MUST fail closed under --cutover option2
+        _expect_raises(
+            _ex35.ExecutorError,
+            _ex35.resolve_and_validate_sota_runtime_config,
+            account_mode="demo", account_id="DMO35202020", book_ids_raw=",".join(opt2_ids),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=18, max_usd_factor_open=10, max_jpy_factor_open=11,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q35), log_dir_raw=str(log35), credential_isolation_receipt_raw=str(rcpt35),
+            cutover="option2", fixture_home=f_home35, fixture_repo_root=f_repo35, allow_fixture=True,
+        )
+        _expect_raises(
+            _ex35.ExecutorError,
+            _ex35.resolve_and_validate_sota_runtime_config,
+            account_mode="demo", account_id="DMO35202020", book_ids_raw=",".join(opt1_ids),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=20, max_usd_factor_open=12, max_jpy_factor_open=13,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q35), log_dir_raw=str(log35), credential_isolation_receipt_raw=str(rcpt35),
+            cutover="option2", fixture_home=f_home35, fixture_repo_root=f_repo35, allow_fixture=True,
+        )
+        cfg2_ok = _ex35.resolve_and_validate_sota_runtime_config(
+            account_mode="demo", account_id="DMO35202020", book_ids_raw=",".join(opt2_ids),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=20, max_usd_factor_open=12, max_jpy_factor_open=13,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q35), log_dir_raw=str(log35), credential_isolation_receipt_raw=str(rcpt35),
+            cutover="option2", fixture_home=f_home35, fixture_repo_root=f_repo35, allow_fixture=True,
+        )
+        assert cfg2_ok.cutover == "option2" and cfg2_ok.max_open_contracts == 20 and cfg2_ok.max_usd_factor_open == 12 and cfg2_ok.max_jpy_factor_open == 13
+
+        # Seed 3/4/5/6-book cutoffs, seal option1 cutoff, register all 20 anchors
+        t_c3 = int(datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c4 = int(datetime(2026, 7, 2, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c5 = int(datetime(2026, 7, 3, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_c6 = int(datetime(2026, 7, 6, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        t_co1 = int(datetime(2026, 7, 7, 17, 0, 0, tzinfo=timezone.utc).timestamp())  # Tuesday 13:00 EDT
+        for k_c, sch_c, ep_c in (
+            ("phase1_3book_cohort_cutoff", "sota-3book-cohort-cutoff/v1", t_c3),
+            ("phase1_4book_cohort_cutoff", "sota-4book-cohort-cutoff/v1", t_c4),
+            ("phase1_5book_cohort_cutoff", "sota-5book-cohort-cutoff/v1", t_c5),
+            ("phase1_6book_cohort_cutoff", "sota-6book-cohort-cutoff/v1", t_c6),
+        ):
+            iso_c = datetime.fromtimestamp(ep_c, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            c35.execute(
+                "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES (?, ?, ?)",
+                (k_c, _json35.dumps({"schema": sch_c, "account_id": "DMO35202020", "reason": "test", "cutoff_epoch": ep_c, "cutoff_utc": iso_c, "sealed_utc": iso_c}), iso_c),
+            )
+        c35.commit()
+        c35.close()
+
+        co1_iso = datetime.fromtimestamp(t_co1, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        so1 = _ex35.seal_option1_cohort_cutoff(
+            queue_db=q35, account_id="DMO35202020", account_mode="demo",
+            cutoff_utc=co1_iso, reason="cutover_to_option2", receipt_path=rcpt35, pw_home=f_home35,
+        )
+        assert so1["status"] == "sealed"
+        so1_idem = _ex35.seal_option1_cohort_cutoff(
+            queue_db=q35, account_id="DMO35202020", account_mode="demo",
+            cutoff_utc=co1_iso, reason="cutover_to_option2", receipt_path=rcpt35, pw_home=f_home35,
+        )
+        assert so1_idem["status"] == "idempotent_existing_cutoff"
+
+        anc2_iso = datetime.fromtimestamp(t_co1 + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for bid_i in opt2_ids:
+            reg_i = _ex35.register_cohort_anchor(
+                queue_db=q35, account_id="DMO35202020", account_mode="demo",
+                book_id=bid_i, cohort_start_utc=anc2_iso, venue_time_epoch=t_co1,
+                receipt_path=rcpt35, repo_root=f_repo35, pw_home=f_home35,
+            )
+            assert reg_i["status"] in ("registered", "idempotent_existing_anchor")
+
+        def _write_opt2_smoke(dst_p: Path, cap_iso: str, *, demo_bypass: bool = False) -> None:
+            props20 = [
+                {
+                    "book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes, "side": "UP",
+                    "proposal_received": True,
+                    "ask": "1.00", "payout": ("1.74" if demo_bypass else "1.82"), "smoke_passed": True,
+                    "gate_passed_at_floor": (not demo_bypass), "payout_whole_cents_ok": True,
+                    **({"demo_ignore_payout_gate": True} if demo_bypass else {}),
+                }
+                for b in loaded_20
+            ]
+            sm_chk: dict[str, Any] = {"check": "network_proposal_smoke", "passed": True, "proposals": props20}
+            if demo_bypass:
+                sm_chk["demo_ignore_payout_gate"] = True
+            dst_p.write_text(
+                _json35.dumps({
+                    "schema": "deriv-sota-vps-preflight/v1",
+                    "captured_utc": cap_iso, "account_mode": "demo", "passed": True,
+                    "checks": [
+                        {"check": "phase1_runtime_config", "passed": True, "account_id_sha256": _ex35.redact_account_id("DMO35202020"), "book_ids": list(opt2_ids)},
+                        sm_chk,
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+        sm2_bp = root35 / "smoke2_bp.json"
+        _write_opt2_smoke(sm2_bp, co1_iso, demo_bypass=True)
+        # Strict option2 activation MUST refuse bypassed receipt; demo bypass succeeds!
+        _expect_raises(
+            _ex35.ExecutorError,
+            _ex35.record_option2_activation,
+            queue_db=q35, account_id="DMO35202020", account_mode="demo",
+            smoke_receipt_path=sm2_bp, receipt_path=rcpt35,
+            repo_root=f_repo35, pw_home=f_home35, now_epoch=t_co1 + 30,
+            demo_ignore_payout_gate=False,
+        )
+        act2 = _ex35.record_option2_activation(
+            queue_db=q35, account_id="DMO35202020", account_mode="demo",
+            smoke_receipt_path=sm2_bp, receipt_path=rcpt35,
+            repo_root=f_repo35, pw_home=f_home35, now_epoch=t_co1 + 30,
+            demo_ignore_payout_gate=True,
+        )
+        assert act2["status"] == "activated" and act2["activation"]["demo_ignore_payout_gate"] is True
+
+        # Offline preflight passes for --cutover option2 on Demo account
+        argv_o2 = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--cutover", "option2",
+            "--account-mode", "demo", "--book-ids", ",".join(opt2_ids),
+            "--rolling-vintage-dir", str(v35), "--stake", "1.0",
+            "--max-open-contracts", "20", "--max-usd-factor-open", "12", "--max-jpy-factor-open", "13",
+            "--queue-db", str(q35), "--log-dir", str(log35),
+            "--credential-isolation-receipt", str(rcpt35),
+            "--fixture-home", str(f_home35), "--fixture-repo-root", str(f_repo35),
+        ]
+        orig_acct35 = _os35.environ.get("DERIV_ACCOUNT_ID")
+        try:
+            _os35.environ["DERIV_ACCOUNT_ID"] = "DMO35202020"
+            buf_o2 = _io35.StringIO()
+            with _ctx35.redirect_stdout(buf_o2):
+                rc_o2 = _pf35.main(argv_o2)
+            o2_rep = _json35.loads(buf_o2.getvalue())
+            assert rc_o2 == 0 and o2_rep["passed"] is True, buf_o2.getvalue()
+            act2_chk = next(c for c in o2_rep["checks"] if c["check"] == "option2_activation_recorded")
+            assert act2_chk["passed"] is True and act2_chk["demo_ignore_payout_gate"] is True
+        finally:
+            if orig_acct35 is None:
+                _os35.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os35.environ["DERIV_ACCOUNT_ID"] = orig_acct35
+
+        # MVT ledger verifies 20-book Option 2 cohort cleanly (remove staged vintage dir so all 13 rolling books are virgin 0-fill)
+        _sh35.rmtree(v35 / rec60_bid)
+        log_ev35 = log35 / "sota_executor_demo"
+        log_ev35.mkdir(parents=True, exist_ok=True)
+        (log_ev35 / "2026-07-07.jsonl").write_text(
+            _json35.dumps({"timestamp_utc": anc2_iso, "event": "warmup_complete"}) + "\n", encoding="utf-8"
+        )
+        m45_b2 = by_id_20["USDJPY.sota_absstack15_m45_up.v1"]
+        t_f2_s = t_co1 + 120
+        t_f2_e = t_f2_s + 45 * 60
+        f2_sc = datetime.fromtimestamp(t_f2_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        f2_cl = datetime.fromtimestamp(t_f2_e + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c35 = _ex35.connect_sota_queue_v3(q35, expected_account_id="DMO35202020", expected_account_mode="demo")
+        sig_o2 = {
+            "book_id": m45_b2.book_id, "pair": "USDJPY", "horizon_minutes": 45, "side": "UP",
+            "lane": "wall", "offset_id": 0, "signal_close_utc": f2_sc,
+            "effective_floor": m45_b2.effective_floor("UP"), "calibrated_win_prob": 0.65,
+            "min_payout_ratio": 1.80, "contract_family": "risefall",
+            "book_content_id": m45_b2.content_id, "portfolio_mode": "option2",
+        }
+        _, sid_o2 = _ex35.enqueue_sota_signal(c35, sig_o2)
+        c35.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_o2,))
+        c35.execute(
+            """
+            INSERT INTO sota_contracts (
+                contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+            ) VALUES (?, ?, ?, 'USDJPY', 45, 'UP', 'risefall', 0, 0, 1, 'DMO35202020', 'demo', ?, ?,
+                      100, 182, 182, 82, 'frxUSDJPY', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+            """,
+            ("opt2_c1", sid_o2, m45_b2.book_id, m45_b2.content_id, f2_sc, t_f2_s, t_f2_e, f2_sc, f2_cl, f2_cl),
+        )
+        c35.commit()
+        c35.close()
+        eval2_iso = datetime.fromtimestamp(t_f2_e + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mvt2 = _pnl35.evaluate_portfolio_mvt(
+            q35, book_ids=opt2_ids, repo_root=f_repo35, canonical_db_path=q35,
+            canonical_log_dir=log35, rolling_vintage_root=v35, canonical_rolling_vintage_root_path=v35,
+            enforce_canonical_db=True, eval_now_utc=eval2_iso, log_dir=log35,
+        )
+        assert mvt2["verdict"] == "HOLD_COLLECTING", mvt2
+        assert mvt2["pillar1_execution_and_parity"]["hard_blockers"] == []
+        assert mvt2["option2_cohort_start_utc"] == co1_iso
+        assert mvt2["pillar3_portfolio_sequential_wr"]["n_independent"] == 1
+        # Historical Option 1 MVT cleanly caps at phase1_option1_cohort_cutoff (excluding the post-cutoff Option 2 fill!)
+        mvt1_cap = _pnl35.evaluate_portfolio_mvt(
+            q35, book_ids=opt1_ids, repo_root=f_repo35, canonical_db_path=q35,
+            canonical_log_dir=log35, rolling_vintage_root=v35, canonical_rolling_vintage_root_path=v35,
+            enforce_canonical_db=True, eval_now_utc=eval2_iso, log_dir=log35,
+        )
+        assert mvt1_cap["option1_cohort_cutoff_utc"] == co1_iso
+        assert mvt1_cap["unfiltered_settled_summary"]["n_settled"] == 0
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -22628,6 +23118,7 @@ def main() -> int:
         test_audnzd_6book_cutover_and_demo_ignore_risk_limits,
         test_demo_transient_disconnect_auto_recovery,
         test_option1_cutover_raw_mode_and_rolling_stacks,
+        test_option2_cutover_nypm_session_and_recency_decay,
     ]
     for fn in tests:
         fn()

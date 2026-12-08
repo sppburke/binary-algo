@@ -241,8 +241,52 @@
       },
       "model_kind": "nystroem-lgb-stack",
       "pair": "USDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "b5aed709050cccf4",
+      "horizon_minutes": 30,
+      "id": "USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1/USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_30m_payout_reading": "unavailable",
+        "est_trades_per_year": 263.14,
+        "rolling_oos_mean_ev": 0.2866,
+        "rolling_oos_p10_ev": 0.183,
+        "rolling_oos_p10_wr": 0.65,
+        "rolling_oos_paths_clear": "15/15",
+        "rolling_oos_primary_wr": 0.7069
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "USDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "e24311d7639adce4",
+      "horizon_minutes": 90,
+      "id": "USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1/USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_90m_payout_reading": "unavailable",
+        "est_trades_per_year": 242.52,
+        "rolling_oos_mean_ev": 0.1919,
+        "rolling_oos_p10_ev": 0.0531,
+        "rolling_oos_p10_wr": 0.5786,
+        "rolling_oos_paths_clear": "15/15",
+        "rolling_oos_primary_wr": 0.6549
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "USDJPY"
     }
   ],
-  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05) + Owner Decision 18 (2026-12-06) + Owner Decision 19 (2026-12-06)",
+  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05) + Owner Decision 18 (2026-12-06) + Owner Decision 19 (2026-12-06) + Owner Decision 20 (2026-12-08)",
   "schema": "sota-rolling-book-index/v1"
 }

@@ -1321,6 +1321,20 @@ keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack)
     `2` at `7d` cadence, all sharing Monday `00:00Z` `cadence_origin_utc_epoch = 1754870400` and served natively by the
     existing 6-hourly `deriv-sota-rolling-refit.timer` with zero core runtime changes; exact `18/10/11` open/USD/JPY caps,
     shared weekday NY `< 15:20` smoke window unchanged, `205d × 9 pairs` archive unchanged).
+- **20. Parallel Research Campaign Phase 1 — Option 2 (`18 -> 20` Demo Books, `20/12/13` Caps, NY-Afternoon Session Specialist & 60-Day Recency Decay) (2026-12-08):**
+  Under the standing Demo-only automatic promotion authority (Owner Decisions 17–19, `live_real_money_eligible = false`,
+  strictly offline DEV `< 2026-08-01T00:00:00Z`, zero new broker feeds, zero new features), four exact-CPU
+  production-trainer (`SGDClassifier` + `LGB_ROLLING_PARAMS_BASE`) 5-gate rolling strategies passed all 5 DEV gates
+  (`p4t_prod_parity_cert_20261208` and `p4t_prod_parity_wave2_20261208`, archived with SHA-256 manifest at
+  `/mnt/data/deriv-sota-lab/archive/p4t_phase1_20261208/MANIFEST_SHA256.txt`):
+  - **2 New Promoted Demo Rolling Policies (`books/SOTA_ROLLING_INDEX.json`, `11 -> 13` rolling policies):**
+    1. `USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1` (`content_id = b5aed709050cccf4`, `[USDJPY·30m·UP]`, `7d/180d`, `core66`, `ny_pm >= 12:30 America/New_York`, `absret`, `sidecal`, `raw_top_cov`, `cov=0.04`, `min_payout=1.78`): `+0d n=116`, `wr=0.7069`, `sub15 p10=0.6500` (program record), `worst=0.6277` (`min_n=94`), `G2 +0.1380` (`15/15`), `G4 17/17` (`0/16` joint), `corr=0.2608` vs 18-book (`+$72.21/yr`, lifts Sharpe `10.41 -> 10.73` and Calmar `47.65 -> 51.27`).
+    2. `USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1` (`content_id = e24311d7639adce4`, `[USDJPY·90m·UP]`, `7d/180d`, `core66`, `ny`, `recency_half_life_days=60.0`, `absret`, `sidecal`, `raw_top_cov`, `cov=0.04`, `min_payout=1.80`): `+0d n=113`, `wr=0.6549`, `sub15 p10=0.5786`, `worst=0.6038` (`min_n=106`), `G2 +0.0629` (`13/15`), `G4 17/17` (`0/16` joint), `corr=0.3571` vs 18-book (`+$44.42/yr`, lifts Calmar `46.01 -> 47.81`).
+    Joint 106-day DEV portfolio replay (`2026-02-23..2026-07-20`) on top of all 18 live Option 1 books lifts annualized flat-`$1` P&L from `$1,039.59/yr` to **`$1,156.22/yr (+11.2%)`**, Sharpe `11.594 -> 11.642`, and Calmar `52.20 -> 57.53` (`maxDD $19.92 -> $20.10`).
+  - **2 New Certified Reserve Dossiers (Inactive — Strictly Excluded from Both Indexes & Executor Roster):**
+    `USDJPY.sota_roll14d_w180d_rec60_stack_m45_platt_up.v1` and `USDJPY.sota_roll14d_w180d_rec60_stack_m45_raw_up.v1` (`results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_rec60_stack_m45_{platt,raw}_up_v1_result.json`; exact production-trainer 5-gate passes kept in reserve because both lowered 18-book Sharpe & Calmar alongside existing `USDJPY 45m`).
+  - **New `--cutover option2` Profile (`20/12/13` Caps; `--cutover option1` Preserved Immutable):**
+    Because 18-book Option 1 is already activated on `vultr` (`phase1_option1_activation` immutable), `--cutover option1` (`18/10/11`, `ops/deriv-sota-option1-cutover.conf`) remains untouched for clean rollback, and `--cutover option2` (`20/12/13`, `phase1_option1_cohort_cutoff`, `phase1_option2_activation`, `ops/deriv-sota-option2-cutover.conf`) governs the 20-book cutover. Optional `session_mode` (`ny` | `ny_pm`) and `recency_half_life_days` (`0.0..365.0`) are validated fail-closed across `sota_rolling_runtime.py`, `deriv_sota_rolling_refit.py`, and `deriv_sota_executor.py` (`pre_proposal_gate` enforces `ny_pm` against `signal_close_utc` in `America/New_York` `>= 12:30` DST-correctly).
 
 ## Open owner decisions
 
