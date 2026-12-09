@@ -39,6 +39,7 @@ import numpy as np
 
 from deriv_dataset import PAIRS as MAJOR_PAIRS
 from deriv_runtime_core_v2 import SUPPORTED_CONTRACT_FAMILIES
+from deriv_sota_tick_stream import MICRO1S_FEATURE_COLS, MICRO1S_FEATURE_SET
 from sota_book_freeze import atomic_write_file_bytes, fsync_dir
 from sota_book_runtime import (
     REPO_ROOT,
@@ -64,7 +65,8 @@ DEMO_ROLLING_LIFECYCLE = "demo_rolling_refit_canary"
 VALID_ROLLING_MODEL_KINDS = frozenset({"nystroem-ens", "nystroem-lgb-stack"})
 VALID_THRESHOLD_MODES = frozenset({"sym", "sidecal"})
 VALID_SAMPLE_WEIGHTINGS = frozenset({"uniform", "absret"})
-VALID_SESSION_MODES = frozenset({"ny", "ny_pm"})
+VALID_SESSION_MODES = frozenset({"ny", "ny_pm", "london_full"})
+VALID_FEATURE_SETS = frozenset({"core", "core_plus_micro1s"})
 REQUIRED_ROLLING_DEV_GATES: tuple[str, ...] = (
     "G1_rolling_oos",
     "G2_placebo",
@@ -465,6 +467,7 @@ class RollingSotaPolicy:
     selection_mode: str = "platt_ev"
     session_mode: str = "ny"
     recency_half_life_days: float = 0.0
+    feature_set: str = "core"
 
 
 def load_rolling_policy(
@@ -534,12 +537,32 @@ def load_rolling_policy(
     allowed_sides = tuple(str(s).upper() for s in (pol.get("allowed_sides") or []))
     if allowed_sides != ("UP",) or tuple(str(s).upper() for s in (manifest.get("allowed_sides") or [])) != allowed_sides:
         raise RollingVintageError(f"{book_id}: rolling policy requires allowed_sides=['UP']")
+    raw_feature_set = pol.get("feature_set", "core")
+    if type(raw_feature_set) is not str or raw_feature_set not in VALID_FEATURE_SETS:
+        raise RollingVintageError(f"{book_id}: unsupported feature_set {raw_feature_set!r}")
+    feature_set = raw_feature_set
     fcols = tuple(str(c) for c in (pol.get("feature_cols") or []))
-    expected_n_features = 66 if pair in MAJOR_PAIRS else 70
-    if len(fcols) != expected_n_features or len(set(fcols)) != expected_n_features:
-        raise RollingVintageError(
-            f"{book_id}: rolling policy requires exact {expected_n_features} unique feature_cols for {pair}"
-        )
+    base_n_features = 66 if pair in MAJOR_PAIRS else 70
+    if feature_set == "core":
+        if (
+            len(fcols) != base_n_features
+            or len(set(fcols)) != base_n_features
+            or any(c in MICRO1S_FEATURE_SET for c in fcols)
+        ):
+            raise RollingVintageError(
+                f"{book_id}: rolling policy requires exact {base_n_features} unique core feature_cols for {pair}"
+            )
+    else:
+        expected_n_features = base_n_features + len(MICRO1S_FEATURE_COLS)
+        if (
+            len(fcols) != expected_n_features
+            or len(set(fcols)) != expected_n_features
+            or fcols[base_n_features:] != MICRO1S_FEATURE_COLS
+        ):
+            raise RollingVintageError(
+                f"{book_id}: core_plus_micro1s rolling policy requires exact {expected_n_features} unique "
+                f"feature_cols ending with canonical MICRO1S_FEATURE_COLS for {pair}"
+            )
 
     threshold_mode = str(pol.get("threshold_mode", "sym"))
     if threshold_mode not in VALID_THRESHOLD_MODES:
@@ -632,6 +655,7 @@ def load_rolling_policy(
         selection_mode=selection_mode,
         session_mode=session_mode,
         recency_half_life_days=rec_hl,
+        feature_set=feature_set,
     )
 
 
@@ -1241,6 +1265,8 @@ def load_verified_vintage_book(
         or str(strat.get("selection_mode", "platt_ev")) != policy.selection_mode
         or type(strat.get("session_mode", "ny")) is not str
         or strat.get("session_mode", "ny") != policy.session_mode
+        or type(strat.get("feature_set", "core")) is not str
+        or strat.get("feature_set", "core") != policy.feature_set
         or tuple(str(c) for c in (strat.get("feature_cols") or [])) != policy.feature_cols
         or bool(strat.get("drop_ny_16h", False)) != policy.drop_ny_16h
         or "refit_cpcv_p10_floors" in strat
@@ -1475,6 +1501,10 @@ class RollingSotaBookHandle:
     @property
     def recency_half_life_days(self) -> float:
         return self.policy.recency_half_life_days
+
+    @property
+    def feature_set(self) -> str:
+        return self.policy.feature_set
 
     def side_floor(self, side: str) -> float:
         s = side.upper()

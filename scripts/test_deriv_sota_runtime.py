@@ -23497,6 +23497,404 @@ def test_option2_cutover_nypm_session_and_recency_decay() -> None:
             c_st.close()
 
 
+def test_option3_london_full_micro1s_and_cutover() -> None:
+    """Suite 36 (Owner Decision 21 / Option 3): 23/12/14 cutover, london_full DST gating,
+    strictly pre-close (side='left') 1-second microstructure parity & causality, feature_set
+    tamper resistance, option2 cutoff sealing, option3 activation, preflight, and DEMO_OPTION3 MVT.
+    """
+    import hashlib as _hl36
+    import shutil as _sh36
+    import deriv_live_pnl_ledger as _ld36
+    import deriv_sota_executor as _ex36
+    import deriv_sota_rolling_refit as _rf36
+    import deriv_sota_tick_stream as _ts36
+    import sota_rolling_runtime as _rr36
+    import vps_preflight as _pf36
+
+    repo = Path(__file__).resolve().parents[1]
+
+    # 1. Verify all 3 promoted Option 3 policies load cleanly & reserves stay strictly excluded!
+    assert len(_ex36.OPTION3_ORDERED_BOOK_IDS) == 23
+    assert _ex36.OPTION3_ADDED_BOOK_IDS == (
+        "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1",
+        "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+        "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1",
+    )
+    assert _ld36.DEFAULT_PHASE1_OPTION3_PORTFOLIO_BOOKS == _ex36.OPTION3_ORDERED_BOOK_IDS
+    aj_lf = _rr36.load_rolling_policy("AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1", repo_root=repo)
+    an_lf = _rr36.load_rolling_policy("AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1", repo_root=repo)
+    an_ny = _rr36.load_rolling_policy("AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1", repo_root=repo)
+    assert aj_lf.session_mode == "london_full" and aj_lf.feature_set == "core_plus_micro1s" and len(aj_lf.feature_cols) == 88
+    assert aj_lf.feature_cols[70:] == _ts36.MICRO1S_FEATURE_COLS and aj_lf.selection_mode == "platt_ev" and aj_lf.refit_cadence_days == 14
+    assert an_lf.session_mode == "london_full" and an_lf.feature_set == "core_plus_micro1s" and len(an_lf.feature_cols) == 88
+    assert an_lf.recency_half_life_days == 60.0 and an_lf.selection_mode == "raw_top_cov" and an_lf.horizon_minutes == 45
+    assert an_ny.session_mode == "ny" and an_ny.feature_set == "core_plus_micro1s" and len(an_ny.feature_cols) == 88
+    assert an_ny.refit_cadence_days == 7 and an_ny.train_days == 120 and an_ny.selection_mode == "raw_top_cov"
+    for res_bid in (
+        "AUDJPY.sota_roll7d_w180d_lf_m1s_ens5_m30_up.v1",
+        "AUDNZD.sota_roll7d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+        "AUDNZD.sota_roll14d_w180d_lf_m1s_stack_m30_up.v1",
+    ):
+        assert not (repo / "books" / res_bid).exists(), f"reserve {res_bid} must not exist under books/"
+    r_idx36 = _rr36.load_rolling_index(repo_root=repo)
+    assert len(r_idx36) == 16
+
+    # 2. Strictly pre-close (tick_ts < decision_epoch, side='left') micro1s causality & live-vs-offline parity!
+    rng36 = np.random.default_rng(3636)
+    base_ep = 1768464000  # 2026-01-15T08:00:00Z (Thursday winter London open)
+    # Build 1,700 minutes of dense 2s ticks so warmup >= 1,600 active bars AND >600 price changes exist!
+    n_mins = 1700
+    t_start = base_ep - n_mins * 60
+    ticks_full: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    all_pairs36 = list(_ts36.MAJORS) + ["AUDNZD"]
+    for pidx, pair in enumerate(all_pairs36):
+        # 5 ticks per minute at offsets 0, 12, 24, 36, 48s — INCLUDING exact minute boundary offset 0!
+        m_starts = t_start + np.arange(n_mins + 3, dtype=np.int64) * 60
+        ts_p = np.repeat(m_starts, 5) + np.tile(np.array([0, 12, 24, 36, 48], dtype=np.int64), len(m_starts))
+        steps = rng36.normal(0.0, 0.0002, size=len(ts_p))
+        steps[steps == 0.0] = 1e-5
+        px_p = (1.10 + 0.05 * pidx) * np.exp(np.cumsum(steps))
+        ticks_full[pair] = (ts_p, px_p)
+
+    dec_ep = base_ep  # exact minute boundary with a tick present AT ts == dec_ep!
+    # Perturb ticks AT ts == dec_ep and AFTER dec_ep massively: strictly causal features MUST stay 0.0 identical!
+    ticks_perturbed = {}
+    for pair, (ts_p, px_p) in ticks_full.items():
+        px_mut = px_p.copy()
+        px_mut[ts_p >= dec_ep] *= 2.5
+        ticks_perturbed[pair] = (ts_p.copy(), px_mut)
+
+    fcols_88 = list(an_lf.feature_cols)
+    row_clean = _ts36.build_pair_decision_snapshot("AUDNZD", ticks_full, dec_ep, fcols_88, min_active_bars=1600)
+    row_mut = _ts36.build_pair_decision_snapshot("AUDNZD", ticks_perturbed, dec_ep, fcols_88, min_active_bars=1600)
+    max_causal_diff = float(np.nanmax(np.abs(row_clean.row.to_numpy() - row_mut.row.to_numpy())))
+    assert max_causal_diff == 0.0, f"micro1s boundary/future tick leak detected: max_diff={max_causal_diff}"
+
+    # Verify live 96h frame matches full offline frame (built with build_micro1s_features_strict_left) bit-for-bit!
+    full_frame = _ts36.build_sota_feature_frame_from_ticks("AUDNZD", ticks_full, feature_cols=fcols_88)
+    off_row = full_frame.loc[full_frame["decision_ts"] == dec_ep].iloc[-1][fcols_88].to_numpy(dtype=np.float64)
+    live_row = row_clean.row.to_numpy(dtype=np.float64)
+    max_parity_diff = float(np.nanmax(np.abs(live_row - off_row)))
+    assert max_parity_diff == 0.0, f"live vs offline micro1s parity mismatch: {max_parity_diff}"
+    # Verify core-only request omits micro1s cleanly
+    core_only_frame = _ts36.build_sota_feature_frame_from_ticks("AUDNZD", ticks_full, feature_cols=fcols_88[:70])
+    assert not any(c in _ts36.MICRO1S_FEATURE_SET for c in core_only_frame.columns)
+
+    # 3. DST-correct london_full session gating across GMT winter, BST summer, US/UK DST gap, and weekends!
+    # Winter GMT (2026-01-15 Thursday): 08:00..15:30 UTC (30m) and 08:00..15:15 UTC (45m)
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 7, 59, tzinfo=timezone.utc), 30) is False
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc), 30) is True
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 15, 29, tzinfo=timezone.utc), 30) is True
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 15, 30, tzinfo=timezone.utc), 30) is False
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 15, 14, tzinfo=timezone.utc), 45) is True
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 15, 15, 15, tzinfo=timezone.utc), 45) is False
+    # Summer BST (2026-07-15 Wednesday, UTC+1): 07:00..14:30 UTC (30m)
+    assert _ex36._is_london_full_session_utc(datetime(2026, 7, 15, 6, 59, tzinfo=timezone.utc), 30) is False
+    assert _ex36._is_london_full_session_utc(datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc), 30) is True
+    assert _ex36._is_london_full_session_utc(datetime(2026, 7, 15, 14, 29, tzinfo=timezone.utc), 30) is True
+    assert _ex36._is_london_full_session_utc(datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc), 30) is False
+    # Weekend Saturday refused
+    assert _ex36._is_london_full_session_utc(datetime(2026, 1, 17, 10, 0, tzinfo=timezone.utc), 30) is False
+
+    # Verify refitter _build_decision_eligible_indices matches _is_london_full_session_utc across GMT + BST!
+    test_dts = [
+        datetime(2026, 1, 15, 7, 59, tzinfo=timezone.utc),
+        datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc),
+        datetime(2026, 1, 15, 15, 29, tzinfo=timezone.utc),
+        datetime(2026, 1, 15, 15, 30, tzinfo=timezone.utc),
+        datetime(2026, 7, 15, 6, 59, tzinfo=timezone.utc),
+        datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc),
+        datetime(2026, 7, 15, 14, 29, tzinfo=timezone.utc),
+        datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc),
+        datetime(2026, 7, 18, 10, 0, tzinfo=timezone.utc),  # Saturday
+    ]
+    df_mask = pd.DataFrame({"decision_ts": [int(d.timestamp()) for d in test_dts], "f0": np.zeros(len(test_dts))})
+    elig_lf = set(
+        _rf36._build_decision_eligible_indices(
+            df_mask, ["f0"], horizon_minutes=30, settle_tol_s=60, cutoff_utc=int(datetime(2026, 8, 1, tzinfo=timezone.utc).timestamp()), session_mode="london_full"
+        ).tolist()
+    )
+    assert elig_lf == {1, 2, 5, 6}, f"unexpected london_full eligible indices: {elig_lf}"
+
+    # Verify pre_proposal_gate admits london_full at 08:05 London (03:05 NY, outside NY!) while rejecting NY at same clock!
+    with tempfile.TemporaryDirectory() as td36:
+        root36 = Path(td36)
+        ex36 = _ex36.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=root36 / "q.sqlite", log_dir=root36 / "logs",
+            risk_cfg=_ex36.RiskBreakerConfig(5.0, 25.0, 50.0, 23, 12, 14),
+        )
+        t_lon = datetime(2026, 1, 15, 8, 5, 2, tzinfo=timezone.utc)  # 08:05:02 London, 03:05:02 NY!
+        t_lon_close = "2026-01-15T08:05:00Z"
+        assert ex36.pre_proposal_gate(
+            {"horizon_minutes": 30, "signal_close_utc": t_lon_close, "session_mode": "london_full", "drop_ny_16h": False},
+            now_utc=t_lon,
+        ) is None
+        assert ex36.pre_proposal_gate(
+            {"horizon_minutes": 30, "signal_close_utc": t_lon_close, "session_mode": "ny", "drop_ny_16h": False},
+            now_utc=t_lon,
+        ) == "outside_ny_session"
+        t_lon_end = datetime(2026, 1, 15, 15, 30, 2, tzinfo=timezone.utc)
+        assert ex36.pre_proposal_gate(
+            {"horizon_minutes": 30, "signal_close_utc": "2026-01-15T15:30:00Z", "session_mode": "london_full", "drop_ny_16h": False},
+            now_utc=t_lon_end,
+        ) == "outside_london_full_session"
+        assert ex36.pre_proposal_gate(
+            {"horizon_minutes": 30, "signal_close_utc": t_lon_close, "session_mode": "tokyo_bogus", "drop_ny_16h": False},
+            now_utc=t_lon,
+        ) == "unsupported_session_mode"
+
+        # 4. Feature-set tamper checks fail closed on policy load!
+        tmp_repo = root36 / "repo"
+        (tmp_repo / "books").mkdir(parents=True)
+        _sh36.copy2(repo / "books" / "SOTA_ROLLING_INDEX.json", tmp_repo / "books" / "SOTA_ROLLING_INDEX.json")
+        bid_t = "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1"
+        _sh36.copytree(repo / "books" / bid_t, tmp_repo / "books" / bid_t)
+        for bad_mut in (
+            lambda p: p.__setitem__("feature_set", "core_plus_bogus"),
+            lambda p: p.__setitem__("feature_cols", list(reversed(p["feature_cols"]))),
+            lambda p: (p.__setitem__("feature_set", "core"), p.__setitem__("feature_cols", p["feature_cols"][:70])),
+        ):
+            pol_p = tmp_repo / "books" / bid_t / f"{bid_t}_policy.json"
+            man_p = tmp_repo / "books" / bid_t / f"{bid_t}.manifest.json"
+            pol_orig = json.loads((repo / "books" / bid_t / f"{bid_t}_policy.json").read_text())
+            man_orig = json.loads((repo / "books" / bid_t / f"{bid_t}.manifest.json").read_text())
+            bad_mut(pol_orig)
+            # Re-sign policy hash & content_id to test semantic validation (not hash mismatch!)
+            if pol_orig.get("feature_set") == "core":
+                # Leak one m1s column into core!
+                pol_orig["feature_cols"][-1] = _ts36.MICRO1S_FEATURE_COLS[0]
+            pb = json.dumps(pol_orig, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+            pol_p.write_bytes(pb)
+            cid_new = _rr36.compute_sota_content_id_from_buffers([(f"{bid_t}_policy.json", pb)])
+            man_orig["artifacts"][0]["sha256"] = _hl36.sha256(pb).hexdigest()
+            man_orig["artifacts"][0]["bytes"] = len(pb)
+            man_orig["content_id"] = cid_new
+            man_p.write_text(json.dumps(man_orig, sort_keys=True, indent=2) + "\n")
+            idx_obj = json.loads((repo / "books" / "SOTA_ROLLING_INDEX.json").read_text())
+            for e in idx_obj["books"]:
+                if e["id"] == bid_t:
+                    e["content_id"] = cid_new
+            (tmp_repo / "books" / "SOTA_ROLLING_INDEX.json").write_text(json.dumps(idx_obj, sort_keys=True, indent=2) + "\n")
+            try:
+                _rr36.load_rolling_policy(bid_t, repo_root=tmp_repo)
+                raise AssertionError("tampered feature_set/feature_cols must fail closed")
+            except _rr36.RollingVintageError:
+                pass
+
+        # 5. Config admission for --cutover option3 (23/12/14) & untouched rollback for option2 (20/12/13)!
+        f_home36 = root36 / "home36"
+        f_repo36 = root36 / "repo36"
+        f_home36.mkdir()
+        (f_repo36 / "deriv_data" / "runtime").mkdir(parents=True)
+        (f_repo36 / "logs" / "sota_runtime").mkdir(parents=True)
+        _sh36.copytree(repo / "books", f_repo36 / "books")
+        q3_db = f_repo36 / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        log36 = f_repo36 / "logs" / "sota_runtime"
+        iso_rec = f_home36 / "rcpt36.json"
+        iso_rec.write_text(
+            json.dumps({
+                "schema": "sota-credential-isolation-receipt/v1",
+                "account_id": "DMO36232323", "account_mode": "demo",
+                "legacy_credentials_revoked": True, "attested_by": "test", "attested_utc": "2026-11-27T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        cfg3 = _ex36.resolve_and_validate_sota_runtime_config(
+            account_mode="demo", account_id="DMO36232323",
+            book_ids_raw=",".join(_ex36.OPTION3_ORDERED_BOOK_IDS),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=23, max_usd_factor_open=12, max_jpy_factor_open=14,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q3_db), log_dir_raw=str(log36),
+            credential_isolation_receipt_raw=str(iso_rec),
+            cutover="option3", fixture_home=f_home36, fixture_repo_root=f_repo36, allow_fixture=True,
+        )
+        assert cfg3.cutover == "option3" and cfg3.max_open_contracts == 23 and cfg3.max_usd_factor_open == 12 and cfg3.max_jpy_factor_open == 14
+        try:
+            _ex36.resolve_and_validate_sota_runtime_config(
+                account_mode="demo", account_id="DMO36232323",
+                book_ids_raw=",".join(_ex36.OPTION3_ORDERED_BOOK_IDS),
+                stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+                max_open_contracts=20, max_usd_factor_open=12, max_jpy_factor_open=13,
+                absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+                queue_db_raw=str(q3_db), log_dir_raw=str(log36),
+                credential_isolation_receipt_raw=str(iso_rec),
+                cutover="option3", fixture_home=f_home36, fixture_repo_root=f_repo36, allow_fixture=True,
+            )
+            raise AssertionError("option3 with 20/12/13 caps must fail closed")
+        except _ex36.ExecutorError:
+            pass
+        # Verify --cutover option2 (20/12/13) remains intact for atomic rollback!
+        cfg2 = _ex36.resolve_and_validate_sota_runtime_config(
+            account_mode="demo", account_id="DMO36232323",
+            book_ids_raw=",".join(_ex36.OPTION2_ORDERED_BOOK_IDS),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=20, max_usd_factor_open=12, max_jpy_factor_open=13,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(q3_db), log_dir_raw=str(log36),
+            credential_isolation_receipt_raw=str(iso_rec),
+            cutover="option2", fixture_home=f_home36, fixture_repo_root=f_repo36, allow_fixture=True,
+        )
+        assert cfg2.cutover == "option2" and len(cfg2.book_ids) == 20
+        # Verify ops/deriv-sota-option3-cutover.conf pins 23/12/14 + --demo-max-open-per-book 2!
+        opt3_conf = (repo / "ops" / "deriv-sota-option3-cutover.conf").read_text(encoding="utf-8")
+        assert "--cutover option3" in opt3_conf and "--max-open-contracts 23 --max-usd-factor-open 12 --max-jpy-factor-open 14" in opt3_conf
+        assert "--demo-max-open-per-book 2" in opt3_conf
+        refit_svc = (repo / "ops" / "deriv-sota-rolling-refit.service").read_text(encoding="utf-8")
+        for bid3 in _ex36.OPTION3_ADDED_BOOK_IDS:
+            assert f"--book-id {bid3}" in refit_svc
+
+        # 6. End-to-end Option 2 cutoff sealing, Option 3 activation, & DEMO_OPTION3 MVT!
+        conn3 = _create_bound_v3_test_db(q3_db, "DMO36232323")
+        try:
+            t_base = 1768478400  # 2026-01-15T12:00:00Z
+            for sk, sc, ep in (
+                ("phase1_3book_cohort_cutoff", "sota-3book-cohort-cutoff/v1", t_base),
+                ("phase1_4book_cohort_cutoff", "sota-4book-cohort-cutoff/v1", t_base + 60),
+                ("phase1_5book_cohort_cutoff", "sota-5book-cohort-cutoff/v1", t_base + 120),
+                ("phase1_6book_cohort_cutoff", "sota-6book-cohort-cutoff/v1", t_base + 180),
+                ("phase1_option1_cohort_cutoff", "sota-option1-cohort-cutoff/v1", t_base + 240),
+            ):
+                iso_t = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                conn3.execute(
+                    "INSERT INTO sota_risk_state(key, value_json, updated_utc) VALUES (?,?,?)",
+                    (sk, json.dumps({"schema": sc, "account_id": "DMO36232323", "cutoff_epoch": ep, "cutoff_utc": iso_t, "sealed_utc": iso_t, "reason": "test_cut"}), iso_t),
+                )
+            conn3.commit()
+        finally:
+            conn3.close()
+        cut_opt2_iso = datetime.fromtimestamp(t_base + 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        res_cut2 = _ex36.seal_option2_cohort_cutoff(
+            queue_db=q3_db, account_id="DMO36232323", account_mode="demo",
+            cutoff_utc=cut_opt2_iso, reason="test_option2_cutoff", receipt_path=iso_rec, pw_home=f_home36,
+        )
+        assert res_cut2["status"] == "sealed"
+        # Register prospective G6 anchors for all 23 Option 3 books!
+        opt3_books = _rr36.load_enabled_sota_books_any(
+            repo_root=repo, account_mode="demo", book_ids=list(_ex36.OPTION3_ORDERED_BOOK_IDS),
+        )
+        anc_iso = datetime.fromtimestamp(t_base + 360, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for bid_i in _ex36.OPTION3_ORDERED_BOOK_IDS:
+            reg_i = _ex36.register_cohort_anchor(
+                queue_db=q3_db, account_id="DMO36232323", account_mode="demo",
+                book_id=bid_i, cohort_start_utc=anc_iso, venue_time_epoch=t_base + 300,
+                receipt_path=iso_rec, repo_root=repo, pw_home=f_home36,
+            )
+            assert reg_i["status"] in ("registered", "idempotent_existing_anchor")
+        smoke_dt = datetime(2026, 1, 15, 14, 0, 0, tzinfo=timezone.utc)  # 09:00 NY weekday (< 15:20 NY)
+        smoke_p = f_home36 / "opt3_smoke.json"
+        smoke_p.write_text(
+            json.dumps({
+                "schema": "deriv-sota-vps-preflight/v1",
+                "captured_utc": smoke_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "account_mode": "demo",
+                "passed": True,
+                "checks": [
+                    {
+                        "check": "phase1_runtime_config",
+                        "passed": True,
+                        "account_id_sha256": _ex36.redact_account_id("DMO36232323"),
+                        "book_ids": list(_ex36.OPTION3_ORDERED_BOOK_IDS),
+                    },
+                    {
+                        "check": "network_proposal_smoke",
+                        "passed": True,
+                        "demo_ignore_payout_gate": True,
+                        "proposals": [
+                            {
+                                "book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes, "side": "UP",
+                                "proposal_received": True, "ask": "1.00", "payout": "1.82",
+                                "smoke_passed": True, "gate_passed_at_floor": True, "payout_whole_cents_ok": True,
+                                "demo_ignore_payout_gate": True,
+                            }
+                            for b in opt3_books
+                        ],
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        # Strict option3 activation MUST refuse bypassed receipt; demo bypass succeeds!
+        _expect_raises(
+            _ex36.ExecutorError,
+            _ex36.record_option3_activation,
+            queue_db=q3_db, account_id="DMO36232323", account_mode="demo",
+            smoke_receipt_path=smoke_p, receipt_path=iso_rec, repo_root=repo, pw_home=f_home36,
+            now_epoch=int(smoke_dt.timestamp()) + 10, demo_ignore_payout_gate=False,
+        )
+        act3_res = _ex36.record_option3_activation(
+            queue_db=q3_db, account_id="DMO36232323", account_mode="demo",
+            smoke_receipt_path=smoke_p, receipt_path=iso_rec, repo_root=repo, pw_home=f_home36,
+            now_epoch=int(smoke_dt.timestamp()) + 10, demo_ignore_payout_gate=True,
+        )
+        assert act3_res["status"] == "activated" and act3_res["activation"]["schema"] == "sota-option3-activation/v1"
+        conn3 = _ex36.open_sota_queue_readonly(q3_db)
+        try:
+            ver3 = _ex36.assert_option3_cutover_activated(
+                conn3, expected_account_id="DMO36232323",
+                expected_added_books=_ex36._build_option3_expected_added_books(opt3_books),
+                now_epoch=int(smoke_dt.timestamp()) + 20, allow_demo_ignore_payout_gate=True,
+            )
+            assert ver3["schema"] == "sota-option3-activation/v1"
+        finally:
+            conn3.close()
+        v36 = f_repo36 / "deriv_data" / "runtime" / "rolling_vintages"
+        v36.mkdir(parents=True, exist_ok=True)
+        # Offline vps_preflight MUST pass for --cutover option3 on Demo account!
+        import contextlib as _ctx36
+        import io as _io36
+        import os as _os36
+        orig_acct36 = _os36.environ.get("DERIV_ACCOUNT_ID")
+        _os36.environ["DERIV_ACCOUNT_ID"] = "DMO36232323"
+        try:
+            argv_o3 = [
+                "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--cutover", "option3",
+                "--account-mode", "demo", "--book-ids", ",".join(_ex36.OPTION3_ORDERED_BOOK_IDS),
+                "--rolling-vintage-dir", str(v36), "--stake", "1.0",
+                "--max-stake-usd", "5.0", "--max-daily-loss-usd", "25.0", "--max-drawdown-usd", "50.0",
+                "--max-open-contracts", "23", "--max-usd-factor-open", "12", "--max-jpy-factor-open", "14",
+                "--absolute-breakeven-ceiling", "0.60", "--ev-margin", "0.005", "--max-buy-dispatch-delay-s", "4.0",
+                "--queue-db", str(q3_db), "--log-dir", str(log36),
+                "--credential-isolation-receipt", str(iso_rec),
+                "--fixture-home", str(f_home36), "--fixture-repo-root", str(f_repo36),
+            ]
+            buf_o3 = _io36.StringIO()
+            with _ctx36.redirect_stdout(buf_o3):
+                rc_o3 = _pf36.main(argv_o3)
+            o3_rep = json.loads(buf_o3.getvalue())
+            assert rc_o3 == 0 and o3_rep["passed"] is True, buf_o3.getvalue()
+            act3_chk = next(c for c in o3_rep["checks"] if c["check"] == "option3_activation_recorded")
+            assert act3_chk["passed"] is True and act3_chk["demo_ignore_payout_gate"] is True
+        finally:
+            if orig_acct36 is None:
+                _os36.environ.pop("DERIV_ACCOUNT_ID", None)
+            else:
+                _os36.environ["DERIV_ACCOUNT_ID"] = orig_acct36
+
+        mvt3 = _ld36.evaluate_portfolio_mvt(
+            q3_db, book_ids=list(_ex36.OPTION3_ORDERED_BOOK_IDS), repo_root=f_repo36,
+            canonical_db_path=q3_db, enforce_canonical_db=True,
+            eval_now_utc=datetime.fromtimestamp(int(smoke_dt.timestamp()) + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            rolling_vintage_root=v36,
+            canonical_rolling_vintage_root_path=v36,
+        )
+        assert mvt3["verdict"] == "HOLD_COLLECTING", mvt3
+        assert len(mvt3["by_book"]) == 23, len(mvt3["by_book"])
+        assert mvt3["pillar1_execution_and_parity"]["integrity_anomalies"] == 0, mvt3
+        assert mvt3.get("option2_cohort_cutoff_utc") == cut_opt2_iso
+        assert mvt3.get("option3_cohort_start_utc") == cut_opt2_iso
+        mvt2_clamped = _ld36.evaluate_portfolio_mvt(
+            q3_db, book_ids=list(_ex36.OPTION2_ORDERED_BOOK_IDS), repo_root=f_repo36,
+            canonical_db_path=q3_db, enforce_canonical_db=True,
+            eval_now_utc=datetime.fromtimestamp(int(smoke_dt.timestamp()) + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            rolling_vintage_root=v36,
+            canonical_rolling_vintage_root_path=v36,
+        )
+        assert mvt2_clamped["verdict"] == "HOLD_COLLECTING", mvt2_clamped
+        assert mvt2_clamped.get("option2_cohort_cutoff_utc") == cut_opt2_iso
+        assert mvt2_clamped["pillar1_execution_and_parity"]["integrity_anomalies"] == 0, mvt2_clamped
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -23534,6 +23932,7 @@ def main() -> int:
         test_demo_transient_disconnect_auto_recovery,
         test_option1_cutover_raw_mode_and_rolling_stacks,
         test_option2_cutover_nypm_session_and_recency_decay,
+        test_option3_london_full_micro1s_and_cutover,
     ]
     for fn in tests:
         fn()

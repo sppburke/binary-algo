@@ -170,7 +170,13 @@ OPTION2_ORDERED_BOOK_IDS: tuple[str, ...] = OPTION1_ORDERED_BOOK_IDS + (
     "USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1",
 )
 OPTION2_ADDED_BOOK_IDS: tuple[str, ...] = OPTION2_ORDERED_BOOK_IDS[len(OPTION1_ORDERED_BOOK_IDS):]
-SUPPORTED_CUTOVER_PROFILES: frozenset[str] = frozenset({"option1", "option2"})
+OPTION3_ORDERED_BOOK_IDS: tuple[str, ...] = OPTION2_ORDERED_BOOK_IDS + (
+    "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1",
+    "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+    "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1",
+)
+OPTION3_ADDED_BOOK_IDS: tuple[str, ...] = OPTION3_ORDERED_BOOK_IDS[len(OPTION2_ORDERED_BOOK_IDS):]
+SUPPORTED_CUTOVER_PROFILES: frozenset[str] = frozenset({"option1", "option2", "option3"})
 SQLITE_INT64_MIN = -(1 << 63)
 SQLITE_INT64_MAX = (1 << 63) - 1
 _STRICT_DEC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
@@ -748,8 +754,20 @@ def resolve_and_validate_sota_runtime_config(
     if require_explicit_book_ids and not parsed_books:
         raise ExecutorError("explicit non-empty --book-ids is required")
     assert parsed_books is not None
-    # Rolling 4th-book, AUDNZD 5th/6th-book, Option 1 18-book, and Option 2 20-book admission are strictly gated on cutover flags!
-    if cutover_norm == "option2":
+    # Rolling 4th-book, AUDNZD 5th/6th-book, Option 1 18-book, Option 2 20-book, and Option 3 23-book admission are strictly gated on cutover flags!
+    if cutover_norm == "option3":
+        if tuple(parsed_books) != OPTION3_ORDERED_BOOK_IDS:
+            raise ExecutorError(
+                f"--cutover option3 requires exact ordered {len(OPTION3_ORDERED_BOOK_IDS)} books {OPTION3_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
+            )
+        if (max_open_contracts, max_usd_factor_open, max_jpy_factor_open) != (23, 12, 14):
+            raise ExecutorError(
+                f"--cutover option3 requires 23/12/14 caps, got {(max_open_contracts, max_usd_factor_open, max_jpy_factor_open)}"
+            )
+        open_cap_upper = 23
+        usd_cap_upper = 12
+        jpy_cap_upper = 14
+    elif cutover_norm == "option2":
         if tuple(parsed_books) != OPTION2_ORDERED_BOOK_IDS:
             raise ExecutorError(
                 f"--cutover option2 requires exact ordered {len(OPTION2_ORDERED_BOOK_IDS)} books {OPTION2_ORDERED_BOOK_IDS}, got {tuple(parsed_books)}"
@@ -4574,12 +4592,30 @@ def validate_option1_cohort_cutoff_record(
     )
 
 
+def validate_option2_cohort_cutoff_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Validate durable phase1_option2_cohort_cutoff record stored in sota_risk_state."""
+    return _validate_cohort_cutoff_record(
+        rec,
+        label="phase1_option2_cohort_cutoff",
+        expected_schema="sota-option2-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
+
+
 PHASE1_5BOOK_ACTIVATION_KEY = "phase1_5book_activation"
 PHASE1_6BOOK_ACTIVATION_KEY = "phase1_6book_activation"
 PHASE1_OPTION1_ACTIVATION_KEY = "phase1_option1_activation"
 PHASE1_OPTION2_ACTIVATION_KEY = "phase1_option2_activation"
+PHASE1_OPTION3_ACTIVATION_KEY = "phase1_option3_activation"
 AUDNZD_5BOOK_ID = "AUDNZD.sota_ens30_m15_up.v1"
 NY_TZ_EXEC = ZoneInfo("America/New_York")
+LONDON_TZ_EXEC = ZoneInfo("Europe/London")
 MAX_5BOOK_SMOKE_RECEIPT_AGE_S = 3600
 
 
@@ -4598,6 +4634,20 @@ def _is_ny_pm_session_utc(dt_utc: datetime) -> bool:
     if ny.weekday() >= 5:
         return False
     return (ny.hour * 60 + ny.minute) >= (12 * 60 + 30)
+
+
+def _is_london_full_session_utc(dt_utc: datetime, horizon_minutes: int) -> bool:
+    """True when timestamp lies inside weekday Full London window (08:00..16:00-H Europe/London) & Deriv venue hours."""
+    u = dt_utc.astimezone(timezone.utc)
+    if u.weekday() >= 5 or u.hour >= 21:
+        return False
+    ln = u.astimezone(LONDON_TZ_EXEC)
+    if ln.weekday() >= 5:
+        return False
+    ln_mod = ln.hour * 60 + ln.minute
+    if not ((8 * 60) <= ln_mod < (16 * 60 - int(horizon_minutes))):
+        return False
+    return not after_last_start_cutoff_v2(u, int(horizon_minutes))
 
 
 def _is_option1_ny_quote_window_utc(dt_utc: datetime) -> bool:
@@ -4640,6 +4690,10 @@ def _build_option1_expected_added_books(books: list[Any]) -> dict[str, dict[str,
 
 def _build_option2_expected_added_books(books: list[Any]) -> dict[str, dict[str, Any]]:
     return _build_expected_added_books(books, OPTION2_ADDED_BOOK_IDS, cutover_label="option2")
+
+
+def _build_option3_expected_added_books(books: list[Any]) -> dict[str, dict[str, Any]]:
+    return _build_expected_added_books(books, OPTION3_ADDED_BOOK_IDS, cutover_label="option3")
 
 
 def _latest_settled_contract_close_epoch(conn: sqlite3.Connection) -> int | None:
@@ -5244,6 +5298,28 @@ def assert_option2_cutover_cutoff_sealed(
     return cut_opt1
 
 
+def assert_option3_cutover_cutoff_sealed(
+    conn: sqlite3.Connection,
+    *,
+    expected_account_id: str,
+) -> dict[str, Any]:
+    """Verify canonical v3 queue contains valid account-bound 3/4/5/6/option1/option2 cohort cutoffs before Option 3 activation."""
+    cut_opt1 = assert_option2_cutover_cutoff_sealed(conn, expected_account_id=expected_account_id)
+    row = conn.execute(
+        "SELECT value_json FROM sota_risk_state WHERE key='phase1_option2_cohort_cutoff'"
+    ).fetchone()
+    if row is None:
+        raise ExecutorError("option3_cutover_requires_sealed_option2_cohort_cutoff")
+    try:
+        obj = json.loads(str(row[0]))
+    except Exception as exc:
+        raise ExecutorError(f"option3_cutover_corrupt_option2_cohort_cutoff: {exc}") from exc
+    cut_opt2 = validate_option2_cohort_cutoff_record(obj, expected_account_id=expected_account_id)
+    if int(cut_opt2["cutoff_epoch"]) < int(cut_opt1["cutoff_epoch"]):
+        raise ExecutorError("option3_cutover_option2_cutoff_precedes_option1_cutoff")
+    return cut_opt2
+
+
 def _validate_option_activation_record(
     rec: Any,
     *,
@@ -5367,6 +5443,31 @@ def validate_option2_activation_record(
         added_book_ids=OPTION2_ADDED_BOOK_IDS,
         expected_account_id=expected_account_id,
         expected_cut_epoch=expected_cut_opt1_epoch,
+        expected_added_books=expected_added_books,
+        now_epoch=now_epoch,
+        allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
+    )
+
+
+def validate_option3_activation_record(
+    rec: Any,
+    *,
+    expected_account_id: str,
+    expected_cut_opt2_epoch: int,
+    expected_added_books: dict[str, dict[str, Any]],
+    now_epoch: int | None = None,
+    allow_demo_ignore_payout_gate: bool = False,
+) -> dict[str, Any]:
+    """Validate durable phase1_option3_activation record across all Option 3 added books."""
+    return _validate_option_activation_record(
+        rec,
+        label=PHASE1_OPTION3_ACTIVATION_KEY,
+        expected_schema="sota-option3-activation/v1",
+        cutoff_epoch_field="option2_cutoff_epoch",
+        prior_label="option2",
+        added_book_ids=OPTION3_ADDED_BOOK_IDS,
+        expected_account_id=expected_account_id,
+        expected_cut_epoch=expected_cut_opt2_epoch,
         expected_added_books=expected_added_books,
         now_epoch=now_epoch,
         allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
@@ -5536,6 +5637,28 @@ def _validate_ny_smoke_receipt_for_option2(
     )
 
 
+def _validate_ny_smoke_receipt_for_option3(
+    smoke_receipt_path: Path,
+    *,
+    expected_account_id: str,
+    expected_added_books: dict[str, dict[str, Any]],
+    expected_cut_opt2_epoch: int,
+    now_epoch: int,
+    demo_ignore_payout_gate: bool = False,
+) -> dict[str, Any]:
+    return _validate_ny_smoke_receipt_for_option(
+        smoke_receipt_path,
+        cutover_label="option3",
+        ordered_book_ids=OPTION3_ORDERED_BOOK_IDS,
+        added_book_ids=OPTION3_ADDED_BOOK_IDS,
+        expected_account_id=expected_account_id,
+        expected_added_books=expected_added_books,
+        expected_cut_epoch=expected_cut_opt2_epoch,
+        now_epoch=now_epoch,
+        demo_ignore_payout_gate=demo_ignore_payout_gate,
+    )
+
+
 def _assert_option_cutover_activated(
     conn: sqlite3.Connection,
     *,
@@ -5648,6 +5771,36 @@ def assert_option2_cutover_activated(
             rec,
             expected_account_id=expected_account_id,
             expected_cut_opt1_epoch=expected_cut_epoch,
+            expected_added_books=expected_added_books,
+            now_epoch=now_epoch,
+            allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
+        ),
+        expected_account_id=expected_account_id,
+        expected_added_books=expected_added_books,
+        now_epoch=now_epoch,
+        allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
+    )
+
+
+def assert_option3_cutover_activated(
+    conn: sqlite3.Connection,
+    *,
+    expected_account_id: str,
+    expected_added_books: dict[str, dict[str, Any]],
+    now_epoch: int | None = None,
+    allow_demo_ignore_payout_gate: bool = False,
+) -> dict[str, Any]:
+    """Verify valid 3/4/5/6/option1/option2 cutoffs, prospective anchors for all Option 3 added books, AND phase1_option3_activation."""
+    return _assert_option_cutover_activated(
+        conn,
+        cutover_label="option3",
+        activation_key=PHASE1_OPTION3_ACTIVATION_KEY,
+        added_book_ids=OPTION3_ADDED_BOOK_IDS,
+        require_cutoff_fn=assert_option3_cutover_cutoff_sealed,
+        validate_activation_fn=lambda rec, *, expected_account_id, expected_cut_epoch, expected_added_books, now_epoch, allow_demo_ignore_payout_gate: validate_option3_activation_record(
+            rec,
+            expected_account_id=expected_account_id,
+            expected_cut_opt2_epoch=expected_cut_epoch,
             expected_added_books=expected_added_books,
             now_epoch=now_epoch,
             allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
@@ -5886,6 +6039,50 @@ def record_option2_activation(
     )
 
 
+def record_option3_activation(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    smoke_receipt_path: Path,
+    receipt_path: Path,
+    repo_root: Path = LEXICAL_REPO_ROOT,
+    pw_home: Path | None = None,
+    now_epoch: int | None = None,
+    demo_ignore_payout_gate: bool = False,
+) -> dict[str, Any]:
+    """Durably record Option 3 (23-book) activation after verifying drain, option2 cutoff, added anchors, and NY smoke receipt."""
+    return _record_option_activation(
+        cutover_label="option3",
+        cli_flag="--record-option3-activation",
+        activation_key=PHASE1_OPTION3_ACTIVATION_KEY,
+        schema="sota-option3-activation/v1",
+        cutoff_epoch_field="option2_cutoff_epoch",
+        cutoff_utc_field="option2_cutoff_utc",
+        prior_label="option2",
+        ordered_book_ids=OPTION3_ORDERED_BOOK_IDS,
+        added_book_ids=OPTION3_ADDED_BOOK_IDS,
+        require_cutoff_fn=assert_option3_cutover_cutoff_sealed,
+        validate_activation_fn=lambda rec, *, expected_account_id, expected_cut_epoch, expected_added_books, now_epoch, allow_demo_ignore_payout_gate: validate_option3_activation_record(
+            rec,
+            expected_account_id=expected_account_id,
+            expected_cut_opt2_epoch=expected_cut_epoch,
+            expected_added_books=expected_added_books,
+            now_epoch=now_epoch,
+            allow_demo_ignore_payout_gate=allow_demo_ignore_payout_gate,
+        ),
+        queue_db=queue_db,
+        account_id=account_id,
+        account_mode=account_mode,
+        smoke_receipt_path=smoke_receipt_path,
+        receipt_path=receipt_path,
+        repo_root=repo_root,
+        pw_home=pw_home,
+        now_epoch=now_epoch,
+        demo_ignore_payout_gate=demo_ignore_payout_gate,
+    )
+
+
 def _seal_cohort_cutoff(
     *,
     cli_flag: str,
@@ -6075,6 +6272,35 @@ def seal_option1_cohort_cutoff(
         prior_key_label="phase1_6book_cohort_cutoff",
         require_prior_fn=assert_option1_cutover_cutoff_sealed,
         validate_fn=validate_option1_cohort_cutoff_record,
+        queue_db=queue_db,
+        account_id=account_id,
+        account_mode=account_mode,
+        cutoff_utc=cutoff_utc,
+        reason=reason,
+        receipt_path=receipt_path,
+        pw_home=pw_home,
+    )
+
+
+def seal_option2_cohort_cutoff(
+    *,
+    queue_db: Path,
+    account_id: str,
+    account_mode: str,
+    cutoff_utc: str,
+    reason: str,
+    receipt_path: Path,
+    pw_home: Path | None = None,
+) -> dict[str, Any]:
+    """Durably seal the Option 2 (20/12/13) observation cutoff in sota_risk_state prior to any Option 3 (23-book) cutover."""
+    return _seal_cohort_cutoff(
+        cli_flag="--seal-option2-cohort-cutoff",
+        state_key="phase1_option2_cohort_cutoff",
+        schema="sota-option2-cohort-cutoff/v1",
+        cohort_label="option2",
+        prior_key_label="phase1_option1_cohort_cutoff",
+        require_prior_fn=assert_option2_cutover_cutoff_sealed,
+        validate_fn=validate_option2_cohort_cutoff_record,
         queue_db=queue_db,
         account_id=account_id,
         account_mode=account_mode,
@@ -6699,9 +6925,13 @@ class SotaTradeExecutor:
             return "kill_switch_triggered"
         if self._demo_transient_auto_recover() and (self.consecutive_reconcile_errors > 0 or self._demo_auth_disconnect_paused):
             return "reconcile_transient_disconnect_pause"
-        if not is_ny_session(now):
-            return "outside_ny_session"
+        raw_session_mode = payload.get("session_mode", "ny")
+        if type(raw_session_mode) is not str or raw_session_mode not in VALID_SESSION_MODES:
+            return "unsupported_session_mode"
         horizon = int(payload["horizon_minutes"])
+        if raw_session_mode != "london_full":
+            if not is_ny_session(now):
+                return "outside_ny_session"
         if not is_venue_sub5h_open(now, horizon):
             return "venue_sub5h_blackout_21_24_utc"
         if after_last_start_cutoff_v2(now, horizon):
@@ -6712,11 +6942,12 @@ class SotaTradeExecutor:
         close_dt = _parse_iso_utc(str(payload.get("signal_close_utc", "")))
         if close_dt is None:
             return "invalid_signal_close_utc"
-        raw_session_mode = payload.get("session_mode", "ny")
-        if type(raw_session_mode) is not str or raw_session_mode not in VALID_SESSION_MODES:
-            return "unsupported_session_mode"
         if raw_session_mode == "ny_pm" and not _is_ny_pm_session_utc(close_dt):
             return "outside_ny_pm_session"
+        if raw_session_mode == "london_full" and (
+            not _is_london_full_session_utc(now, horizon) or not _is_london_full_session_utc(close_dt, horizon)
+        ):
+            return "outside_london_full_session"
         age_s = (now - close_dt).total_seconds()
         if age_s < -1.0 or age_s > self.max_signal_age_s:
             return "signal_expired"
@@ -8240,7 +8471,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     if cfg.lock_paths["hold"].exists():
         raise ExecutorError(f"activation hold present: {cfg.lock_paths['hold']}")
     _check_no_legacy_buyers_proc()
-    if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover or cfg.cutover in {"option1", "option2"}:
+    if cfg.enforce_4book_cutover or cfg.enforce_5book_cutover or cfg.enforce_6book_cutover or cfg.cutover in {"option1", "option2", "option3"}:
         books = load_enabled_sota_books_any(
             repo_root=cfg.repo_root,
             account_mode="demo",
@@ -8283,7 +8514,14 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
     with acquire_ordered_locks([(lock_paths["acct"], True, True), (lock_paths["queue"], True, True)]):
         conn = connect_sota_queue_v3(db_path, expected_account_id=env.account_id, expected_account_mode=args.account_mode)
         try:
-            if cfg.cutover == "option2":
+            if cfg.cutover == "option3":
+                assert_option3_cutover_activated(
+                    conn,
+                    expected_account_id=env.account_id,
+                    expected_added_books=_build_option3_expected_added_books(books),
+                    allow_demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
+                )
+            elif cfg.cutover == "option2":
                 assert_option2_cutover_activated(
                     conn,
                     expected_account_id=env.account_id,
@@ -8339,7 +8577,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 rolling_handles=rolling_handles,
                 portfolio_cohort_mode=(
                     cfg.cutover
-                    if cfg.cutover in {"option1", "option2"}
+                    if cfg.cutover in {"option1", "option2", "option3"}
                     else (
                         "6book"
                         if cfg.enforce_6book_cutover
@@ -11428,8 +11666,11 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                 reason=f"unsupported_session_mode:{book_session_mode!r}",
                                             )
                                             continue
-                                        if book_session_mode == "ny_pm" and not _is_ny_pm_session_utc(
-                                            datetime.fromtimestamp(minute_close, tz=timezone.utc)
+                                        close_dt_utc = datetime.fromtimestamp(minute_close, tz=timezone.utc)
+                                        if book_session_mode == "ny_pm" and not _is_ny_pm_session_utc(close_dt_utc):
+                                            continue
+                                        if book_session_mode == "london_full" and not _is_london_full_session_utc(
+                                            close_dt_utc, book.horizon_minutes
                                         ):
                                             continue
 
@@ -11566,10 +11807,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seal-5book-cohort-cutoff", action="store_true")
     ap.add_argument("--seal-6book-cohort-cutoff", action="store_true")
     ap.add_argument("--seal-option1-cohort-cutoff", action="store_true")
+    ap.add_argument("--seal-option2-cohort-cutoff", action="store_true")
     ap.add_argument("--record-5book-activation", action="store_true")
     ap.add_argument("--record-6book-activation", action="store_true")
     ap.add_argument("--record-option1-activation", action="store_true")
     ap.add_argument("--record-option2-activation", action="store_true")
+    ap.add_argument("--record-option3-activation", action="store_true")
     ap.add_argument("--smoke-receipt", default="")
     ap.add_argument("--clear-stale-legacy-lock", action="store_true")
     ap.add_argument("--request-stop-latch", action="store_true")
@@ -11580,7 +11823,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--enforce-4book-cutover", action="store_true")
     ap.add_argument("--enforce-5book-cutover", action="store_true")
     ap.add_argument("--enforce-6book-cutover", action="store_true")
-    ap.add_argument("--cutover", choices=("option1", "option2"), default=None)
+    ap.add_argument("--cutover", choices=("option1", "option2", "option3"), default=None)
     ap.add_argument("--account-mode", choices=("demo", "live"), default=os.environ.get("DERIV_ACCOUNT_MODE", "demo"))
     ap.add_argument("--book-ids", default=os.environ.get("DERIV_SOTA_BOOK_IDS", ""))
     ap.add_argument("--book-id", default="")
@@ -11644,10 +11887,12 @@ def main(argv: list[str] | None = None) -> int:
             ("--seal-5book-cohort-cutoff", args.seal_5book_cohort_cutoff),
             ("--seal-6book-cohort-cutoff", args.seal_6book_cohort_cutoff),
             ("--seal-option1-cohort-cutoff", args.seal_option1_cohort_cutoff),
+            ("--seal-option2-cohort-cutoff", args.seal_option2_cohort_cutoff),
             ("--record-5book-activation", args.record_5book_activation),
             ("--record-6book-activation", args.record_6book_activation),
             ("--record-option1-activation", args.record_option1_activation),
             ("--record-option2-activation", args.record_option2_activation),
+            ("--record-option3-activation", args.record_option3_activation),
             ("--clear-stale-legacy-lock", args.clear_stale_legacy_lock),
             ("--request-stop-latch", args.request_stop_latch),
         )
@@ -11656,9 +11901,9 @@ def main(argv: list[str] | None = None) -> int:
     if len(actions) > 1:
         raise ExecutorError(f"mutually exclusive actions specified: {actions}")
     if args.demo_ignore_payout_gate:
-        if not (args.run or args.record_option1_activation or args.record_option2_activation):
+        if not (args.run or args.record_option1_activation or args.record_option2_activation or args.record_option3_activation):
             raise ExecutorError(
-                "--demo-ignore-payout-gate is permitted only with --run, --record-option1-activation, or --record-option2-activation"
+                "--demo-ignore-payout-gate is permitted only with --run, --record-option1-activation, --record-option2-activation, or --record-option3-activation"
             )
         if str(args.account_mode).strip().lower() != "demo":
             raise ExecutorError(
@@ -11937,6 +12182,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(pub_out, indent=2, sort_keys=True))
         return 0
 
+    if args.seal_option2_cohort_cutoff:
+        if not all((args.cutoff_utc, args.reason, args.credential_isolation_receipt)):
+            raise ExecutorError("--seal-option2-cohort-cutoff requires --cutoff-utc, --reason, and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = seal_option2_cohort_cutoff(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            cutoff_utc=args.cutoff_utc,
+            reason=args.reason,
+            receipt_path=Path(args.credential_isolation_receipt),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("cutoff"), dict):
+            co = {k: v for k, v in pub_out["cutoff"].items() if k != "account_id"}
+            if "account_id" in pub_out["cutoff"]:
+                co["account_id_sha256"] = redact_account_id(str(pub_out["cutoff"]["account_id"]))
+            pub_out["cutoff"] = co
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
     if args.record_5book_activation:
         if not all((args.smoke_receipt, args.credential_isolation_receipt)):
             raise ExecutorError("--record-5book-activation requires --smoke-receipt and --credential-isolation-receipt")
@@ -12003,6 +12269,27 @@ def main(argv: list[str] | None = None) -> int:
             raise ExecutorError("--record-option2-activation requires --smoke-receipt and --credential-isolation-receipt")
         env = DerivEnv.from_env()
         out = record_option2_activation(
+            queue_db=q_db,
+            account_id=env.account_id,
+            account_mode=args.account_mode,
+            smoke_receipt_path=Path(args.smoke_receipt),
+            receipt_path=Path(args.credential_isolation_receipt),
+            demo_ignore_payout_gate=bool(args.demo_ignore_payout_gate),
+        )
+        pub_out = dict(out)
+        if isinstance(pub_out.get("activation"), dict):
+            ac = {k: v for k, v in pub_out["activation"].items() if k != "account_id"}
+            if "account_id" in pub_out["activation"]:
+                ac["account_id_sha256"] = redact_account_id(str(pub_out["activation"]["account_id"]))
+            pub_out["activation"] = ac
+        print(json.dumps(pub_out, indent=2, sort_keys=True))
+        return 0
+
+    if args.record_option3_activation:
+        if not all((args.smoke_receipt, args.credential_isolation_receipt)):
+            raise ExecutorError("--record-option3-activation requires --smoke-receipt and --credential-isolation-receipt")
+        env = DerivEnv.from_env()
+        out = record_option3_activation(
             queue_db=q_db,
             account_id=env.account_id,
             account_mode=args.account_mode,

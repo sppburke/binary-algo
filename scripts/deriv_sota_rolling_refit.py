@@ -52,7 +52,7 @@ from zoneinfo import ZoneInfo
 import deriv_dataset as dd
 from certify_sota_m60_roll14d import fit_rolling_window_ens5
 from certify_sota_stack05 import _clipped_logits, settle_with_intervals
-from deriv_sota_tick_stream import MAJORS
+from deriv_sota_tick_stream import MAJORS, MICRO1S_FEATURE_SET, build_micro1s_features_strict_left
 from sota_book_freeze import (
     atomic_write_file_bytes,
     extract_nystroem_ens_arrays,
@@ -91,6 +91,7 @@ MAX_ZERO_TICK_NONHOLIDAY_WEEKDAYS = 3
 MAX_CONFIRMED_GAP_WEEKDAYS = 4
 FRESHNESS_TAIL_CALENDAR_DAYS = 4
 NY_TZ = ZoneInfo("America/New_York")
+LONDON_TZ = ZoneInfo("Europe/London")
 LGB_ROLLING_PARAMS_BASE: dict[str, Any] = {
     "n_estimators": 250,
     "learning_rate": 0.03,
@@ -451,6 +452,16 @@ def _build_streaming_feature_frame_and_target_ticks(
     del b_tgt, closes_others, target_close_t
     X["decision_ts"] = dec
     X = X.astype({c: "float32" for c in X.columns if X[c].dtype == np.float64})
+    if policy.feature_set == "core_plus_micro1s" or any(c in MICRO1S_FEATURE_SET for c in policy.feature_cols):
+        X_m1, m1_cols = build_micro1s_features_strict_left(
+            dec,
+            ts_tgt,
+            px_tgt,
+            X["ret_1m"].to_numpy(dtype=np.float64),
+        )
+        for j, cname in enumerate(m1_cols):
+            X[cname] = X_m1[:, j]
+        del X_m1
     X = X.reset_index(names="bar_start_ts")
     missing = [c for c in policy.feature_cols if c not in X.columns]
     if missing:
@@ -468,7 +479,7 @@ def _build_decision_eligible_indices(
     cutoff_utc: int,
     session_mode: str = "ny",
 ) -> np.ndarray:
-    """Strictly decision-time Deriv NY session mask (08:00 or 12:30 for ny_pm <= NY < 16:50 - horizon_m, UTC < 21, <50% NaN)."""
+    """Strictly decision-time Deriv session mask (ny, ny_pm, or london_full; UTC < 21, NY rollover guard, <50% NaN)."""
     if session_mode not in VALID_SESSION_MODES:
         raise ValueError(f"unsupported session_mode: {session_mode!r}")
     ts = df_dev["decision_ts"].to_numpy(dtype=np.int64)
@@ -478,15 +489,24 @@ def _build_decision_eligible_indices(
     row_ok = np.mean(~np.isfinite(X), axis=1) < 0.50
     dt_utc = pd.to_datetime(ts, unit="s", utc=True)
     dt_ny = dt_utc.tz_convert(NY_TZ)
-    wd = dt_ny.dayofweek.to_numpy()
     ny_mod = dt_ny.hour.to_numpy() * 60 + dt_ny.minute.to_numpy()
-    ny_start_mod = (12 * 60 + 30) if session_mode == "ny_pm" else (8 * 60)
-    ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
-    in_ny = (wd < 5) & (ny_mod >= ny_start_mod) & (ny_mod < ny_end_mod)
     utc_ok = dt_utc.hour.to_numpy() < 21
+    if session_mode == "london_full":
+        dt_ln = dt_utc.tz_convert(LONDON_TZ)
+        ln_wd = dt_ln.dayofweek.to_numpy()
+        ln_mod = dt_ln.hour.to_numpy() * 60 + dt_ln.minute.to_numpy()
+        wd_utc = dt_utc.dayofweek.to_numpy()
+        rollover_cut = 16 * 60 + 50 - int(horizon_minutes)
+        rollover_ok = ~((ny_mod >= rollover_cut) & (ny_mod < 18 * 60))
+        in_session = (wd_utc < 5) & rollover_ok & (ln_wd < 5) & (ln_mod >= 8 * 60) & (ln_mod < 16 * 60 - int(horizon_minutes))
+    else:
+        wd = dt_ny.dayofweek.to_numpy()
+        ny_start_mod = (12 * 60 + 30) if session_mode == "ny_pm" else (8 * 60)
+        ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
+        in_session = (wd < 5) & (ny_mod >= ny_start_mod) & (ny_mod < ny_end_mod)
     horizon_s = int(horizon_minutes) * 60
     cutoff_ok = (ts + 1 + 29 + horizon_s + int(settle_tol_s)) < int(cutoff_utc)
-    return np.flatnonzero(row_ok & in_ny & utc_ok & cutoff_ok).astype(np.int64)
+    return np.flatnonzero(row_ok & in_session & utc_ok & cutoff_ok).astype(np.int64)
 
 
 def _fit_rolling_policy_window(
@@ -748,6 +768,7 @@ def _stage_immutable_vintage_dir(
         ("selection_mode", policy.selection_mode),
         ("session_mode", policy.session_mode),
         ("recency_half_life_days", policy.recency_half_life_days),
+        ("feature_set", policy.feature_set),
     ):
         if opt_k in policy.policy_dict:
             base_strat[opt_k] = opt_v
@@ -999,7 +1020,9 @@ def run_rolling_refit(
         cutoff_utc=sched_ep,
         session_mode=policy.session_mode,
     )
-    X_all = frame[fcols].to_numpy(dtype=np.float32)
+    X_all = frame[fcols].to_numpy(
+        dtype=(np.float64 if policy.feature_set == "core_plus_micro1s" else np.float32)
+    )
     del frame
     gc.collect()
 
@@ -1021,6 +1044,7 @@ def run_rolling_refit(
         and policy.sample_weighting == "uniform"
         and policy.session_mode == "ny"
         and policy.recency_half_life_days == 0.0
+        and policy.feature_set == "core"
     ):
         fit = fit_rolling_window_ens5(
             X_all,

@@ -1,5 +1,5 @@
 [Unit]
-Description=binary-algo Deriv SOTA offline causal rolling refitter (13 Demo policies: 7d & 14d cadences, zero network, zero credentials)
+Description=binary-algo Deriv SOTA offline causal rolling refitter (16 Demo policies: 7d & 14d cadences, zero network, zero credentials)
 After=local-fs.target
 
 [Service]
@@ -10,7 +10,7 @@ UnsetEnvironment=DERIV_PAT DERIV_ACCOUNT_ID DERIV_ALLOW_LIVE_REAL_MONEY PYTHONPA
 WorkingDirectory=%h/git/binary-algo
 # Strictly offline: reads local deriv_data/rolling_ticks_archive under shared .download.lock (exits 75 if download active),
 # commits atomically to transitions.jsonl + state.json under per-book .transition.flock. --if-due enforces each policy's 7d/14d UTC cadence.
-ExecStart=%h/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_rolling_refit.py --book-id USDJPY.sota_roll14d_m60_up.v1 --book-id AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1 --book-id USDJPY.sota_roll14d_m30_up.v1 --book-id AUDNZD.sota_roll14d_stack_m30_up.v1 --book-id USDJPY.sota_roll14d_w180d_absstack_m60_up.v1 --book-id AUDNZD.sota_roll14d_absret_m90_up.v1 --book-id AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1 --book-id AUDNZD.sota_roll14d_w180d_absret_m15_up.v1 --book-id AUDNZD.sota_roll7d_w120d_absret_m90_up.v1 --book-id USDJPY.sota_roll14d_w180d_absstack_m30_up.v1 --book-id USDJPY.sota_roll7d_w180d_stack_m90_up.v1 --book-id USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1 --book-id USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1 --archive-dir deriv_data/rolling_ticks_archive --vintage-root deriv_data/runtime/rolling_vintages --if-due
+ExecStart=%h/binary-algo-venv/bin/python -B -E -s scripts/deriv_sota_rolling_refit.py --book-id USDJPY.sota_roll14d_m60_up.v1 --book-id AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1 --book-id USDJPY.sota_roll14d_m30_up.v1 --book-id AUDNZD.sota_roll14d_stack_m30_up.v1 --book-id USDJPY.sota_roll14d_w180d_absstack_m60_up.v1 --book-id AUDNZD.sota_roll14d_absret_m90_up.v1 --book-id AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1 --book-id AUDNZD.sota_roll14d_w180d_absret_m15_up.v1 --book-id AUDNZD.sota_roll7d_w120d_absret_m90_up.v1 --book-id USDJPY.sota_roll14d_w180d_absstack_m30_up.v1 --book-id USDJPY.sota_roll7d_w180d_stack_m90_up.v1 --book-id USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1 --book-id USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1 --book-id AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1 --book-id AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1 --book-id AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1 --archive-dir deriv_data/rolling_ticks_archive --vintage-root deriv_data/runtime/rolling_vintages --if-due
 Nice=15
 MemoryHigh=1280M
 MemoryMax=1792M

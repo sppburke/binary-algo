@@ -79,6 +79,9 @@ POLICY_SPRT_H1_WR_BY_BOOK: dict[str, float] = {
     "USDJPY.sota_roll7d_w180d_stack_m90_up.v1": 0.625,
     "USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1": 0.625,
     "USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1": 0.625,
+    "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1": 0.625,
+    "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1": 0.625,
+    "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1": 0.625,
 }
 _VALID_BOOK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _REQUIRED_CONTRACT_COLS = frozenset({
@@ -202,6 +205,11 @@ DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS = DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS + 
 DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS = DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS + (
     "USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1",
     "USDJPY.sota_roll7d_w180d_rec60_absstack_m90_up.v1",
+)
+DEFAULT_PHASE1_OPTION3_PORTFOLIO_BOOKS = DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS + (
+    "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1",
+    "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+    "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1",
 )
 DEFAULT_MIN_PAYOUT_BY_HORIZON = {15: 1.76, 30: 1.78, 60: 1.78}
 _ALLOWED_LOG_EVENTS = frozenset({
@@ -522,6 +530,21 @@ def _validate_option1_cutoff_obj(
     return _validate_cohort_cutoff_obj(
         cut_obj,
         expected_schema="sota-option1-cohort-cutoff/v1",
+        expected_account_id=expected_account_id,
+        now_epoch=now_epoch,
+    )
+
+
+def _validate_option2_cutoff_obj(
+    cut_obj: Any,
+    *,
+    expected_account_id: str,
+    now_epoch: int | None = None,
+) -> tuple[int, str] | None:
+    """Strictly validate typed phase1_option2_cohort_cutoff (schema, account_id, reason, cutoff_utc, cutoff <= sealed_utc <= now)."""
+    return _validate_cohort_cutoff_obj(
+        cut_obj,
+        expected_schema="sota-option2-cohort-cutoff/v1",
         expected_account_id=expected_account_id,
         now_epoch=now_epoch,
     )
@@ -1521,11 +1544,11 @@ def _summarize_settled_queue_impl(
                 if isinstance(spj_any, dict) and type(spj_any.get("portfolio_mode")) is str
                 else None
             )
-            if sig_portfolio_mode in {"5book", "6book", "option1", "option2"} and exp_min_payout_ratio is not None:
+            if sig_portfolio_mode in {"5book", "6book", "option1", "option2", "option3"} and exp_min_payout_ratio is not None:
                 if Fraction(po_c, bp) < Fraction(str(exp_min_payout_ratio)):
                     _add_anom(cid, "payout_below_min_floor")
                     continue
-            if (exp_pair in {"AUDNZD", "AUDJPY"} or sig_portfolio_mode in {"5book", "6book", "option1", "option2"}) and v_start < sig_close_ep:
+            if (exp_pair in {"AUDNZD", "AUDJPY"} or sig_portfolio_mode in {"5book", "6book", "option1", "option2", "option3"}) and v_start < sig_close_ep:
                 _add_anom(cid, "venue_start_precedes_signal_close")
                 continue
 
@@ -2307,8 +2330,9 @@ def evaluate_portfolio_mvt(
     is_6book_canon_pre = tuple(safe_book_ids) == DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS
     is_option1_canon_pre = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS
     is_option2_canon_pre = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS
+    is_option3_canon_pre = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION3_PORTFOLIO_BOOKS
     use_hetero_h1_pre = bool(
-        (is_5book_canon_pre or is_6book_canon_pre or is_option1_canon_pre or is_option2_canon_pre)
+        (is_5book_canon_pre or is_6book_canon_pre or is_option1_canon_pre or is_option2_canon_pre or is_option3_canon_pre)
         and math.isclose(float(h1_wr), POLICY_SPRT_H1_WR, rel_tol=0.0, abs_tol=1e-12)
     )
     if use_hetero_h1_pre:
@@ -2413,6 +2437,7 @@ def evaluate_portfolio_mvt(
     is_6book_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS
     is_option1_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS
     is_option2_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS
+    is_option3_canon = tuple(safe_book_ids) == DEFAULT_PHASE1_OPTION3_PORTFOLIO_BOOKS
     eval_ep = int(eval_dt.timestamp()) if eval_dt is not None else None
     effective_eval_ep = eval_ep
     effective_eval_iso = eval_iso
@@ -2431,6 +2456,9 @@ def evaluate_portfolio_mvt(
     option1_cutoff_iso: str | None = None
     option2_pool_start_ep: int | None = None
     option2_pool_start_iso: str | None = None
+    option2_cutoff_iso: str | None = None
+    option3_pool_start_ep: int | None = None
+    option3_pool_start_iso: str | None = None
 
     if is_3book_canon and "phase1_3book_cohort_cutoff" in risk_state_keys:
         parsed_cut = _validate_3book_cutoff_obj(risk_state.get("phase1_3book_cohort_cutoff"), expected_account_id=acct_id)
@@ -2611,6 +2639,68 @@ def evaluate_portfolio_mvt(
             six_book_cutoff_iso = parsed_cut6[1]
             option2_pool_start_ep, option2_pool_start_iso = parsed_cut_opt1
             option1_cutoff_iso = option2_pool_start_iso
+        if "phase1_option2_cohort_cutoff" in risk_state_keys:
+            parsed_cut_opt2 = _validate_option2_cutoff_obj(risk_state.get("phase1_option2_cohort_cutoff"), expected_account_id=acct_id)
+            if parsed_cut_opt2 is None or (option2_pool_start_ep is not None and parsed_cut_opt2[0] < option2_pool_start_ep):
+                hard_blockers.append("invalid_option2_cohort_cutoff")
+            else:
+                cut_opt2_ep, option2_cutoff_iso = parsed_cut_opt2
+                if effective_eval_ep is not None:
+                    effective_eval_ep = min(effective_eval_ep, cut_opt2_ep)
+                    effective_eval_iso = datetime.fromtimestamp(effective_eval_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif is_option3_canon:
+        parsed_cut3 = (
+            _validate_3book_cutoff_obj(risk_state.get("phase1_3book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_3book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut4 = (
+            _validate_4book_cutoff_obj(risk_state.get("phase1_4book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_4book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut5 = (
+            _validate_5book_cutoff_obj(risk_state.get("phase1_5book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_5book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut6 = (
+            _validate_6book_cutoff_obj(risk_state.get("phase1_6book_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_6book_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut_opt1 = (
+            _validate_option1_cutoff_obj(risk_state.get("phase1_option1_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_option1_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        parsed_cut_opt2 = (
+            _validate_option2_cutoff_obj(risk_state.get("phase1_option2_cohort_cutoff"), expected_account_id=acct_id)
+            if "phase1_option2_cohort_cutoff" in risk_state_keys
+            else None
+        )
+        if (
+            parsed_cut3 is None
+            or parsed_cut4 is None
+            or parsed_cut5 is None
+            or parsed_cut6 is None
+            or parsed_cut_opt1 is None
+            or parsed_cut_opt2 is None
+            or parsed_cut4[0] < parsed_cut3[0]
+            or parsed_cut5[0] < parsed_cut4[0]
+            or parsed_cut6[0] < parsed_cut5[0]
+            or parsed_cut_opt1[0] < parsed_cut6[0]
+            or parsed_cut_opt2[0] < parsed_cut_opt1[0]
+        ):
+            hard_blockers.append("missing_or_invalid_option2_cohort_cutoff")
+        else:
+            three_book_cutoff_iso = parsed_cut3[1]
+            four_book_cutoff_iso = parsed_cut4[1]
+            five_book_cutoff_iso = parsed_cut5[1]
+            six_book_cutoff_iso = parsed_cut6[1]
+            option1_cutoff_iso = parsed_cut_opt1[1]
+            option3_pool_start_ep, option3_pool_start_iso = parsed_cut_opt2
+            option2_cutoff_iso = option3_pool_start_iso
 
     live_unresolved_total = unresolved_total
     if (
@@ -2619,6 +2709,7 @@ def evaluate_portfolio_mvt(
         or (is_5book_canon and five_book_cutoff_iso is not None)
         or (is_6book_canon and six_book_cutoff_iso is not None)
         or (is_option1_canon and option1_cutoff_iso is not None)
+        or (is_option2_canon and option2_cutoff_iso is not None)
     ) and effective_eval_ep is not None:
         cohort_unresolved_sigs = [
             s for s in snap["unresolved_sigs"]
@@ -2636,7 +2727,7 @@ def evaluate_portfolio_mvt(
         diagnostic_only_reasons.append("diagnostic_non_canonical_or_unchecked_db")
     if log_dir is not None and isinstance(log_summary, dict) and log_summary.get("log_dir_present") is True and not log_dir_canonical:
         diagnostic_only_reasons.append("diagnostic_non_canonical_log_dir")
-    if not (is_3book_canon or is_4book_canon or is_5book_canon or is_6book_canon or is_option1_canon or is_option2_canon):
+    if not (is_3book_canon or is_4book_canon or is_5book_canon or is_6book_canon or is_option1_canon or is_option2_canon or is_option3_canon):
         diagnostic_only_reasons.append("diagnostic_non_canonical_book_set")
     if (
         int(min_parity_fills) != MIN_PARITY_FILLS_FLOOR
@@ -2740,9 +2831,13 @@ def evaluate_portfolio_mvt(
             _snapshot=snap,
             _include_validated_rows=True,
             _min_contract_start_ep=(
-                option2_pool_start_ep
-                if is_option2_canon
-                else (option1_pool_start_ep if is_option1_canon else None)
+                option3_pool_start_ep
+                if is_option3_canon
+                else (
+                    option2_pool_start_ep
+                    if is_option2_canon
+                    else (option1_pool_start_ep if is_option1_canon else None)
+                )
             ),
         )
         b_stat = (g6_rep.get("by_book") or {}).get(bid) or {}
@@ -2808,6 +2903,13 @@ def evaluate_portfolio_mvt(
                     if int(row_rec["v_start"]) < option2_pool_start_ep:
                         continue
                     if row_rec.get("sig_portfolio_mode") != "option2":
+                        continue
+                elif is_option3_canon:
+                    if option3_pool_start_ep is None:
+                        continue
+                    if int(row_rec["v_start"]) < option3_pool_start_ep:
+                        continue
+                    if row_rec.get("sig_portfolio_mode") != "option3":
                         continue
                 cid = str(row_rec["contract_id"])
                 if cid in seen_cids:
@@ -2987,6 +3089,7 @@ def evaluate_portfolio_mvt(
                 or (is_6book_canon and len(per_book) == len(DEFAULT_PHASE1_6BOOK_PORTFOLIO_BOOKS))
                 or (is_option1_canon and len(per_book) == len(DEFAULT_PHASE1_OPTION1_PORTFOLIO_BOOKS))
                 or (is_option2_canon and len(per_book) == len(DEFAULT_PHASE1_OPTION2_PORTFOLIO_BOOKS))
+                or (is_option3_canon and len(per_book) == len(DEFAULT_PHASE1_OPTION3_PORTFOLIO_BOOKS))
             )
             and all(
                 (b.get("demo_rolling_g6_passed") is True if b.get("book_mode") == ROLLING_BOOK_MODE else b.get("g6_promotion_eligible") is True)
@@ -3029,14 +3132,18 @@ def evaluate_portfolio_mvt(
         verdict = "HALT_INVESTIGATE"
     elif diagnostic_only_reasons:
         verdict = "DIAGNOSTIC_ONLY_NOT_PORTFOLIO_READY"
-    elif is_4book_canon or is_5book_canon or is_6book_canon or is_option1_canon or is_option2_canon:
+    elif is_4book_canon or is_5book_canon or is_6book_canon or is_option1_canon or is_option2_canon or is_option3_canon:
         v_prefix = (
-            "DEMO_OPTION2"
-            if is_option2_canon
+            "DEMO_OPTION3"
+            if is_option3_canon
             else (
-                "DEMO_OPTION1"
-                if is_option1_canon
-                else ("DEMO_6BOOK" if is_6book_canon else ("DEMO_5BOOK" if is_5book_canon else "DEMO_4BOOK"))
+                "DEMO_OPTION2"
+                if is_option2_canon
+                else (
+                    "DEMO_OPTION1"
+                    if is_option1_canon
+                    else ("DEMO_6BOOK" if is_6book_canon else ("DEMO_5BOOK" if is_5book_canon else "DEMO_4BOOK"))
+                )
             )
         )
         if pillar1_passed and pillar2_passed and sprt_ev["status"] == "ACCEPT_H1" and all_books_demo_g6 and ev_pos:
@@ -3083,29 +3190,37 @@ def evaluate_portfolio_mvt(
     # Strict G6 promotion & MVT verdict checks remain completely fail-closed above!
     unfiltered_by_book: dict[str, dict[str, Any]] = {}
     uf_pool_start: int | None = (
-        option2_pool_start_ep
-        if is_option2_canon
+        option3_pool_start_ep
+        if is_option3_canon
         else (
-            option1_pool_start_ep
-            if is_option1_canon
+            option2_pool_start_ep
+            if is_option2_canon
             else (
-                six_book_pool_start_ep
-                if is_6book_canon
+                option1_pool_start_ep
+                if is_option1_canon
                 else (
-                    five_book_pool_start_ep
-                    if is_5book_canon
-                    else (four_book_pool_start_ep if is_4book_canon else None)
+                    six_book_pool_start_ep
+                    if is_6book_canon
+                    else (
+                        five_book_pool_start_ep
+                        if is_5book_canon
+                        else (four_book_pool_start_ep if is_4book_canon else None)
+                    )
                 )
             )
         )
     )
     uf_want_mode: str | None = (
-        "option2"
-        if is_option2_canon
+        "option3"
+        if is_option3_canon
         else (
-            "option1"
-            if is_option1_canon
-            else ("6book" if is_6book_canon else ("5book" if is_5book_canon else ("4book" if is_4book_canon else None)))
+            "option2"
+            if is_option2_canon
+            else (
+                "option1"
+                if is_option1_canon
+                else ("6book" if is_6book_canon else ("5book" if is_5book_canon else ("4book" if is_4book_canon else None)))
+            )
         )
     )
     uf_tot_n = 0
@@ -3220,6 +3335,10 @@ def evaluate_portfolio_mvt(
         out_mvt["option1_cohort_cutoff_utc"] = option1_cutoff_iso
     if option2_pool_start_iso is not None:
         out_mvt["option2_cohort_start_utc"] = option2_pool_start_iso
+    if option2_cutoff_iso is not None:
+        out_mvt["option2_cohort_cutoff_utc"] = option2_cutoff_iso
+    if option3_pool_start_iso is not None:
+        out_mvt["option3_cohort_start_utc"] = option3_pool_start_iso
     return out_mvt
 
 

@@ -71,6 +71,7 @@ from sota_book_runtime import (
     SotaBookError,
     compute_sota_content_id_from_buffers,
 )
+from deriv_sota_tick_stream import MICRO1S_FEATURE_COLS
 from sota_rolling_runtime import (
     DEMO_ROLLING_LIFECYCLE,
     ROLLING_BOOK_MODE,
@@ -83,6 +84,7 @@ DEFAULT_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/untested_high
 OPTION_A_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_a_20261206/certs")
 OPTION_B_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_b_20261206/certs")
 PHASE1_P4T_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/p4t_phase1_20261208/certs")
+PHASE2A_P4T_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/p4t_phase2a_20261209/certs")
 NY_TZ = ZoneInfo("America/New_York")
 PROGRAM_HURDLE_WR = 0.541
 DEV_REF_PAYOUT = 1.82
@@ -93,6 +95,7 @@ PROTOCOL_AMENDMENT_17 = "Owner Decision 17 (2026-12-05)"
 PROTOCOL_AMENDMENT_18 = "Owner Decision 18 (2026-12-06)"
 PROTOCOL_AMENDMENT_19 = "Owner Decision 19 (2026-12-06)"
 PROTOCOL_AMENDMENT_20 = "Owner Decision 20 (2026-12-08)"
+PROTOCOL_AMENDMENT_21 = "Owner Decision 21 (2026-12-09)"
 
 LGB_PARAMS_BASE: dict[str, Any] = {
     "n_estimators": 250,
@@ -363,6 +366,75 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "sha256": "6ed0705d7879ec10db2eabc32ddb65605ccb678d9320009e1ac700b6b91ddebc",
     },
     {
+        "role": "rolling",
+        "book_id": "AUDJPY.sota_roll14d_w180d_lf_m1s_ens5_m30_up.v1",
+        "pair": "AUDJPY",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core70_micro1s",
+        "policy_feature_set": "core_plus_micro1s",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "platt_ev",
+        "session_mode": "london_full",
+        "recency_half_life_days": 0.0,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_21,
+        "archive_dir": PHASE2A_P4T_ARCHIVE_CERTS_DIR,
+        "archive_file": "left_audjpy_lf_m30_c14d.json",
+        "dest_rel": "results/json/deriv_5gate_AUDJPY_sota_roll14d_w180d_lf_m1s_ens5_m30_up_v1_result.json",
+        "sha256": "3b18401ebc63d80fbf30f86664afd99d94f4f725335240fd56a2e7c7faada34b",
+    },
+    {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 45,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70_micro1s",
+        "policy_feature_set": "core_plus_micro1s",
+        "train_days": 180,
+        "cadence_days": 14,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "london_full",
+        "recency_half_life_days": 60.0,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_21,
+        "archive_dir": PHASE2A_P4T_ARCHIVE_CERTS_DIR,
+        "archive_file": "left_audnzd_lf_m45_c14d.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up_v1_result.json",
+        "sha256": "e575157646c42f03d7902835d3d5391dde497915b8a44bf1f2ac81929f6df355",
+    },
+    {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70_micro1s",
+        "policy_feature_set": "core_plus_micro1s",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "ny",
+        "recency_half_life_days": 0.0,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_21,
+        "archive_dir": PHASE2A_P4T_ARCHIVE_CERTS_DIR,
+        "archive_file": "left_audnzd_ny_m30_c7d_w120d.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_ny_m1s_stack_m30_up_v1_result.json",
+        "sha256": "7766d82fed488512ef639332374b0a57cd30ab89bbfda908680fe89cc80074e2",
+    },
+    {
         "role": "reserve",
         "book_id": "USDJPY.sota_roll14d_stack_m45_up.v1",
         "pair": "USDJPY",
@@ -503,6 +575,52 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll14d_w180d_rec60_stack_m45_raw_up_v1_result.json",
         "sha256": "f0c25b3b41b9b5632e75bd072dbc8c2fa7730469c964a7abfa93007f06e2f0f1",
     },
+    {
+        "role": "reserve",
+        "book_id": "AUDJPY.sota_roll7d_w180d_lf_m1s_ens5_m30_up.v1",
+        "pair": "AUDJPY",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-ens",
+        "feature_set": "core70_micro1s",
+        "policy_feature_set": "core_plus_micro1s",
+        "train_days": 180,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "platt_ev",
+        "session_mode": "london_full",
+        "recency_half_life_days": 0.0,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_21,
+        "archive_dir": PHASE2A_P4T_ARCHIVE_CERTS_DIR,
+        "archive_file": "left_audjpy_lf_m30_c7d.json",
+        "dest_rel": "results/json/deriv_5gate_AUDJPY_sota_roll7d_w180d_lf_m1s_ens5_m30_up_v1_result.json",
+        "sha256": "d199c4e269c1324f6b1e2cd13774634a02186cbff76c79a633b7787e3e02ab04",
+    },
+    {
+        "role": "reserve",
+        "book_id": "AUDNZD.sota_roll7d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 45,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70_micro1s",
+        "policy_feature_set": "core_plus_micro1s",
+        "train_days": 180,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "london_full",
+        "recency_half_life_days": 60.0,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_21,
+        "archive_dir": PHASE2A_P4T_ARCHIVE_CERTS_DIR,
+        "archive_file": "left_audnzd_lf_m45_c7d.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w180d_lf_m1s_rec60_stack_m45_up_v1_result.json",
+        "sha256": "9d8b2296bfe3b0b98fa5daf6818f39afb02f8d96c24f9513fec24b95b95f7ec7",
+    },
 )
 
 
@@ -641,6 +759,7 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     cadence_days = int(spec.get("cadence_days", 14))
     session_mode = str(spec.get("session_mode", "ny"))
     rec_hl = float(spec.get("recency_half_life_days", 0.0))
+    want_fset = spec.get("policy_feature_set")
     if cadence_days not in (7, 14):
         raise SotaBookError(f"{bid}: unsupported rolling cadence_days={cadence_days}")
     if (
@@ -651,6 +770,7 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
         or dossier.get("qmode") != spec["threshold_mode"]
         or dossier.get("selection_mode") != spec["selection_mode"]
         or str(dossier.get("session", "ny")) != session_mode
+        or (want_fset is not None and str(dossier.get("feature_set", "")) != str(want_fset))
         or not math.isclose(float(dossier.get("recency_hl_days", 0.0)), rec_hl, abs_tol=1e-12)
         or int(dossier.get("train_days", -1)) != int(spec["train_days"])
         or int(dossier.get("cadence_days", 14)) != cadence_days
@@ -1078,6 +1198,8 @@ def _publish_rolling_policy_bundle(
         pol_obj["session_mode"] = str(spec["session_mode"])
     if "recency_half_life_days" in spec:
         pol_obj["recency_half_life_days"] = float(spec["recency_half_life_days"])
+    if "policy_feature_set" in spec:
+        pol_obj["feature_set"] = str(spec["policy_feature_set"])
     pol_fname = f"{bid}_policy.json"
     pol_bytes = serialize_sota_strategy_bytes(pol_obj)
     pol_sha = hashlib.sha256(pol_bytes).hexdigest()
@@ -1310,7 +1432,8 @@ def build_all(
             ent = by_id_existing[bid]
         else:
             v = verified[bid]
-            fcols_use = core66_cols if spec["feature_set"] == "core66" else core70_cols
+            base_cols = core66_cols if str(spec["feature_set"]).startswith("core66") else core70_cols
+            fcols_use = base_cols + (list(MICRO1S_FEATURE_COLS) if str(spec["feature_set"]).endswith("_micro1s") else [])
             ent = _publish_rolling_policy_bundle(
                 spec,
                 dossier_path=v["path"],
@@ -1324,7 +1447,7 @@ def build_all(
 
     updated_r_idx = {
         "schema": SOTA_ROLLING_INDEX_SCHEMA,
-        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18} + {PROTOCOL_AMENDMENT_19} + {PROTOCOL_AMENDMENT_20}",
+        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18} + {PROTOCOL_AMENDMENT_19} + {PROTOCOL_AMENDMENT_20} + {PROTOCOL_AMENDMENT_21}",
         "books": new_rolling_entries,
     }
     atomic_write_file_bytes(r_idx_path, serialize_sota_strategy_bytes(updated_r_idx), mode=0o644, sync_parent=True)

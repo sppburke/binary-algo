@@ -38,6 +38,137 @@ DEFAULT_RING_SECONDS = 345_600  # 96h of 1s ticks (~2.8 MB/pair) spans 48h FX we
 DEFAULT_WARMUP_MIN_BARS = 1_600
 DEFAULT_SOTA_TICK_STORE = Path("deriv_data/sota_ticks_1s")
 
+MICRO1S_FEATURE_COLS: tuple[str, ...] = (
+    "m1s_imb_1m",
+    "m1s_imb_5m",
+    "m1s_imb_15m",
+    "m1s_imb_60m",
+    "m1s_hawkes_diff_30s",
+    "m1s_hawkes_ratio_30s",
+    "m1s_hawkes_diff_3m",
+    "m1s_hawkes_ratio_3m",
+    "m1s_hawkes_diff_15m",
+    "m1s_hawkes_ratio_15m",
+    "m1s_tickclock_sgn_30",
+    "m1s_tickclock_sgn_120",
+    "m1s_tickclock_sgn_600",
+    "m1s_act_ratio_5_60",
+    "m1s_chg_density_15m",
+    "m1s_levy_area_15m",
+    "m1s_levy_area_60m",
+    "m1s_imb_accel_5_60",
+)
+MICRO1S_FEATURE_SET: frozenset[str] = frozenset(MICRO1S_FEATURE_COLS)
+
+
+def build_micro1s_features_strict_left(
+    target_ts: np.ndarray,
+    tick_ts: np.ndarray,
+    tick_px: np.ndarray,
+    ref_ret_1m: np.ndarray,
+) -> tuple[np.ndarray, list[str]]:
+    """Build strictly pre-close (tick_ts < target_ts, side='left') 1-second microstructure features.
+
+    Bit-exact shared implementation used by both live scoring (deriv_sota_tick_stream.py) and
+    offline rolling refits (deriv_sota_rolling_refit.py), matching DEV 5-gate strict-left
+    certification (Owner Decision 21 / Phase 2A).
+    """
+    tgt = np.asarray(target_ts, dtype=np.int64)
+    ts = np.asarray(tick_ts, dtype=np.int64)
+    px = np.asarray(tick_px, dtype=np.float64)
+    ret1 = np.asarray(ref_ret_1m, dtype=np.float64)
+    n_t = len(ts)
+    n_b = len(tgt)
+    if n_b == 0:
+        return np.empty((0, len(MICRO1S_FEATURE_COLS)), dtype=np.float64), list(MICRO1S_FEATURE_COLS)
+    up_b = np.zeros(n_t, dtype=np.bool_)
+    dn_b = np.zeros(n_t, dtype=np.bool_)
+    if n_t >= 2:
+        up_b[1:] = px[1:] > px[:-1]
+        dn_b[1:] = px[1:] < px[:-1]
+    dec_tick = (ts // 60) * 60 + 60
+    if n_b == 1 or bool(np.all(tgt[1:] > tgt[:-1])):
+        uniq_tgt = tgt
+        inv_tgt = None
+    else:
+        uniq_tgt, inv_tgt = np.unique(tgt, return_inverse=True)
+    n_u = len(uniq_tgt)
+    idx = np.searchsorted(uniq_tgt, dec_tick)
+    in_rng = idx < n_u
+    valid = np.zeros(n_t, dtype=np.bool_)
+    if np.any(in_rng):
+        valid[in_rng] = uniq_tgt[idx[in_rng]] == dec_tick[in_rng]
+    cnt_u = np.bincount(idx[valid], minlength=n_u).astype(np.float64)
+    up_u = np.bincount(idx[valid & up_b], minlength=n_u).astype(np.float64)
+    dn_u = np.bincount(idx[valid & dn_b], minlength=n_u).astype(np.float64)
+    del dec_tick, idx, in_rng, valid
+    if inv_tgt is None:
+        up_m, dn_m, cnt_m = up_u, dn_u, cnt_u
+    else:
+        up_m, dn_m, cnt_m = up_u[inv_tgt], dn_u[inv_tgt], cnt_u[inv_tgt]
+    sgn_m = up_m - dn_m
+    chg_m = up_m + dn_m
+
+    feats: list[np.ndarray] = []
+    names: list[str] = []
+    s_sgn, s_chg, s_cnt = pd.Series(sgn_m), pd.Series(chg_m), pd.Series(cnt_m)
+    for w in (1, 5, 15, 60):
+        feats.append(
+            s_sgn.rolling(w, min_periods=1).sum().to_numpy()
+            / (s_chg.rolling(w, min_periods=1).sum().to_numpy() + 1e-6)
+        )
+        names.append(f"m1s_imb_{w}m")
+    s_up, s_dn = pd.Series(up_m), pd.Series(dn_m)
+    for hl_min, tag in ((0.5, "30s"), (3.0, "3m"), (15.0, "15m")):
+        lu = s_up.ewm(halflife=hl_min, adjust=False).mean().to_numpy()
+        ld = s_dn.ewm(halflife=hl_min, adjust=False).mean().to_numpy()
+        feats.append(lu - ld)
+        names.append(f"m1s_hawkes_diff_{tag}")
+        feats.append((lu - ld) / (lu + ld + 1e-6))
+        names.append(f"m1s_hawkes_ratio_{tag}")
+
+    # Strictly tick_ts < target_ts (side='left') so minute-boundary ticks never leak.
+    nz_idx = np.flatnonzero(up_b | dn_b)
+    nz_ts = ts[nz_idx]
+    nz_sgn = up_b[nz_idx].astype(np.int8) - dn_b[nz_idx].astype(np.int8)
+    del up_b, dn_b, nz_idx
+    nz_cs = np.cumsum(nz_sgn, dtype=np.float64)
+    del nz_sgn
+    pos = np.searchsorted(nz_ts, tgt, side="left") - 1
+    for k_ticks in (30, 120, 600):
+        val = np.zeros(len(tgt), dtype=np.float64)
+        ok_p = pos >= k_ticks
+        if np.any(ok_p):
+            p_ok = pos[ok_p]
+            val[ok_p] = (nz_cs[p_ok] - nz_cs[p_ok - k_ticks]) / float(k_ticks)
+        feats.append(val)
+        names.append(f"m1s_tickclock_sgn_{k_ticks}")
+
+    act5 = s_cnt.rolling(5, min_periods=1).mean().to_numpy()
+    act60 = s_cnt.rolling(60, min_periods=1).mean().to_numpy() + 1e-6
+    feats.append(act5 / act60)
+    names.append("m1s_act_ratio_5_60")
+    feats.append(
+        s_chg.rolling(15, min_periods=1).sum().to_numpy()
+        / (s_cnt.rolling(15, min_periods=1).sum().to_numpy() + 1e-6)
+    )
+    names.append("m1s_chg_density_15m")
+
+    x_inc = sgn_m / (chg_m + 1.0)
+    y_inc = np.where(np.isfinite(ret1), ret1, 0.0)
+    x_lag = np.roll(x_inc, 1)
+    x_lag[0] = 0.0
+    y_lag = np.roll(y_inc, 1)
+    y_lag[0] = 0.0
+    levy_inc = pd.Series(x_lag * y_inc - y_lag * x_inc)
+    for w in (15, 60):
+        feats.append(levy_inc.rolling(w, min_periods=1).sum().to_numpy())
+        names.append(f"m1s_levy_area_{w}m")
+
+    feats.append(feats[1] - feats[3])
+    names.append("m1s_imb_accel_5_60")
+    return np.column_stack(feats), names
+
 
 class SotaFeatureError(RuntimeError):
     pass
@@ -59,6 +190,7 @@ def build_sota_feature_frame_from_ticks(
     ticks_by_pair: dict[str, tuple[np.ndarray, np.ndarray]],
     *,
     feature_cols: list[str] | None = None,
+    include_micro1s: bool = False,
 ) -> pd.DataFrame:
     """Pure, deterministic feature builder calling deriv_dataset.{minute_bars,own_features,cross_features}."""
     target = target_pair.upper()
@@ -87,6 +219,20 @@ def build_sota_feature_frame_from_ticks(
     X = X.join(dd.cross_features(target_close_t, others).set_index(b_tgt.index))
     X["decision_ts"] = dec
     X = X.astype({c: "float32" for c in X.columns if X[c].dtype == np.float64})
+    need_micro1s = bool(include_micro1s) or bool(
+        feature_cols is not None and any(c in MICRO1S_FEATURE_SET for c in feature_cols)
+    )
+    if need_micro1s:
+        ts_t, px_t = ticks_by_pair[target]
+        X_m1, m1_cols = build_micro1s_features_strict_left(
+            dec,
+            np.asarray(ts_t, dtype=np.int64),
+            np.asarray(px_t, dtype=np.float64),
+            X["ret_1m"].to_numpy(dtype=np.float64),
+        )
+        for j, cname in enumerate(m1_cols):
+            X[cname] = X_m1[:, j]
+        del X_m1
     X = X.reset_index(names="bar_start_ts")
     if feature_cols is not None:
         absent = [c for c in feature_cols if c not in X.columns]
