@@ -6137,8 +6137,11 @@ def check_risk_and_exposure(
     venue_time_epoch: int | None = None,
     ignore_portfolio_limits: bool = False,
     enforce_book_nonoverlap: bool = False,
+    book_max_open: int = 1,
 ) -> str | None:
     """Return rejection reason if latch, unresolved buy, cooldown, currency-leg cap, or unbounded-int risk cap trips."""
+    if isinstance(book_max_open, bool) or not isinstance(book_max_open, int) or book_max_open < 1:
+        raise ValueError(f"book_max_open must be an integer >= 1, got {book_max_open!r}")
     now = (now_utc or utc_now()).astimezone(timezone.utc)
     if is_safety_latch_set(conn) is not None:
         return "phase1_safety_latch_active"
@@ -6158,49 +6161,95 @@ def check_risk_and_exposure(
     if ignore_portfolio_limits and not enforce_book_nonoverlap:
         return None
 
+    effective_book_max_open = int(book_max_open) if (ignore_portfolio_limits and enforce_book_nonoverlap) else 1
+    stagger_gap_s = max(60, (int(horizon_minutes) * 60) // effective_book_max_open)
+
     open_rows = conn.execute(
         "SELECT book_id, pair, horizon_minutes, side, opened_utc FROM sota_contracts WHERE status = 'open'"
     ).fetchall()
     if not ignore_portfolio_limits and cfg.max_open_contracts > 0 and len(open_rows) >= cfg.max_open_contracts:
         return "max_open_contracts_reached"
-    if any(str(r["book_id"]) == book_id for r in open_rows):
+    same_book_open = sum(1 for r in open_rows if str(r["book_id"]) == book_id)
+    if same_book_open >= effective_book_max_open:
         return "same_book_open_contract_active"
 
-    # Direct same-generation venue-time cooldown (spec §3.4: venue_epoch > venue_end_epoch) + bar-close nonoverlap
+    # Direct same-generation venue-time cooldown (spec §3.4: venue_epoch > venue_end_epoch when max_open==1,
+    # or >= stagger_gap_s after latest venue_start_epoch when Demo staggered max_open > 1) + bar-close spacing
     con_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sota_contracts)").fetchall()}
     if venue_time_epoch is not None and "venue_end_epoch" in con_cols:
-        if "venue_start_epoch" in con_cols and "horizon_minutes" in con_cols:
-            active_ve = conn.execute(
-                """
-                SELECT MAX(
-                    COALESCE(
-                        venue_end_epoch,
-                        CASE
-                            WHEN venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0
-                            THEN venue_start_epoch + horizon_minutes * 60
-                        END
-                    )
-                ) FROM sota_contracts
-                WHERE book_id = ?
-                  AND (
-                      venue_end_epoch IS NOT NULL
-                      OR (venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0)
-                  )
-                """,
-                (book_id,),
-            ).fetchone()[0]
+        if effective_book_max_open == 1:
+            if "venue_start_epoch" in con_cols and "horizon_minutes" in con_cols:
+                active_ve = conn.execute(
+                    """
+                    SELECT MAX(
+                        COALESCE(
+                            venue_end_epoch,
+                            CASE
+                                WHEN venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0
+                                THEN venue_start_epoch + horizon_minutes * 60
+                            END
+                        )
+                    ) FROM sota_contracts
+                    WHERE book_id = ?
+                      AND (
+                          venue_end_epoch IS NOT NULL
+                          OR (venue_start_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0)
+                      )
+                    """,
+                    (book_id,),
+                ).fetchone()[0]
+            else:
+                active_ve = conn.execute(
+                    """
+                    SELECT MAX(venue_end_epoch) FROM sota_contracts
+                    WHERE book_id = ? AND venue_end_epoch IS NOT NULL
+                    """,
+                    (book_id,),
+                ).fetchone()[0]
+            if active_ve is not None and int(venue_time_epoch) <= int(active_ve):
+                return "venue_clock_cooldown_active"
         else:
-            active_ve = conn.execute(
-                """
-                SELECT MAX(venue_end_epoch) FROM sota_contracts
-                WHERE book_id = ? AND venue_end_epoch IS NOT NULL
-                """,
-                (book_id,),
-            ).fetchone()[0]
-        if active_ve is not None and int(venue_time_epoch) <= int(active_ve):
-            return "venue_clock_cooldown_active"
+            if "venue_start_epoch" in con_cols and "horizon_minutes" in con_cols:
+                if same_book_open > 0:
+                    unanchored_open = conn.execute(
+                        """
+                        SELECT 1 FROM sota_contracts
+                        WHERE book_id = ? AND status = 'open'
+                          AND venue_start_epoch IS NULL
+                          AND (venue_end_epoch IS NULL OR horizon_minutes IS NULL OR horizon_minutes <= 0)
+                        LIMIT 1
+                        """,
+                        (book_id,),
+                    ).fetchone()
+                    if unanchored_open is not None:
+                        return "venue_clock_cooldown_active"
+                latest_vs = conn.execute(
+                    """
+                    SELECT MAX(
+                        COALESCE(
+                            venue_start_epoch,
+                            CASE
+                                WHEN venue_end_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0
+                                THEN venue_end_epoch - horizon_minutes * 60
+                            END
+                        )
+                    ) FROM sota_contracts
+                    WHERE book_id = ?
+                      AND (
+                          venue_start_epoch IS NOT NULL
+                          OR (venue_end_epoch IS NOT NULL AND horizon_minutes IS NOT NULL AND horizon_minutes > 0)
+                      )
+                    """,
+                    (book_id,),
+                ).fetchone()[0]
+                if latest_vs is not None and int(venue_time_epoch) < int(latest_vs) + stagger_gap_s:
+                    return "venue_clock_cooldown_active"
 
-    min_gap = max(int(horizon_minutes) * 60, int(cfg.same_book_min_gap_seconds))
+    min_gap = (
+        max(int(horizon_minutes) * 60, int(cfg.same_book_min_gap_seconds))
+        if effective_book_max_open == 1
+        else stagger_gap_s
+    )
     if min_gap > 0:
         ref_dt = _parse_iso_utc(signal_close_utc) or now
         recent_rows = conn.execute(
@@ -6351,6 +6400,7 @@ class SotaTradeExecutor:
         demo_ignore_payout_gate: bool = False,
         demo_ignore_risk_limits: bool = False,
         demo_enforce_book_nonoverlap: bool = False,
+        demo_max_open_per_book: int = 1,
         max_signal_age_s: float = 45.0,
         max_buy_dispatch_delay_s: float = 4.0,
         env: DerivEnv | None = None,
@@ -6376,6 +6426,22 @@ class SotaTradeExecutor:
                 )
             if not self.demo_ignore_risk_limits:
                 raise ExecutorError("demo_enforce_book_nonoverlap requires demo_ignore_risk_limits")
+        if (
+            isinstance(demo_max_open_per_book, bool)
+            or not isinstance(demo_max_open_per_book, int)
+            or demo_max_open_per_book < 1
+        ):
+            raise ExecutorError(f"demo_max_open_per_book must be an integer >= 1, got {demo_max_open_per_book!r}")
+        self.demo_max_open_per_book = int(demo_max_open_per_book)
+        if self.demo_max_open_per_book > 1:
+            if self.account_mode != "demo":
+                raise ExecutorError(
+                    f"demo_max_open_per_book > 1 is strictly forbidden outside account_mode='demo', got {self.account_mode!r}"
+                )
+            if not (self.demo_ignore_risk_limits and self.demo_enforce_book_nonoverlap):
+                raise ExecutorError(
+                    "demo_max_open_per_book > 1 requires demo_ignore_risk_limits and demo_enforce_book_nonoverlap"
+                )
         self.portfolio_cohort_mode = str(portfolio_cohort_mode)
         self.stake_usd = float(stake_usd)
         self.db_path = Path(db_path)
@@ -6797,6 +6863,7 @@ class SotaTradeExecutor:
             venue_time_epoch=self.last_venue_time_epoch,
             ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
             enforce_book_nonoverlap=(self.demo_enforce_book_nonoverlap and self.account_mode == "demo"),
+            book_max_open=(self.demo_max_open_per_book if (self.demo_enforce_book_nonoverlap and self.account_mode == "demo") else 1),
         )
         if risk_reason is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -7123,6 +7190,7 @@ class SotaTradeExecutor:
             venue_time_epoch=self.last_venue_time_epoch,
             ignore_portfolio_limits=(self.demo_ignore_risk_limits and self.account_mode == "demo"),
             enforce_book_nonoverlap=(self.demo_enforce_book_nonoverlap and self.account_mode == "demo"),
+            book_max_open=(self.demo_max_open_per_book if (self.demo_enforce_book_nonoverlap and self.account_mode == "demo") else 1),
         )
         if post_quote_risk is not None:
             st_r = self._reject_status_for(conn, "buy_blocked_risk")
@@ -8125,6 +8193,19 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
             )
         if not getattr(args, "demo_ignore_risk_limits", False):
             raise ExecutorError("--demo-enforce-book-nonoverlap requires --demo-ignore-risk-limits")
+    raw_demo_book_max = getattr(args, "demo_max_open_per_book", None)
+    if raw_demo_book_max is not None:
+        if isinstance(raw_demo_book_max, bool) or not isinstance(raw_demo_book_max, int) or raw_demo_book_max < 1:
+            raise ExecutorError(f"--demo-max-open-per-book must be an integer >= 1, got {raw_demo_book_max!r}")
+        if str(getattr(args, "account_mode", "")).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-max-open-per-book is strictly forbidden outside account_mode='demo', got {getattr(args, 'account_mode', None)!r}"
+            )
+        if not (getattr(args, "demo_ignore_risk_limits", False) and getattr(args, "demo_enforce_book_nonoverlap", False)):
+            raise ExecutorError(
+                "--demo-max-open-per-book requires --demo-ignore-risk-limits and --demo-enforce-book-nonoverlap"
+            )
+    demo_max_open_per_book = 1 if raw_demo_book_max is None else int(raw_demo_book_max)
     env = DerivEnv.from_env()
     if getattr(args, "fixture_home", None) or getattr(args, "fixture_repo_root", None):
         raise ExecutorError("--fixture-home/--fixture-repo-root are forbidden on deriv_sota_executor.py")
@@ -8252,6 +8333,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                 demo_ignore_payout_gate=bool(getattr(args, "demo_ignore_payout_gate", False)),
                 demo_ignore_risk_limits=bool(getattr(args, "demo_ignore_risk_limits", False)),
                 demo_enforce_book_nonoverlap=bool(getattr(args, "demo_enforce_book_nonoverlap", False)),
+                demo_max_open_per_book=demo_max_open_per_book,
                 max_buy_dispatch_delay_s=cfg.max_buy_dispatch_delay_s,
                 env=env,
                 rolling_handles=rolling_handles,
@@ -11402,7 +11484,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                                     else {}
                                                 ),
                                                 **(
-                                                    {"demo_book_nonoverlap_enforced": True}
+                                                    {
+                                                        "demo_book_nonoverlap_enforced": True,
+                                                        "demo_max_open_per_book": executor.demo_max_open_per_book,
+                                                    }
                                                     if executor.demo_enforce_book_nonoverlap
                                                     else {}
                                                 ),
@@ -11520,6 +11605,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--demo-ignore-payout-gate", action="store_true")
     ap.add_argument("--demo-ignore-risk-limits", action="store_true")
     ap.add_argument("--demo-enforce-book-nonoverlap", action="store_true")
+    ap.add_argument("--demo-max-open-per-book", type=int, default=None)
     ap.add_argument("--queue-db", default=os.environ.get("DERIV_SOTA_QUEUE_DB", ""))
     ap.add_argument("--rolling-vintage-dir", default=os.environ.get("DERIV_SOTA_ROLLING_VINTAGE_DIR", str(DEFAULT_ROLLING_VINTAGE_DIR_REL)))
     ap.add_argument("--tick-store-dir", default=os.environ.get("DERIV_SOTA_TICK_STORE_DIR", str(DEFAULT_SOTA_TICK_STORE)))
@@ -11591,6 +11677,17 @@ def main(argv: list[str] | None = None) -> int:
         if str(args.account_mode).strip().lower() != "demo":
             raise ExecutorError(
                 f"--demo-enforce-book-nonoverlap is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
+            )
+    if args.demo_max_open_per_book is not None:
+        if args.demo_max_open_per_book < 1:
+            raise ExecutorError(f"--demo-max-open-per-book must be >= 1, got {args.demo_max_open_per_book!r}")
+        if not args.run or not args.demo_ignore_risk_limits or not args.demo_enforce_book_nonoverlap:
+            raise ExecutorError(
+                "--demo-max-open-per-book is permitted only with --run, --demo-ignore-risk-limits, and --demo-enforce-book-nonoverlap"
+            )
+        if str(args.account_mode).strip().lower() != "demo":
+            raise ExecutorError(
+                f"--demo-max-open-per-book is strictly forbidden outside --account-mode demo, got {args.account_mode!r}"
             )
     if len(actions) == 0:
         build_parser().print_help()
