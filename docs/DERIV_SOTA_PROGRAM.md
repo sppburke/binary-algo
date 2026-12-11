@@ -1363,6 +1363,24 @@ keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack)
   to before 15:20 New York (UTC < 21:00), and retains the Demo-only payout/risk bypass with at most 2 staggered
   open trades per book. The Option 1/2/3 profiles, books, and 16-policy rolling-refit service remain unchanged.
 
+- **23. Option 3A live-vs-backtest parity fix & return to 1 non-overlapping trade per book — Option B (2026-12-11):**
+  An empirical live-vs-backtest parity audit across all 14 active Option 3A strategies (`2026-12-07..2026-12-11`,
+  `810,906` overlapping ticks, `12,771` bars, `561` settled live contracts) verified `0.0` raw-tick discrepancy,
+  `787/787` (`100.00%`) signal-generation parity outside one planned restart minute, and `561/561` (`100.00%`)
+  exact settlement match, while catching one real Demo-bypass defect: `--demo-ignore-payout-gate` bypassed
+  `calibrated_ev_below_margin` unconditionally for `platt_ev` books, allowing
+  `AUDNZD.sota_roll14d_w180d_absret_m15_up.v1` (`calibrated_win_prob = 0.5228..0.5380`) to fire `59` trades
+  where the offline backtest abstained (`0` trades).
+  The owner approves Option B:
+  1. Keep ignoring low live broker payouts under `--demo-ignore-payout-gate`, while always enforcing each
+     calibrated (`not is_raw_mode`) book's fixed backtest reference-payout calibrated EV gate
+     (`calibrated_win_prob * ref_payout - 1 >= ev_margin`, with `ref_payout = 1.80` for `15m`, `1.82` for `30m+`,
+     or higher if `min_payout_ratio` exceeds it; rejecting below-margin signals with
+     `demo_reference_calibrated_ev_below_margin`). Raw-mode (`raw_top_cov`) and strict live paths are unchanged.
+  2. Tighten `ops/deriv-sota-option3a-cutover.conf` from `--demo-max-open-per-book 2` back to
+     `--demo-max-open-per-book 1` (strictly 1 non-overlapping open trade per book, `<= 14` total) to match the
+     1-trade-at-a-time certification schedule, and update the paper-trading scorecard accordingly.
+
 ## Open owner decisions
 
 (Decision 1 is resolved above. Its background: strategy-eval §2 treats a moved up-rate outside [0.47, 0.53] as a

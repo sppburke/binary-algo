@@ -6749,6 +6749,29 @@ _DEMO_BYPASSABLE_PAYOUT_REASONS: frozenset[str] = frozenset(
 )
 
 
+def _demo_reference_payout_ratio(
+    *,
+    horizon_minutes: int,
+    min_payout_ratio: Any = None,
+) -> float:
+    """Return fixed backtest reference payout ratio for calibrated EV parity under Demo payout bypass.
+
+    Matches certified/reverified DEV reference payouts (1.80 for 15-minute contracts, 1.82 for 30+ minute
+    contracts), raised to min_payout_ratio only when a book explicitly pins a higher payout floor.
+    """
+    if isinstance(horizon_minutes, bool) or not isinstance(horizon_minutes, int) or horizon_minutes <= 0:
+        raise ExecutorError(f"invalid horizon_minutes for demo reference payout: {horizon_minutes!r}")
+    base_ref = 1.82 if horizon_minutes >= 30 else 1.80
+    if min_payout_ratio is None:
+        return base_ref
+    if isinstance(min_payout_ratio, bool) or not isinstance(min_payout_ratio, (int, float)):
+        raise ExecutorError(f"invalid min_payout_ratio for demo reference payout: {min_payout_ratio!r}")
+    mp = float(min_payout_ratio)
+    if not math.isfinite(mp) or mp <= 1.0:
+        raise ExecutorError(f"invalid min_payout_ratio for demo reference payout: {min_payout_ratio!r}")
+    return max(base_ref, mp)
+
+
 def _proposal_currency_is_usd(prop: dict[str, Any], echo_req: Any = _UNSET) -> bool:
     """Require exact 'USD' currency in every supplied currency field, admitting omitted prop['currency'] only when echo_req['currency'] == 'USD'."""
     has_prop = "currency" in prop
@@ -7523,14 +7546,46 @@ class SotaTradeExecutor:
                 and live_gate_reason in _DEMO_BYPASSABLE_PAYOUT_REASONS
                 and (decision.reason is None or decision.reason in _DEMO_BYPASSABLE_PAYOUT_REASONS)
             )
+            demo_ref_payout: float | None = None
+            demo_ref_cal_ev: float | None = None
+            demo_ref_reject_reason: str | None = None
+            if demo_bypass_ok and not is_raw_mode:
+                try:
+                    demo_ref_payout = _demo_reference_payout_ratio(
+                        horizon_minutes=payload.get("horizon_minutes"),
+                        min_payout_ratio=payload.get("min_payout_ratio"),
+                    )
+                except ExecutorError:
+                    demo_bypass_ok = False
+                    demo_ref_reject_reason = "invalid_demo_reference_payout"
+                else:
+                    cal_p_chk = decision.calibrated_win_prob
+                    if cal_p_chk is None or not math.isfinite(float(cal_p_chk)):
+                        demo_bypass_ok = False
+                        demo_ref_reject_reason = "missing_calibrated_probability"
+                    else:
+                        demo_ref_cal_ev = float(cal_p_chk) * demo_ref_payout - 1.0
+                        if (
+                            not math.isfinite(demo_ref_cal_ev)
+                            or not math.isfinite(float(self.ev_margin))
+                            or demo_ref_cal_ev < float(self.ev_margin)
+                        ):
+                            demo_bypass_ok = False
+                            demo_ref_reject_reason = "demo_reference_calibrated_ev_below_margin"
             admitted = would_pass_live or demo_bypass_ok
+            final_reason = None if admitted else (demo_ref_reject_reason or live_gate_reason)
+            ref_diag: dict[str, Any] = {}
+            if demo_ref_payout is not None:
+                ref_diag["demo_reference_payout_ratio"] = demo_ref_payout
+            if demo_ref_cal_ev is not None:
+                ref_diag["demo_reference_calibrated_ev"] = demo_ref_cal_ev
             self._safe_log(
                 "payout_gate_decision",
                 **{
                     **payload,
                     "signal_id": signal_id,
                     "passed": admitted,
-                    "reason": (None if admitted else live_gate_reason),
+                    "reason": final_reason,
                     "would_pass_live_payout_gate": would_pass_live,
                     "live_payout_gate_reason": live_gate_reason,
                     "payout_gate_bypassed_demo": demo_bypass_ok,
@@ -7541,13 +7596,14 @@ class SotaTradeExecutor:
                     "net_floor_edge": decision.net_floor_edge,
                     "calibrated_win_prob": decision.calibrated_win_prob,
                     "calibrated_ev": decision.calibrated_ev,
+                    **ref_diag,
                     "dry_run": self.dry_run_proposal_only,
                 },
             )
             if not admitted:
                 st_f = self._reject_status_for(conn, "terminal_skip")
-                _set_sig_status(st_f, str(live_gate_reason), now)
-                return {"signal_id": signal_id, "status": st_f, "reason": live_gate_reason}
+                _set_sig_status(st_f, str(final_reason), now)
+                return {"signal_id": signal_id, "status": st_f, "reason": final_reason}
             ask_approved = decision.ask
             payout_approved = decision.payout
             cal_ev_logged = decision.calibrated_ev

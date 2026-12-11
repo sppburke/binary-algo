@@ -20378,6 +20378,60 @@ def test_warm_bridge_demo_payout_bypass_and_utc_rotation() -> None:
             assert abs(pg_b[0]["ask"] - 1.0) < 1e-12 and abs(pg_b[0]["payout"] - 1.79) < 1e-12, pg_b[0]
             assert abs(pg_b[0]["payout_ratio"] - 1.79) < 1e-12 and abs(pg_b[0]["live_breakeven"] - (1.0 / 1.79)) < 1e-12, pg_b[0]
 
+    # 2e. Demo payout bypass MUST still enforce calibrated-model reference-payout EV gate (Option A parity fix):
+    #     ignores low live broker payouts for strong calibrated signals, but blocks weak calibrated signals
+    #     that the offline backtest would abstain from (e.g. AUDNZD 15m calibrated_win_prob=0.5380 < 1.005/1.80).
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=15, min_payout_ratio=1.80) - 1.80) < 1e-12
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=15, min_payout_ratio=1.76) - 1.80) < 1e-12
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=30, min_payout_ratio=1.78) - 1.82) < 1e-12
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=45, min_payout_ratio=1.80) - 1.82) < 1e-12
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=60, min_payout_ratio=1.85) - 1.85) < 1e-12
+    assert abs(_ex31._demo_reference_payout_ratio(horizon_minutes=30, min_payout_ratio=None) - 1.82) < 1e-12
+    for bad_h, bad_mp in ((0, 1.80), (True, 1.80), (15, 0.95), (15, float("nan")), (30, True)):
+        _expect_raises(
+            ExecutorError,
+            lambda h=bad_h, mp=bad_mp: _ex31._demo_reference_payout_ratio(horizon_minutes=h, min_payout_ratio=mp),
+        )
+
+    # 15m calibrated signal below 1.005/1.80 (0.5583): rejected on BOTH 1.82 and low 1.70 live quotes!
+    for q_pay, want_live_r in (("1.82", "calibrated_ev_below_margin"), ("1.70", "payout_below_exact_rational_floor")):
+        r_ref15, pg_ref15, buys_ref15, _ = _run_quote_case(
+            demo_bypass=True,
+            prop_resp={"proposal": {"id": f"p-ref15-{q_pay}", "ask_price": "1.00", "payout": q_pay, "currency": "USD"}},
+            payload_overrides={"horizon_minutes": 15, "min_payout_ratio": 1.80, "calibrated_win_prob": 0.5380},
+        )
+        assert buys_ref15 == 0 and r_ref15["status"] == "rejected" and r_ref15["reason"] == "demo_reference_calibrated_ev_below_margin", (r_ref15, pg_ref15)
+        assert pg_ref15 and pg_ref15[0]["passed"] is False and pg_ref15[0]["payout_gate_bypassed_demo"] is False
+        assert pg_ref15[0]["live_payout_gate_reason"] == want_live_r, pg_ref15[0]
+        assert abs(pg_ref15[0]["demo_reference_payout_ratio"] - 1.80) < 1e-12, pg_ref15[0]
+        assert pg_ref15[0]["demo_reference_calibrated_ev"] < 0.005, pg_ref15[0]
+
+    # 30m calibrated signal clearing 1.005/1.82 (0.5634 * 1.82 - 1 = +0.0254 >= 0.005) STILL admitted on low 1.70 quote!
+    r_ref30_ok, pg_ref30_ok, buys_ref30_ok, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-ref30-ok", "ask_price": "1.00", "payout": "1.70", "currency": "USD"}},
+        payload_overrides={"horizon_minutes": 30, "min_payout_ratio": 1.78, "calibrated_win_prob": 0.5634},
+    )
+    assert buys_ref30_ok == 1 and r_ref30_ok["status"] == "bought", (r_ref30_ok, pg_ref30_ok)
+    assert pg_ref30_ok[0]["payout_gate_bypassed_demo"] is True and abs(pg_ref30_ok[0]["demo_reference_payout_ratio"] - 1.82) < 1e-12
+
+    # 30m calibrated signal just below 1.005/1.82 (0.5520 * 1.82 - 1 = +0.00464 < 0.005) rejected!
+    r_ref30_lo, pg_ref30_lo, buys_ref30_lo, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-ref30-lo", "ask_price": "1.00", "payout": "1.78", "currency": "USD"}},
+        payload_overrides={"horizon_minutes": 30, "min_payout_ratio": 1.78, "calibrated_win_prob": 0.5520},
+    )
+    assert buys_ref30_lo == 0 and r_ref30_lo["reason"] == "demo_reference_calibrated_ev_below_margin", (r_ref30_lo, pg_ref30_lo)
+
+    # raw_top_cov book (no calibrated EV filter in backtest) STILL admitted on low 1.70 quote with calibrated_win_prob=None!
+    r_raw_ok, pg_raw_ok, buys_raw_ok, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-raw-ok", "ask_price": "1.00", "payout": "1.70", "currency": "USD"}},
+        payload_overrides={"selection_mode": "raw_top_cov", "calibrated_win_prob": None, "horizon_minutes": 30, "min_payout_ratio": 1.80},
+    )
+    assert buys_raw_ok == 1 and r_raw_ok["status"] == "bought", (r_raw_ok, pg_raw_ok)
+    assert pg_raw_ok[0]["payout_gate_bypassed_demo"] is True and "demo_reference_payout_ratio" not in pg_raw_ok[0]
+
     # ------------------------------------------------------------------
     # Part 3: Same settled below-floor win fixture -> strict G6/MVT rejects payout_below_min_floor
     #         while closed-interval [activation_utc, deactivation_utc) Demo SQLite readout counts it
@@ -23968,7 +24022,7 @@ def test_option3a_hardened_demo_cutover() -> None:
             assert cmd[cmd.index(flag) + 1] == val
     run_cmd = commands[1]
     assert all(f in run_cmd for f in ("--demo-ignore-payout-gate", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap"))
-    assert run_cmd[run_cmd.index("--demo-max-open-per-book") + 1] == "2"
+    assert run_cmd[run_cmd.index("--demo-max-open-per-book") + 1] == "1"
     rolling_ids = set(rolling.load_rolling_index(repo_root=repo))
     assert len(rolling_ids) == 16 and len(rolling_ids.intersection(wanted)) == 11
     refit = (repo / "ops" / "deriv-sota-rolling-refit.service").read_text()
