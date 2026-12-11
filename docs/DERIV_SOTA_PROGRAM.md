@@ -1349,6 +1349,20 @@ keeping the **14th certified strategy** (`[USDJPY·45m·UP]` 120d rolling stack)
   - **New `--cutover option3` Profile (`23/12/14` Caps; `--cutover option1` & `--cutover option2` Preserved Immutable):**
     Adds shared strictly pre-close `build_micro1s_features_strict_left` (`MICRO1S_FEATURE_COLS`, 18 features) in `scripts/deriv_sota_tick_stream.py` (used by both live scoring and `scripts/deriv_sota_rolling_refit.py` for bit-exact `0.000e+00` live-vs-offline parity), fail-closed `feature_set` (`core` | `core_plus_micro1s`) and `session_mode` (`ny` | `ny_pm` | `london_full`) validation in `scripts/sota_rolling_runtime.py`, DST-correct `Europe/London` `08:00..16:00-H` gating in both the live scoring loop and `pre_proposal_gate` in `scripts/deriv_sota_executor.py`, `--seal-option2-cohort-cutoff` / `--record-option3-activation`, `DEMO_OPTION3` MVT support in `scripts/deriv_live_pnl_ledger.py`, `ops/deriv-sota-option3-cutover.conf` (retaining `--demo-max-open-per-book 2`, `<= 46` positions), and `ops/deriv-sota-rolling-refit.service` (`16` policies). `ops/deriv-sota-option1-cutover.conf` and `ops/deriv-sota-option2-cutover.conf` remain untouched for atomic rollback.
 
+- **22. Hardened high-conviction Demo cutover — Option 3A (14 books, 14/7/8 caps) (2026-12-11):**
+  The owner records completion of the hardened anti-bias re-verification of 25 strategies (lab report
+  `/mnt/data/deriv-sota-lab/tests/p5_novel_research_20261209/reverify_certified_25/reverify_all_25_combined.json`):
+  9 per-group passes (6 joint-25 passes), 7 calibrated-filter structural misses with strong underlying edge,
+  and 9 genuine failures.
+  The authorized roster retires all 8 genuine live failures, retains 12 strong/passing live incumbents, and promotes
+  the 2 full hardened-pass AUDNZD Option 3 policies (`AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1` and
+  `AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1`).
+  Authorizes `--cutover option3a` (3 static + 11 rolling: 7 USDJPY, 6 AUDNZD, 1 AUDJPY; exact 14/7/8 open/USD/JPY caps),
+  strictly Demo paper-only (`live_real_money_eligible = false`). Reuses the sealed Option 2 cutoff, requires a distinct
+  `--record-option3a-activation` with prospective anchors for both additions and a weekday smoke from London open
+  to before 15:20 New York (UTC < 21:00), and retains the Demo-only payout/risk bypass with at most 2 staggered
+  open trades per book. The Option 1/2/3 profiles, books, and 16-policy rolling-refit service remain unchanged.
+
 ## Open owner decisions
 
 (Decision 1 is resolved above. Its background: strategy-eval §2 treats a moved up-rate outside [0.47, 0.53] as a

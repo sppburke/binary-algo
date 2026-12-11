@@ -23895,6 +23895,353 @@ def test_option3_london_full_micro1s_and_cutover() -> None:
         assert mvt2_clamped["pillar1_execution_and_parity"]["integrity_anomalies"] == 0, mvt2_clamped
 
 
+def test_option3a_hardened_demo_cutover() -> None:
+    """Suite 37: exact Option 3A roster, quote window, activation, preflight and ledger isolation."""
+    import contextlib
+    import io
+    import os
+    import shlex
+    import shutil
+    from collections import Counter
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import deriv_live_pnl_ledger as ledger
+    import deriv_sota_executor as ex
+    import sota_rolling_runtime as rolling
+    import vps_preflight as preflight
+
+    repo = Path(__file__).resolve().parents[1]
+    wanted = (
+        "USDJPY.sota_ens5_m30_up.v1",
+        "USDJPY.sota_stack05_m30_up.v1",
+        "USDJPY.sota_absstack15_m45_up.v1",
+        "AUDJPY.sota_roll14d_w180d_absstack_m45_up.v1",
+        "USDJPY.sota_roll14d_m30_up.v1",
+        "AUDNZD.sota_roll14d_stack_m30_up.v1",
+        "USDJPY.sota_roll14d_w180d_absstack_m60_up.v1",
+        "AUDNZD.sota_roll14d_absret_m90_up.v1",
+        "AUDNZD.sota_roll14d_w180d_ens5_m60_up.v1",
+        "AUDNZD.sota_roll14d_w180d_absret_m15_up.v1",
+        "USDJPY.sota_roll14d_w180d_absstack_m30_up.v1",
+        "USDJPY.sota_roll7d_w180d_nypm_absstack_m30_up.v1",
+        "AUDNZD.sota_roll14d_w180d_lf_m1s_rec60_stack_m45_up.v1",
+        "AUDNZD.sota_roll7d_w120d_ny_m1s_stack_m30_up.v1",
+    )
+    assert ex.OPTION3A_ORDERED_BOOK_IDS == ledger.DEFAULT_PHASE1_OPTION3A_PORTFOLIO_BOOKS == wanted
+    assert ex.OPTION3A_ADDED_BOOK_IDS == wanted[-2:]
+    assert tuple(b for b in ex.OPTION3_ORDERED_BOOK_IDS if b in wanted) == wanted
+    assert Counter(b.split(".")[0] for b in wanted) == {"USDJPY": 7, "AUDNZD": 6, "AUDJPY": 1}
+    assert len(set(ex.OPTION2_ORDERED_BOOK_IDS) - set(wanted)) == 8
+
+    # Explicit UTC clocks: winter, summer, the mismatched US/UK DST weeks, and blackout/weekend.
+    for stamp, expected in (
+        ("2026-01-15T07:59:00Z", False), ("2026-01-15T08:00:00Z", True),
+        ("2026-01-15T20:19:00Z", True), ("2026-01-15T20:20:00Z", False),
+        ("2026-01-15T21:00:00Z", False), ("2026-01-17T10:00:00Z", False),
+        ("2026-07-15T06:59:00Z", False), ("2026-07-15T07:00:00Z", True),
+        ("2026-07-15T19:19:00Z", True), ("2026-07-15T19:20:00Z", False),
+        ("2026-03-09T07:59:00Z", False), ("2026-03-09T08:00:00Z", True),
+        ("2026-03-09T19:19:00Z", True), ("2026-03-09T19:20:00Z", False),
+        ("2026-10-26T07:59:00Z", False), ("2026-10-26T08:00:00Z", True),
+        ("2026-10-26T19:19:00Z", True), ("2026-10-26T19:20:00Z", False),
+    ):
+        assert ex._is_option3a_live_quote_window_utc(datetime.fromisoformat(stamp)) is expected, stamp
+    smoke_dt = datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc)
+    smoke_ep = int(smoke_dt.timestamp())
+    assert not ex._is_option1_ny_quote_window_utc(smoke_dt)
+
+    def iso(ep: int) -> str:
+        return datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Verify both service commands pin the complete roster and caps, and the existing refitter serves it.
+    conf = (repo / "ops" / "deriv-sota-option3a-cutover.conf").read_text()
+    commands = [shlex.split(line.split("=", 1)[1]) for line in conf.splitlines()
+                if line.startswith(("ExecStart=", "ExecStartPre=")) and line.split("=", 1)[1]]
+    assert len(commands) == 2
+    for cmd in commands:
+        for flag, val in (
+            ("--cutover", "option3a"), ("--book-ids", ",".join(wanted)),
+            ("--max-open-contracts", "14"), ("--max-usd-factor-open", "7"), ("--max-jpy-factor-open", "8"),
+        ):
+            assert cmd[cmd.index(flag) + 1] == val
+    run_cmd = commands[1]
+    assert all(f in run_cmd for f in ("--demo-ignore-payout-gate", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap"))
+    assert run_cmd[run_cmd.index("--demo-max-open-per-book") + 1] == "2"
+    rolling_ids = set(rolling.load_rolling_index(repo_root=repo))
+    assert len(rolling_ids) == 16 and len(rolling_ids.intersection(wanted)) == 11
+    refit = (repo / "ops" / "deriv-sota-rolling-refit.service").read_text()
+    assert all(f"--book-id {bid} " in refit for bid in rolling_ids)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        home, fixture_repo = root / "home", root / "repo"
+        home.mkdir()
+        vintage = fixture_repo / "deriv_data" / "runtime" / "rolling_vintages"
+        vintage.mkdir(parents=True)
+        log = fixture_repo / "logs" / "sota_runtime"
+        log.mkdir(parents=True)
+        shutil.copytree(repo / "books", fixture_repo / "books")
+        db = fixture_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        acct = "DMO37141414"  # synthetic fixture, not a venue credential
+        receipt = home / "receipt.json"
+        receipt.write_text(json.dumps({
+            "schema": "sota-credential-isolation-receipt/v1", "account_id": acct,
+            "account_mode": "demo", "legacy_credentials_revoked": True,
+            "attested_by": "test", "attested_utc": "2026-01-01T00:00:00Z",
+        }))
+        config = dict(
+            account_mode="demo", account_id=acct, book_ids_raw=",".join(wanted),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=14, max_usd_factor_open=7, max_jpy_factor_open=8,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(db), log_dir_raw=str(log), credential_isolation_receipt_raw=str(receipt),
+            cutover="option3a", fixture_home=home, fixture_repo_root=fixture_repo, allow_fixture=True,
+        )
+        cfg = ex.resolve_and_validate_sota_runtime_config(**config)
+        assert cfg.cutover == "option3a" and tuple(cfg.book_ids) == wanted
+        assert (cfg.max_open_contracts, cfg.max_usd_factor_open, cfg.max_jpy_factor_open) == (14, 7, 8)
+        retired = next(b for b in ex.OPTION2_ORDERED_BOOK_IDS if b not in wanted)
+        for delta in (
+            dict(book_ids_raw=",".join(reversed(wanted))),
+            dict(book_ids_raw=",".join(wanted[:-1] + (retired,))),
+            dict(book_ids_raw=",".join(wanted[:-1])),
+            dict(max_open_contracts=15), dict(max_usd_factor_open=8), dict(max_jpy_factor_open=9),
+            dict(account_mode="live"), dict(cutover=None),
+        ):
+            _expect_raises(ex.ExecutorError, ex.resolve_and_validate_sota_runtime_config, **(config | delta))
+
+        executor = ex.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=db, log_dir=log,
+            risk_cfg=ex.RiskBreakerConfig(5.0, 25.0, 50.0, 14, 7, 8), portfolio_cohort_mode="option3a",
+        )
+        assert executor.portfolio_cohort_mode == "option3a"
+        for mode, reason in (("london_full", None), ("ny", "outside_ny_session"), ("ny_pm", "outside_ny_session")):
+            assert executor.pre_proposal_gate({
+                "horizon_minutes": 45, "signal_close_utc": iso(smoke_ep),
+                "session_mode": mode, "drop_ny_16h": False,
+            }, now_utc=smoke_dt + timedelta(seconds=2)) == reason
+
+        books = rolling.load_enabled_sota_books_any(repo_root=fixture_repo, account_mode="demo", book_ids=list(wanted))
+        assert len(books) == 14 and sum(isinstance(b, rolling.RollingSotaBookHandle) for b in books) == 11
+        added = ex._build_option3a_expected_added_books(books)
+        assert tuple(added) == wanted[-2:]
+        _expect_raises(ex.ExecutorError, ex._build_option3a_expected_added_books, books[:-1])
+        assert books[-2].session_mode == "london_full" and books[-1].session_mode == "ny"
+
+        cutoff_ep = smoke_ep - 300
+        cutoff_key = "phase1_option2_cohort_cutoff"
+        act_key = ex.PHASE1_OPTION3A_ACTIVATION_KEY
+        conn = _create_bound_v3_test_db(db, acct)
+        try:
+            for i, label in enumerate(("3book", "4book", "5book", "6book", "option1")):
+                ep = cutoff_ep - (5 - i) * 60
+                conn.execute("INSERT INTO sota_risk_state(key,value_json,updated_utc) VALUES(?,?,?)",
+                             (f"phase1_{label}_cohort_cutoff", json.dumps({
+                                 "schema": f"sota-{label}-cohort-cutoff/v1", "account_id": acct,
+                                 "cutoff_epoch": ep, "cutoff_utc": iso(ep), "sealed_utc": iso(ep), "reason": "fixture",
+                             }), iso(ep)))
+            _expect_raises(ex.ExecutorError, ex.assert_option3a_cutover_cutoff_sealed, conn, expected_account_id=acct)
+        finally:
+            conn.close()
+        seal = ex.seal_option2_cohort_cutoff(
+            queue_db=db, account_id=acct, account_mode="demo", cutoff_utc=iso(cutoff_ep),
+            reason="fixture option2 cutoff", receipt_path=receipt, pw_home=home,
+        )
+        assert seal["status"] == "sealed"
+
+        smoke_path = home / "smoke.json"
+        smoke_obj = {
+            "schema": "deriv-sota-vps-preflight/v1", "captured_utc": iso(smoke_ep),
+            "account_mode": "demo", "passed": True, "checks": [
+                {"check": "phase1_runtime_config", "passed": True,
+                 "account_id_sha256": ex.redact_account_id(acct), "book_ids": list(wanted)},
+                {"check": "network_proposal_smoke", "passed": True, "demo_ignore_payout_gate": True, "proposals": [
+                    {"book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes,
+                     "side": "UP", "proposal_received": True, "ask": "1.00", "payout": "1.82",
+                     "smoke_passed": True, "gate_passed_at_floor": True, "payout_whole_cents_ok": True}
+                    for b in books
+                ]},
+            ],
+        }
+        smoke_path.write_text(json.dumps(smoke_obj))
+        act_kwargs = dict(
+            queue_db=db, account_id=acct, account_mode="demo", smoke_receipt_path=smoke_path,
+            receipt_path=receipt, repo_root=fixture_repo, pw_home=home,
+            now_epoch=smoke_ep + 10, demo_ignore_payout_gate=True,
+        )
+        # Missing anchors fail closed; register the two additions prospectively, keep older incumbent anchors.
+        _expect_raises(ex.ExecutorError, ex.record_option3a_activation, **act_kwargs)
+        for bid in wanted:
+            start = cutoff_ep + 60 if bid in wanted[-2:] else cutoff_ep - 86400
+            reg = ex.register_cohort_anchor(
+                queue_db=db, account_id=acct, account_mode="demo", book_id=bid,
+                cohort_start_utc=iso(start), venue_time_epoch=start - 60,
+                receipt_path=receipt, repo_root=fixture_repo, pw_home=home,
+            )
+            assert reg["status"] == "registered"
+
+        # Reused Option 2 cutoff, not an Option 3 activation/cutoff, is the predecessor.
+        conn = ex.open_sota_queue_readonly(db)
+        try:
+            assert ex.assert_option3a_cutover_cutoff_sealed(conn, expected_account_id=acct)["cutoff_epoch"] == cutoff_ep
+            _expect_raises(ex.ExecutorError, ex.assert_option3a_cutover_activated, conn,
+                           expected_account_id=acct, expected_added_books=added, allow_demo_ignore_payout_gate=True)
+        finally:
+            conn.close()
+
+        _expect_raises(ex.ExecutorError, ex.record_option3a_activation, **(act_kwargs | {"demo_ignore_payout_gate": False}))
+        smoke_path.write_text(json.dumps(dict(smoke_obj, captured_utc=iso(smoke_ep - 60))))
+        _expect_raises(ex.ExecutorError, ex.record_option3a_activation, **act_kwargs)
+        smoke_path.write_text(json.dumps(smoke_obj))
+
+        pre_args = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--cutover", "option3a",
+            "--account-mode", "demo", "--book-ids", ",".join(wanted),
+            "--rolling-vintage-dir", str(vintage), "--stake", "1.0",
+            "--max-open-contracts", "14", "--max-usd-factor-open", "7", "--max-jpy-factor-open", "8",
+            "--queue-db", str(db), "--log-dir", str(log), "--credential-isolation-receipt", str(receipt),
+            "--fixture-home", str(home), "--fixture-repo-root", str(fixture_repo),
+        ]
+
+        def run_preflight() -> tuple[int, dict[str, Any]]:
+            out = io.StringIO()
+            with patch.dict(os.environ, {"DERIV_ACCOUNT_ID": acct}), contextlib.redirect_stdout(out):
+                code = preflight.main(pre_args)
+            return code, json.loads(out.getvalue())
+
+        rc, report = run_preflight()
+        assert rc != 0 and not next(c for c in report["checks"] if c["check"] == "option3a_activation_recorded")["passed"]
+
+        # Exercise the actual CLI dispatch and durable write; only the account, clock and roots are fixtures.
+        cli = ["--record-option3a-activation", "--account-mode", "demo", "--demo-ignore-payout-gate",
+               "--smoke-receipt", str(smoke_path), "--credential-isolation-receipt", str(receipt)]
+        _expect_raises(ex.ExecutorError, ex.main, cli + ["--seal-option2-cohort-cutoff"])
+        real_record = partial(ex.record_option3a_activation, repo_root=fixture_repo, pw_home=home, now_epoch=smoke_ep + 10)
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"DERIV_ACCOUNT_ID": acct}), \
+                patch.object(ex.DerivEnv, "from_env", return_value=SimpleNamespace(account_id=acct)), \
+                patch.object(ex, "canonical_sota_queue_path", return_value=db), \
+                patch.object(ex, "record_option3a_activation", real_record), contextlib.redirect_stdout(buf):
+            assert ex.main(cli) == 0
+        pub = json.loads(buf.getvalue())
+        assert acct not in buf.getvalue() and pub["status"] == "activated"
+        assert pub["activation"]["schema"] == "sota-option3a-activation/v1"
+        assert pub["activation"]["ny_smoke_captured_utc"] == iso(smoke_ep)
+
+        conn = ex.connect_sota_queue_v3(db, expected_account_id=acct, expected_account_mode="demo")
+        try:
+            verify = partial(ex.assert_option3a_cutover_activated, conn, expected_account_id=acct, expected_added_books=added)
+            act = verify(allow_demo_ignore_payout_gate=True)
+            assert act["ordered_book_ids"] == list(wanted)
+            _expect_raises(ex.ExecutorError, verify)
+            # Old Option 3 receipt/activation cannot authorize Option 3A, nor can tampering the roster or clock.
+            for bad in (dict(act, schema="sota-option3-activation/v1"), dict(act, ordered_book_ids=list(reversed(wanted))),
+                        dict(act, ny_smoke_captured_utc=iso(smoke_ep - 60))):
+                conn.execute("UPDATE sota_risk_state SET value_json=? WHERE key=?", (json.dumps(bad), act_key))
+                _expect_raises(ex.ExecutorError, verify, allow_demo_ignore_payout_gate=True)
+            conn.execute("UPDATE sota_risk_state SET value_json=? WHERE key=?", (json.dumps(act), act_key))
+            cut = seal["cutoff"]
+            for bad in (dict(cut, schema="bad"), dict(cut, cutoff_epoch=cutoff_ep - 600, cutoff_utc=iso(cutoff_ep - 600))):
+                conn.execute("UPDATE sota_risk_state SET value_json=? WHERE key=?", (json.dumps(bad), cutoff_key))
+                _expect_raises(ex.ExecutorError, verify, allow_demo_ignore_payout_gate=True)
+            conn.execute("UPDATE sota_risk_state SET value_json=? WHERE key=?", (json.dumps(cut), cutoff_key))
+        finally:
+            conn.close()
+        rc, report = run_preflight()
+        assert rc == 0 and report["passed"] is True, report
+        assert next(c for c in report["checks"] if c["check"] == "option3a_activation_recorded")["passed"]
+
+        # Real SQLite fixture rows: a pre-cutoff low-payout incumbent fill must not contaminate the new cohort;
+        # an Option 3 fill after the cutoff must not enter the Option 3A portfolio pool.
+        static = books[2]
+        conn = ex.connect_sota_queue_v3(db, expected_account_id=acct, expected_account_mode="demo")
+        try:
+            for tag, start, pay, mode in (
+                ("old", cutoff_ep - 3600, 101, "option2"),
+                ("other", smoke_ep + 21600, 182, "option3"),
+                ("new", smoke_ep + 25200, 182, "option3a"),
+            ):
+                close = iso(start)
+                end = start + 45 * 60
+                closed = iso(end + 2)
+                ok, sid = ex.enqueue_sota_signal(conn, {
+                    "book_id": static.book_id, "pair": "USDJPY", "horizon_minutes": 45, "side": "UP",
+                    "lane": "wall", "offset_id": 0, "signal_close_utc": close,
+                    "effective_floor": static.effective_floor("UP"), "calibrated_win_prob": 0.65,
+                    "min_payout_ratio": 1.80, "contract_family": "risefall",
+                    "book_content_id": static.content_id, "portfolio_mode": mode,
+                })
+                assert ok
+                conn.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid,))
+                conn.execute("""
+                    INSERT INTO sota_contracts (
+                        contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                        is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                        book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                        profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                        venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+                    ) VALUES (?, ?, ?, 'USDJPY', 45, 'UP', 'risefall', 0, 0, 1, ?, 'demo', ?, ?,
+                              100, ?, ?, ?, 'frxUSDJPY', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+                """, (tag, sid, static.book_id, acct, static.content_id, close,
+                      pay, pay, pay - 100, start, end, close, closed, closed))
+        finally:
+            conn.close()
+        mvt = ledger.evaluate_portfolio_mvt(
+            db, book_ids=list(wanted), repo_root=fixture_repo, canonical_db_path=db, enforce_canonical_db=True,
+            eval_now_utc=iso(smoke_ep + 30000), rolling_vintage_root=vintage,
+            canonical_rolling_vintage_root_path=vintage,
+        )
+        assert mvt["verdict"] == "HOLD_COLLECTING" and not mvt["live_trading_authorized"], mvt
+        assert len(mvt["by_book"]) == 14
+        assert mvt["option2_cohort_cutoff_utc"] == mvt["option3a_cohort_start_utc"] == iso(cutoff_ep)
+        assert mvt["pillar1_execution_and_parity"]["integrity_anomalies"] == 0
+        assert mvt["pillar3_portfolio_sequential_wr"]["n_independent"] == 1
+        assert mvt["unfiltered_settled_summary"]["n_settled"] == 1
+
+        # Missing sealed cutoff blocks the new canonical MVT regardless of any settled trades.
+        conn = ex.connect_sota_queue_v3(db, expected_account_id=acct, expected_account_mode="demo")
+        try:
+            conn.execute("DELETE FROM sota_risk_state WHERE key=?", (cutoff_key,))
+        finally:
+            conn.close()
+        rc, report = run_preflight()
+        assert rc != 0 and not next(c for c in report["checks"] if c["check"] == "option2_cohort_cutoff_sealed")["passed"]
+        bad_mvt = ledger.evaluate_portfolio_mvt(
+            db, book_ids=list(wanted), repo_root=fixture_repo, canonical_db_path=db, enforce_canonical_db=True,
+            eval_now_utc=iso(smoke_ep + 30000), rolling_vintage_root=vintage,
+            canonical_rolling_vintage_root_path=vintage,
+        )
+        assert bad_mvt["verdict"] == "HALT_INVESTIGATE"
+        assert "missing_or_invalid_option2_cohort_cutoff" in bad_mvt["reasons"]
+
+        # Decision 22 runtime admission invariant (B1): under --cutover option3a, --demo-ignore-risk-limits
+        # MUST require --demo-enforce-book-nonoverlap with at most 2 open contracts per book (Option 3 unaffected).
+        ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=False, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
+        ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=1)
+        ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=2)
+        ex._validate_option3a_demo_risk_bypass("option3", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
+        for bad_cli in (
+            ["--run", "--cutover", "option3a", "--account-mode", "demo", "--demo-ignore-risk-limits"],
+            ["--run", "--cutover", "option3a", "--account-mode", "demo", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap", "--demo-max-open-per-book", "3"],
+        ):
+            try:
+                ex.main(bad_cli)
+                raise AssertionError(f"Expected Option 3A CLI rejection for {bad_cli}")
+            except ex.ExecutorError as exc:
+                assert "option3a" in str(exc), exc
+        for bad_ns in (
+            ex.argparse.Namespace(account_mode="demo", cutover="option3a", demo_ignore_payout_gate=False, demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None),
+            ex.argparse.Namespace(account_mode="demo", cutover="option3a", demo_ignore_payout_gate=False, demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=3),
+        ):
+            try:
+                asyncio.run(ex.run_integrated_vps_loop(bad_ns))
+                raise AssertionError(f"Expected run_integrated_vps_loop rejection for {bad_ns}")
+            except ex.ExecutorError as exc:
+                assert "option3a" in str(exc), exc
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -23933,6 +24280,7 @@ def main() -> int:
         test_option1_cutover_raw_mode_and_rolling_stacks,
         test_option2_cutover_nypm_session_and_recency_decay,
         test_option3_london_full_micro1s_and_cutover,
+        test_option3a_hardened_demo_cutover,
     ]
     for fn in tests:
         fn()
