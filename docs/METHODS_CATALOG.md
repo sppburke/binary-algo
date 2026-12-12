@@ -519,3 +519,13 @@ Executed a separately preregistered 84-cell Wave 2 follow-up of `ML-5` (Numba Mu
 - **Outcome (`M = 84`, `9,999` Joint Holm draws):** **`0/84` survivors** (`83/84` `FAST_KILL`, `1/84` `GATE_FAIL`). Unstarved coverage hit target cleanly (`~6%` and `~10%`), but Wave 1's thin-tail edge evaporated: `NZDUSD` Tokyo 30m UP fell from `0.5775` (`n=142`, `1.7%` cov) to `0.4946` (`n=556`, `6.18%` cov), and `GBPUSD` London 30m DOWN fell from `0.6400` (`n=75`, `2.4%` cov) to `0.5110` (`n=362`, `7.48%` cov).
 - **Sole Screen Survivor (`ML-5/audusd_ny_30_up/c06`):** Offset-0 `0.5673` (`n=513`, Option 3A `max_abs_corr = 0.1851` PASSED) failed full gates (`G1`, `G3`, `G4`, `G5` False; 15-path Refit-CPCV `p10 = 0.4974`, `8/15` paths clearing `0.541`, Joint Holm `p = 1.0`).
 - **Implication:** Standalone linear Ridge Multi-Scale Directional-Change on the 7 FX majors at 30m (`6%–10%` coverage) is decisively falsified (`KILLED`); do not re-mine this family.
+
+---
+
+## 2026-12-12 — Deriv-Feed Idea 6 Fixing-Clock Windows (`tokyo_nakane_fix`, `london_open_transition`, `ny_open_macro_window`, `london_wm_fix_window`) — `0/13` Five-Gate Survivors
+
+Completed full DEV screening (`< 2026-08-01T00:00:00Z`, epoch `1785542400`, zero holdout touched) across 5 pairs (`USDJPY`, `AUDJPY`, `AUDNZD`, `EURUSD`, `GBPUSD`) × 4 fixing windows × 4 horizons (`15/30/45/60m`) × 2 directions (`c7/w120`, `raw_top_cov`, `core_plus_fixclock` / `core_plus_micro1s_fixclock`), and dispatched hardened five-gate production-trainer certification (`certify_idea6_5gate.py`, importing `sota_confirmatory_gate.py`) across all 13 markets that cleared initial screening (Tier-1 summary `results/json/idea6_fixing_clock_real_dev_result.json`, SHA-256 `436d0659fab0f5e8c61f842219db3ba5c378d5494d39fbdc065f936083a52b42`).
+
+- **Outcome:** **`0/13` five-gate survivors** (`0` reached `G4` 16-null testing because every market failed at least one pre-null gate on `G1` or `G5`).
+- **Closest Near-Misses (Cleared `G1+G2+G3`, Failed `G5` Two-Half Stability):** `USDJPY` `london_wm_fix_window` 30m UP (`wr=0.6243`, `n=181`, `g2=+0.0925`, `p10=0.5697`) and `AUDNZD` `london_open_transition` 45m UP (`wr=0.6288`, `n=132`, `g2=+0.1081`, `p10=0.5482`). All 11 other passing fixing markets failed `G1` (`EURUSD` `tokyo_nakane_fix` 30m UP `wr=0.6273`, `g2=+0.1350`, `p10=0.5155`; `USDJPY` `london_wm_fix_window` 60m UP `wr=0.6286`, `p10=0.5545`; `AUDJPY` `london_wm_fix_window` 60m UP `wr=0.6988`, `n=83`, `p10=None`).
+- **Implication:** Narrow fixing-window sub-sessions lack sufficient cross-half stability / subpath volume to survive hardened five-gate certification (`KILLED` for live deployment); focus deployment engineering on full-session Horizon Extremes and Triangular Basis winners.
