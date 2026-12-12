@@ -1,0 +1,1012 @@
+{
+  "activation": false,
+  "confirmatory_passed": false,
+  "cutoff_epoch": 1785542400,
+  "cutoff_utc": "2026-08-01T00:00:00Z",
+  "evaluation_tape": "DEV",
+  "family_joint_holm_final": {
+    "activation": false,
+    "active_endpoints": 0,
+    "attempts": 0,
+    "cells": {
+      "MACRO-1/gbpusd_ons_15_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 1,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-1/gbpusd_ons_15_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 2,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-1/usdchf_bls_dol_15_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 3,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-1/usdchf_bls_dol_15_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 4,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-2/eurusd_fund_30_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 5,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-2/eurusd_fund_30_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 6,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-2/nzdusd_fund_15_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 7,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-2/nzdusd_fund_15_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 8,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-3/usdcad_eia_early_15_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 9,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-3/usdcad_eia_early_15_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 10,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-3/usdcad_eia_late_30_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 11,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "MACRO-3/usdcad_eia_late_30_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "MISSING",
+        "rank": 12,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "MISSING"
+      },
+      "ML-1/eurusd_lon_45_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 13,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-1/eurusd_lon_45_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 14,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-1/usdchf_tyo_30_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 15,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-1/usdchf_tyo_30_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 16,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-2/gbpusd_lon_60_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 17,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-2/gbpusd_lon_60_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 18,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-2/usdchf_lon_90_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 19,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-2/usdchf_lon_90_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 20,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-3/euraud_tyo_60_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "HOLD",
+        "rank": 21,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "HOLD"
+      },
+      "ML-3/euraud_tyo_60_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "HOLD",
+        "rank": 22,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "HOLD"
+      },
+      "ML-3/eurchf_lon_45_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "HOLD",
+        "rank": 23,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "HOLD"
+      },
+      "ML-3/eurchf_lon_45_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "HOLD",
+        "rank": 24,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "HOLD"
+      },
+      "ML-4/audusd_tyo_90_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 25,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-4/audusd_tyo_90_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 26,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-4/usdcad_lon_45_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 27,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-4/usdcad_lon_45_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 28,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-5/gbpusd_lon_30_down/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 29,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-5/gbpusd_lon_30_down/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 30,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-5/nzdusd_tyo_30_up/c06": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 31,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      },
+      "ML-5/nzdusd_tyo_30_up/c10": {
+        "endpoint_p": {
+          "ablation_lift": 1.0,
+          "g2_lift": 1.0,
+          "net_pnl": 1.0
+        },
+        "holm_p": 1.0,
+        "pre_holm_status": "FAST_KILL",
+        "rank": 32,
+        "raw_p": 1.0,
+        "rejected": false,
+        "status": "FAST_KILL"
+      }
+    },
+    "contribution_sha256": {
+      "ML-1": "d84a8c03942db409b76bb0a7b7fa838a166db501f84c7b5d45b79bcd11acaf5e",
+      "ML-2": "366616f83e2e20750b94f7800709b15699f2269b0ffca996bab5189d85731306",
+      "ML-3": "056bf2893579b28648f19a0072c01743dadad96ea76efed982469b67cf1a87b9",
+      "ML-4": "090d3f96aea124092307abf611def93e973249546f5610d03f61b67ef7c07aab",
+      "ML-5": "aa6a22e797316aaa67ad8f405fcce3425ade22af66d140d78cc97e5df1b0095b"
+    },
+    "draw_sha256": null,
+    "mode": "real-dev",
+    "readable": false,
+    "spec_sha256": {
+      "TOP8_ARCHITECTURES.md": "ac537d395d6a780a8d7a37d2650f4ffef9155ec59bec76e1fbad157f84cd403f",
+      "top8_supervised_ml_macro_spec.json": "fb5668584e0c5546115c3b6d58d5680342cf20fec7ccc1218548f6cafbf01537"
+    },
+    "usable_draws": 0
+  },
+  "family_joint_holm_final_sha256": "e0abbe2e1901c274106da002189bfe80923186c31f5a8cff2f6a281451ff37c3",
+  "family_size": 32,
+  "generated_utc": "2026-12-12T08:35:00Z",
+  "live_execution_validated": false,
+  "macro_architectures_status": {
+    "MACRO-1": "HOLD (certified historical first-print receipt tape pending)",
+    "MACRO-2": "HOLD (273 official NY Fed + Treasury payloads archived & SHA-256 pinned, 1,556 pre-cutoff records, 0 verified first-edition publication receipts; forward collector active on Mexico server)",
+    "MACRO-3": "HOLD (certified historical first-print receipt tape pending)"
+  },
+  "ml_architectures": {
+    "ML-1": {
+      "activation": false,
+      "cells": [
+        {
+          "ablation_id": "ML-1/eurusd_lon_45_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-1/eurusd_lon_45_up/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 20904
+          },
+          "offset0_active_days": 36,
+          "offset0_candidate_coverage": 0.021439940080516806,
+          "offset0_ev_0s": -0.37142857142857144,
+          "offset0_lift_0s": -0.12338327477302802,
+          "offset0_settled_n": 63,
+          "offset0_wr_0s": 0.3492063492063492,
+          "offset0_wr_29s": 0.36507936507936506,
+          "offset0_wr_4s": 0.38095238095238093,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-1/eurusd_lon_45_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-1/eurusd_lon_45_up/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 20508
+          },
+          "offset0_active_days": 43,
+          "offset0_candidate_coverage": 0.039977530193802076,
+          "offset0_ev_0s": -0.21379310344827585,
+          "offset0_lift_0s": -0.027858856815571875,
+          "offset0_settled_n": 87,
+          "offset0_wr_0s": 0.4367816091954023,
+          "offset0_wr_29s": 0.4367816091954023,
+          "offset0_wr_4s": 0.4367816091954023,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-1/usdchf_tyo_30_down/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-1/usdchf_tyo_30_down/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 30262
+          },
+          "offset0_active_days": 46,
+          "offset0_candidate_coverage": 0.02427857488312107,
+          "offset0_ev_0s": -0.1704347826086956,
+          "offset0_lift_0s": -0.027062985193477107,
+          "offset0_settled_n": 115,
+          "offset0_wr_0s": 0.4608695652173913,
+          "offset0_wr_29s": 0.4434782608695652,
+          "offset0_wr_4s": 0.4434782608695652,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-1/usdchf_tyo_30_down/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-1/usdchf_tyo_30_down/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 30115
+          },
+          "offset0_active_days": 49,
+          "offset0_candidate_coverage": 0.029018216991778173,
+          "offset0_ev_0s": -0.17826086956521747,
+          "offset0_lift_0s": -0.03133583321119793,
+          "offset0_settled_n": 138,
+          "offset0_wr_0s": 0.45652173913043476,
+          "offset0_wr_29s": 0.42028985507246375,
+          "offset0_wr_4s": 0.4420289855072464,
+          "status": "FAST_KILL"
+        }
+      ],
+      "dossier_file": "ml-1.real-dev.json",
+      "dossier_sha256": "d84a8c03942db409b76bb0a7b7fa838a166db501f84c7b5d45b79bcd11acaf5e",
+      "exit_code": 0,
+      "hold_reason": null
+    },
+    "ML-2": {
+      "activation": false,
+      "cells": [
+        {
+          "ablation_id": "ML-2/gbpusd_lon_60_down/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": false,
+            "ev": false,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-2/gbpusd_lon_60_down/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 15230
+          },
+          "offset0_active_days": 25,
+          "offset0_candidate_coverage": 0.02127112653428443,
+          "offset0_ev_0s": -0.07096774193548383,
+          "offset0_lift_0s": 0.010881218021707717,
+          "offset0_settled_n": 31,
+          "offset0_wr_0s": 0.5161290322580645,
+          "offset0_wr_29s": 0.4838709677419355,
+          "offset0_wr_4s": 0.4838709677419355,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-2/gbpusd_lon_60_down/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": false,
+            "ev": false,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-2/gbpusd_lon_60_down/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 15140
+          },
+          "offset0_active_days": 30,
+          "offset0_candidate_coverage": 0.02705481652850074,
+          "offset0_ev_0s": -0.052631578947368474,
+          "offset0_lift_0s": 0.0210569306270042,
+          "offset0_settled_n": 38,
+          "offset0_wr_0s": 0.5263157894736842,
+          "offset0_wr_29s": 0.5263157894736842,
+          "offset0_wr_4s": 0.5263157894736842,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-2/usdchf_lon_90_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-2/usdchf_lon_90_up/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 14839
+          },
+          "offset0_active_days": 54,
+          "offset0_candidate_coverage": 0.04338576585869005,
+          "offset0_ev_0s": -0.09999999999999998,
+          "offset0_lift_0s": -0.0693120580647455,
+          "offset0_settled_n": 62,
+          "offset0_wr_0s": 0.5,
+          "offset0_wr_29s": 0.5161290322580645,
+          "offset0_wr_4s": 0.5161290322580645,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-2/usdchf_lon_90_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": false,
+            "ev": false,
+            "g2": false,
+            "size": false,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-2/usdchf_lon_90_up/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 14486
+          },
+          "offset0_active_days": 60,
+          "offset0_candidate_coverage": 0.06614234141309953,
+          "offset0_ev_0s": -0.08831168831168834,
+          "offset0_lift_0s": -0.05854210565938711,
+          "offset0_settled_n": 77,
+          "offset0_wr_0s": 0.5064935064935064,
+          "offset0_wr_29s": 0.5194805194805194,
+          "offset0_wr_4s": 0.5194805194805194,
+          "status": "FAST_KILL"
+        }
+      ],
+      "dossier_file": "ml-2.real-dev.json",
+      "dossier_sha256": "366616f83e2e20750b94f7800709b15699f2269b0ffca996bab5189d85731306",
+      "exit_code": 0,
+      "hold_reason": null
+    },
+    "ML-3": {
+      "activation": false,
+      "cells": [
+        {
+          "ablation_id": "ML-3/eurchf_lon_45_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": null,
+          "fast_kill_passed": null,
+          "id": "ML-3/eurchf_lon_45_up/c06",
+          "offset0_abstain_reasons": null,
+          "offset0_active_days": null,
+          "offset0_candidate_coverage": null,
+          "offset0_ev_0s": null,
+          "offset0_lift_0s": null,
+          "offset0_settled_n": null,
+          "offset0_wr_0s": null,
+          "offset0_wr_29s": null,
+          "offset0_wr_4s": null,
+          "status": "HOLD"
+        },
+        {
+          "ablation_id": "ML-3/eurchf_lon_45_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": null,
+          "fast_kill_passed": null,
+          "id": "ML-3/eurchf_lon_45_up/c10",
+          "offset0_abstain_reasons": null,
+          "offset0_active_days": null,
+          "offset0_candidate_coverage": null,
+          "offset0_ev_0s": null,
+          "offset0_lift_0s": null,
+          "offset0_settled_n": null,
+          "offset0_wr_0s": null,
+          "offset0_wr_29s": null,
+          "offset0_wr_4s": null,
+          "status": "HOLD"
+        },
+        {
+          "ablation_id": "ML-3/euraud_tyo_60_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": null,
+          "fast_kill_passed": null,
+          "id": "ML-3/euraud_tyo_60_up/c06",
+          "offset0_abstain_reasons": null,
+          "offset0_active_days": null,
+          "offset0_candidate_coverage": null,
+          "offset0_ev_0s": null,
+          "offset0_lift_0s": null,
+          "offset0_settled_n": null,
+          "offset0_wr_0s": null,
+          "offset0_wr_29s": null,
+          "offset0_wr_4s": null,
+          "status": "HOLD"
+        },
+        {
+          "ablation_id": "ML-3/euraud_tyo_60_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": null,
+          "fast_kill_passed": null,
+          "id": "ML-3/euraud_tyo_60_up/c10",
+          "offset0_abstain_reasons": null,
+          "offset0_active_days": null,
+          "offset0_candidate_coverage": null,
+          "offset0_ev_0s": null,
+          "offset0_lift_0s": null,
+          "offset0_settled_n": null,
+          "offset0_wr_0s": null,
+          "offset0_wr_29s": null,
+          "offset0_wr_4s": null,
+          "status": "HOLD"
+        }
+      ],
+      "dossier_file": "ml-3.real-dev.json",
+      "dossier_sha256": "056bf2893579b28648f19a0072c01743dadad96ea76efed982469b67cf1a87b9",
+      "exit_code": 2,
+      "hold_reason": "frxEURCHF_dev_ticks.parquet native schema mismatch"
+    },
+    "ML-4": {
+      "activation": false,
+      "cells": [
+        {
+          "ablation_id": "ML-4/audusd_tyo_90_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-4/audusd_tyo_90_up/c06",
+          "offset0_abstain_reasons": {
+            "below_quantile": 92,
+            "drift": 23049,
+            "lower_endpoint": 3536,
+            "width": 406
+          },
+          "offset0_active_days": 10,
+          "offset0_candidate_coverage": 0.0028350515463917525,
+          "offset0_ev_0s": 0.050000000000000044,
+          "offset0_lift_0s": 0.08663476691039901,
+          "offset0_settled_n": 12,
+          "offset0_wr_0s": 0.5833333333333334,
+          "offset0_wr_29s": 0.5833333333333334,
+          "offset0_wr_4s": 0.5833333333333334,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-4/audusd_tyo_90_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-4/audusd_tyo_90_up/c10",
+          "offset0_abstain_reasons": {
+            "below_quantile": 72,
+            "drift": 23049,
+            "lower_endpoint": 3536,
+            "width": 406
+          },
+          "offset0_active_days": 10,
+          "offset0_candidate_coverage": 0.0035714285714285713,
+          "offset0_ev_0s": 0.15714285714285725,
+          "offset0_lift_0s": 0.1339863921381822,
+          "offset0_settled_n": 14,
+          "offset0_wr_0s": 0.6428571428571429,
+          "offset0_wr_29s": 0.6428571428571429,
+          "offset0_wr_4s": 0.6428571428571429,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-4/usdcad_lon_45_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-4/usdcad_lon_45_up/c06",
+          "offset0_abstain_reasons": {
+            "drift": 17670,
+            "lower_endpoint": 3287,
+            "width": 343
+          },
+          "offset0_active_days": 19,
+          "offset0_candidate_coverage": 0.0029023499672315325,
+          "offset0_ev_0s": 0.06666666666666665,
+          "offset0_lift_0s": 0.06237769032180063,
+          "offset0_settled_n": 27,
+          "offset0_wr_0s": 0.5925925925925926,
+          "offset0_wr_29s": 0.6296296296296297,
+          "offset0_wr_4s": 0.5925925925925926,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-4/usdcad_lon_45_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-4/usdcad_lon_45_up/c10",
+          "offset0_abstain_reasons": {
+            "drift": 17670,
+            "lower_endpoint": 3287,
+            "width": 343
+          },
+          "offset0_active_days": 19,
+          "offset0_candidate_coverage": 0.0029023499672315325,
+          "offset0_ev_0s": 0.06666666666666665,
+          "offset0_lift_0s": 0.06237769032180063,
+          "offset0_settled_n": 27,
+          "offset0_wr_0s": 0.5925925925925926,
+          "offset0_wr_29s": 0.6296296296296297,
+          "offset0_wr_4s": 0.5925925925925926,
+          "status": "FAST_KILL"
+        }
+      ],
+      "dossier_file": "ml-4.real-dev.json",
+      "dossier_sha256": "090d3f96aea124092307abf611def93e973249546f5610d03f61b67ef7c07aab",
+      "exit_code": 0,
+      "hold_reason": null
+    },
+    "ML-5": {
+      "activation": false,
+      "cells": [
+        {
+          "ablation_id": "ML-5/nzdusd_tyo_30_up/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-5/nzdusd_tyo_30_up/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 34333
+          },
+          "offset0_active_days": 47,
+          "offset0_candidate_coverage": 0.017147601053475323,
+          "offset0_ev_0s": 0.03943661971830981,
+          "offset0_lift_0s": 0.08545031970938155,
+          "offset0_settled_n": 142,
+          "offset0_wr_0s": 0.5774647887323944,
+          "offset0_wr_29s": 0.5915492957746479,
+          "offset0_wr_4s": 0.5915492957746479,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-5/nzdusd_tyo_30_up/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": true,
+            "delay_wr": true,
+            "ev": false,
+            "g2": true,
+            "size": true,
+            "stress_support": true,
+            "wr": false
+          },
+          "fast_kill_passed": false,
+          "id": "ML-5/nzdusd_tyo_30_up/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 33990
+          },
+          "offset0_active_days": 48,
+          "offset0_candidate_coverage": 0.0269666781174854,
+          "offset0_ev_0s": -0.02285714285714291,
+          "offset0_lift_0s": 0.051243090463907626,
+          "offset0_settled_n": 175,
+          "offset0_wr_0s": 0.5428571428571428,
+          "offset0_wr_29s": 0.5428571428571428,
+          "offset0_wr_4s": 0.5428571428571428,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-5/gbpusd_lon_30_down/c06/ablation",
+          "coverage_target": 0.06,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-5/gbpusd_lon_30_down/c06",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 22972
+          },
+          "offset0_active_days": 28,
+          "offset0_candidate_coverage": 0.014161874517208824,
+          "offset0_ev_0s": 0.03333333333333344,
+          "offset0_lift_0s": 0.07922037315851571,
+          "offset0_settled_n": 54,
+          "offset0_wr_0s": 0.5740740740740741,
+          "offset0_wr_29s": 0.5925925925925926,
+          "offset0_wr_4s": 0.6111111111111112,
+          "status": "FAST_KILL"
+        },
+        {
+          "ablation_id": "ML-5/gbpusd_lon_30_down/c10/ablation",
+          "coverage_target": 0.1,
+          "fast_kill_checks": {
+            "days": false,
+            "delay_wr": true,
+            "ev": true,
+            "g2": true,
+            "size": false,
+            "stress_support": true,
+            "wr": true
+          },
+          "fast_kill_passed": false,
+          "id": "ML-5/gbpusd_lon_30_down/c10",
+          "offset0_abstain_reasons": {
+            "below_floor_or_cutoff": 22737
+          },
+          "offset0_active_days": 32,
+          "offset0_candidate_coverage": 0.024246845764312075,
+          "offset0_ev_0s": 0.15200000000000014,
+          "offset0_lift_0s": 0.1423455810783309,
+          "offset0_settled_n": 75,
+          "offset0_wr_0s": 0.64,
+          "offset0_wr_29s": 0.6266666666666667,
+          "offset0_wr_4s": 0.6533333333333333,
+          "status": "FAST_KILL"
+        }
+      ],
+      "dossier_file": "ml-5.real-dev.json",
+      "dossier_sha256": "aa6a22e797316aaa67ad8f405fcce3425ade22af66d140d78cc97e5df1b0095b",
+      "exit_code": 0,
+      "hold_reason": null
+    }
+  },
+  "schema": "top8-wave1-real-dev-summary/v1"
+}
