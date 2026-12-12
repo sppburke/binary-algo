@@ -61,6 +61,215 @@ MICRO1S_FEATURE_COLS: tuple[str, ...] = (
 )
 MICRO1S_FEATURE_SET: frozenset[str] = frozenset(MICRO1S_FEATURE_COLS)
 
+TRIBASIS_TARGETS: tuple[str, ...] = ("USDJPY", "AUDNZD", "AUDJPY")
+_TRIBASIS_USD_SIGN: dict[str, int] = {p: (1 if p.startswith("USD") else -1) for p in MAJORS}
+_TRIBASIS_FLOW_TAGS: tuple[str, ...] = ("imb_1m", "imb_5m", "imb_15m", "hawkes_diff_3m")
+_TRIBASIS_BASIS_COLS: tuple[str, ...] = (
+    "tri_basis",
+    "tri_basis_mean_1m",
+    "tri_basis_mean_5m",
+    "tri_basis_mean_15m",
+    "tri_basis_z_15m",
+    "tri_basis_z_60m",
+    "tri_basis_delta_1m",
+    "tri_basis_delta_5m",
+    "tri_basis_maxabs_5m",
+)
+_TRIBASIS_INDEX_COLS: tuple[str, ...] = tuple(f"tri_jpy_exjpy_usd_index_gap_{w}m" for w in (1, 5, 15, 60))
+_TRIBASIS_LEG_COLS: tuple[str, ...] = tuple(
+    f"tri_usd_signed_{p}_{tag}" for p in MAJORS for tag in _TRIBASIS_FLOW_TAGS
+)
+_TRIBASIS_DIVERGENCE_COLS: tuple[str, ...] = tuple(
+    f"tri_{kind}_{tag}" for kind in ("own", "implied", "implied_minus_own") for tag in _TRIBASIS_FLOW_TAGS
+)
+_TRIBASIS_BASKET_COLS: tuple[str, ...] = tuple(
+    f"tri_usd_basket_{kind}_{w}m"
+    for kind in ("mean", "breadth", "dispersion", "lagged_minus_own")
+    for w in (1, 5, 15)
+)
+TRIANGULAR_BASKET_FEATURE_COLS: tuple[str, ...] = (
+    _TRIBASIS_BASIS_COLS
+    + _TRIBASIS_INDEX_COLS
+    + _TRIBASIS_LEG_COLS
+    + _TRIBASIS_DIVERGENCE_COLS
+    + _TRIBASIS_BASKET_COLS
+)
+TRIANGULAR_BASKET_FEATURE_SET: frozenset[str] = frozenset(TRIANGULAR_BASKET_FEATURE_COLS)
+_TRIBASIS_EPS = 1e-9
+
+
+def required_tribasis_pairs(target_pair: str) -> tuple[str, ...]:
+    """Return exact tick streams required by triangular/basket features for target_pair."""
+    tgt = str(target_pair).upper()
+    if tgt not in TRIBASIS_TARGETS:
+        raise SotaFeatureError(f"{tgt}: triangular-basis features unsupported for pair")
+    return (*MAJORS, "AUDNZD" if tgt == "AUDNZD" else "AUDJPY")
+
+
+def required_pairs_for_features(
+    target_pair: str,
+    feature_cols: list[str] | tuple[str, ...] | None = None,
+    *,
+    include_tribasis: bool = False,
+) -> tuple[str, ...]:
+    """Return ordered unique tick pairs required to score target_pair with feature_cols."""
+    tgt = str(target_pair).upper()
+    need_tri = bool(include_tribasis) or bool(
+        feature_cols is not None and any(c in TRIANGULAR_BASKET_FEATURE_SET for c in feature_cols)
+    )
+    if need_tri:
+        return required_tribasis_pairs(tgt)
+    return tuple(MAJORS) if tgt in MAJORS else (*MAJORS, tgt)
+
+
+def _tribasis_log_asof(ts: np.ndarray, px: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    i = np.searchsorted(ts, grid, side="left") - 1
+    out = np.full(len(grid), np.nan)
+    ok = i >= 0
+    if ok.any():
+        p = px[i[ok]]
+        if not np.all(np.isfinite(p) & (p > 0.0)):
+            raise SotaFeatureError("nonpositive/nonfinite historical tick price in triangular basis")
+        out[ok] = np.log(p)
+    return out
+
+
+def _tribasis_flow_minutes(ts: np.ndarray, px: np.ndarray, start: int, end: int) -> np.ndarray:
+    """Minute imbalances and 90m causal FIR truncation of 3m half-life Hawkes signed intensity."""
+    lo, hi = np.searchsorted(ts, [start, end], side="left")
+    n = (end - start) // 60
+    s = max(1, int(lo))
+    if hi > s:
+        prev, cur = px[s - 1 : hi - 1], px[s:hi]
+        idx = (ts[s:hi] - start) // 60
+        up = np.bincount(idx[cur > prev], minlength=n)
+        dn = np.bincount(idx[cur < prev], minlength=n)
+    else:
+        up = np.zeros(n, dtype=np.int64)
+        dn = np.zeros(n, dtype=np.int64)
+    signed, changed = up - dn, up + dn
+    cs, cc = np.r_[0, np.cumsum(signed)], np.r_[0, np.cumsum(changed)]
+    hi_i = np.arange(1, n + 1)
+    out = []
+    for w in (1, 5, 15):
+        low_i = np.maximum(0, hi_i - w)
+        out.append((cs[hi_i] - cs[low_i]) / (cc[hi_i] - cc[low_i] + 1e-6))
+    decay = 2.0 ** (-1.0 / 3.0)
+    weights = (1.0 - decay) * decay ** np.arange(90)
+    out.append(np.convolve(signed.astype(float), weights, mode="full")[:n])
+    return np.column_stack(out)
+
+
+def _tribasis_basis_features(b: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    s = pd.Series(b)
+    feats = [b[idx]]
+    for w in (60, 300, 900):
+        feats.append(s.rolling(w, min_periods=1).mean().to_numpy()[idx])
+    for w in (900, 3600):
+        r = s.rolling(w, min_periods=1)
+        feats.append((b[idx] - r.mean().to_numpy()[idx]) / (r.std(ddof=0).to_numpy()[idx] + _TRIBASIS_EPS))
+    for w in (60, 300):
+        feats.append(b[idx] - b[idx - w])
+    feats.append(s.abs().rolling(300, min_periods=1).max().to_numpy()[idx])
+    return np.column_stack(feats)
+
+
+def build_triangular_and_basket_1s_features(
+    target_pair: str,
+    target_ts: np.ndarray,
+    ticks_by_pair: dict[str, tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, list[str]]:
+    """Build strictly pre-close (tick_ts < decision_ts, side='left') 65-column triangular & basket features.
+
+    Bit-exact shared implementation used by both live scoring (deriv_sota_tick_stream.py) and
+    offline rolling refits (deriv_sota_rolling_refit.py), matching Idea 1 DEV 5-gate certification
+    (Owner Decision 24 / Option 4).
+    """
+    target_u = str(target_pair).upper()
+    need = required_tribasis_pairs(target_u)
+    tgt = np.asarray(target_ts, dtype=np.int64)
+    if tgt.ndim != 1 or np.any(tgt % 60) or np.any(tgt[1:] <= tgt[:-1]):
+        raise SotaFeatureError("target_ts must be unique increasing UTC minute-close epochs")
+    out = np.empty((len(tgt), len(TRIANGULAR_BASKET_FEATURE_COLS)), dtype=np.float64)
+    if not len(tgt):
+        return out, list(TRIANGULAR_BASKET_FEATURE_COLS)
+    ticks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for p in need:
+        if p not in ticks_by_pair:
+            raise SotaFeatureError(f"{target_u}: missing required triangular-basis tick pair {p}")
+        ts, px = ticks_by_pair[p]
+        ts, px = np.asarray(ts, dtype=np.int64), np.asarray(px, dtype=np.float64)
+        if ts.ndim != 1 or px.shape != ts.shape:
+            raise SotaFeatureError(f"{p}: invalid tick shapes for triangular basis")
+        # Exclude all decision-boundary and future ticks before any computation.
+        hi = int(np.searchsorted(ts, tgt[-1], side="left"))
+        ts, px = ts[:hi], px[:hi]
+        if len(ts) >= 2 and np.any(ts[1:] < ts[:-1]):
+            raise SotaFeatureError(f"{p}: ticks must be sorted for triangular basis")
+        ticks[p] = (ts, px)
+
+    days = tgt // 86400
+    cuts = np.r_[0, np.flatnonzero(days[1:] != days[:-1]) + 1, len(tgt)]
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        t = tgt[lo:hi]
+        start = int(days[lo]) * 86400 - 7200
+        end = int(t[-1])
+        seconds = np.arange(start, end + 1, dtype=np.int64)
+        ix = t - start
+        mi = ix // 60 - 1  # minute bin ending at t, not starting at t
+        logs = {p: _tribasis_log_asof(*ticks[p], seconds) for p in need}
+        if target_u == "AUDJPY":
+            basis = logs["AUDJPY"] - (logs["AUDUSD"] + logs["USDJPY"])
+        elif target_u == "AUDNZD":
+            basis = logs["AUDNZD"] - (logs["AUDUSD"] - logs["NZDUSD"])
+        else:
+            basis = logs["USDJPY"] - (logs["AUDJPY"] - logs["AUDUSD"])
+        basis_x = _tribasis_basis_features(basis, ix)
+        jpy_gap = []
+        for w in (1, 5, 15, 60):
+            prev = ix - w * 60
+            jpy_r = logs["USDJPY"][ix] - logs["USDJPY"][prev]
+            basket_r = np.mean(
+                [_TRIBASIS_USD_SIGN[p] * (logs[p][ix] - logs[p][prev]) for p in MAJORS if p != "USDJPY"],
+                axis=0,
+            )
+            jpy_gap.append(jpy_r - basket_r)
+        del logs, seconds, basis
+        flow = {p: _tribasis_flow_minutes(*ticks[p], start, end) for p in need}
+        signed = np.stack([_TRIBASIS_USD_SIGN[p] * flow[p] for p in MAJORS], axis=1)  # minute x 7 x 4
+        own = flow[target_u][mi]
+        if target_u == "AUDJPY":
+            implied = (flow["AUDUSD"][mi] + flow["USDJPY"][mi]) / 2.0
+        elif target_u == "AUDNZD":
+            implied = (flow["AUDUSD"][mi] - flow["NZDUSD"][mi]) / 2.0
+        else:
+            implied = signed[mi][:, [i for i, p in enumerate(MAJORS) if p != "USDJPY"]].mean(axis=1)
+        basket = signed[:, :, :3]
+        mean = basket.mean(axis=1)
+        cur = basket[mi]
+        sign = np.sign(mean[mi])
+        breadth = ((np.sign(cur) == sign[:, None, :]) & (sign[:, None, :] != 0)).mean(axis=1)
+        dispersion = cur.std(axis=1)
+        lag_resid = np.column_stack([mean[mi - w, k] - own[:, k] for k, w in enumerate((1, 5, 15))])
+        block = np.column_stack(
+            [
+                basis_x,
+                *jpy_gap,
+                signed[mi].reshape(len(t), -1),
+                own,
+                implied,
+                implied - own,
+                mean[mi],
+                breadth,
+                dispersion,
+                lag_resid,
+            ]
+        )
+        if np.isinf(block).any():
+            raise SotaFeatureError(f"{target_u}: infinite triangular feature")
+        out[lo:hi] = np.where(np.isnan(block), 0.0, block)
+    return out, list(TRIANGULAR_BASKET_FEATURE_COLS)
+
 
 def build_micro1s_features_strict_left(
     target_ts: np.ndarray,
@@ -192,6 +401,7 @@ def build_sota_feature_frame_from_ticks(
     *,
     feature_cols: list[str] | None = None,
     include_micro1s: bool = False,
+    include_tribasis: bool = False,
 ) -> pd.DataFrame:
     """Pure, deterministic feature builder calling deriv_dataset.{minute_bars,own_features,cross_features}."""
     target = target_pair.upper()
@@ -234,6 +444,14 @@ def build_sota_feature_frame_from_ticks(
         for j, cname in enumerate(m1_cols):
             X[cname] = X_m1[:, j]
         del X_m1
+    need_tribasis = bool(include_tribasis) or bool(
+        feature_cols is not None and any(c in TRIANGULAR_BASKET_FEATURE_SET for c in feature_cols)
+    )
+    if need_tribasis:
+        X_tri, tri_cols = build_triangular_and_basket_1s_features(target, dec, ticks_by_pair)
+        for j, cname in enumerate(tri_cols):
+            X[cname] = X_tri[:, j]
+        del X_tri
     X = X.reset_index(names="bar_start_ts")
     if feature_cols is not None:
         absent = [c for c in feature_cols if c not in X.columns]
@@ -263,7 +481,11 @@ def extract_decision_feature_row(
     if missing_majors:
         raise SotaFeatureError(f"{target_u}: missing major tick series for cross features: {missing_majors}")
 
-    needed_pairs = list(MAJORS) if target_u in MAJORS else list(MAJORS) + [target_u]
+    need_tribasis = any(c in TRIANGULAR_BASKET_FEATURE_SET for c in feature_cols)
+    needed_pairs = list(required_pairs_for_features(target_u, feature_cols))
+    missing_needed = [p for p in needed_pairs if p not in ticks_by_pair]
+    if missing_needed:
+        raise SotaFeatureError(f"{target_u}: missing required tick series {missing_needed}")
     clipped: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for p in needed_pairs:
         ts_p, px_p = ticks_by_pair[p]
@@ -281,13 +503,33 @@ def extract_decision_feature_row(
             f"{target_pair}: target tick feed stale at decision {dec_t} (age={tick_age_s:.1f}s > {max_tick_staleness_s}s)"
         )
 
-    frame = build_sota_feature_frame_from_ticks(target_pair, clipped, feature_cols=feature_cols)
+    non_tri_cols = [c for c in feature_cols if c not in TRIANGULAR_BASKET_FEATURE_SET]
+    frame = build_sota_feature_frame_from_ticks(
+        target_pair,
+        clipped,
+        feature_cols=non_tri_cols,
+        include_tribasis=False,
+    )
     matched = frame.loc[frame["decision_ts"] == dec_t]
     if matched.empty:
         raise SotaFeatureError(
             f"{target_pair}: no Real-Tick minute bar closed at {dec_t} (never forward-filled)"
         )
-    row = matched.iloc[-1][feature_cols].astype("float64")
+    base_row = matched.iloc[-1]
+    if need_tribasis:
+        tri_arr, tri_cols = build_triangular_and_basket_1s_features(
+            target_u,
+            np.array([dec_t], dtype=np.int64),
+            clipped,
+        )
+        tri_map = {cname: float(tri_arr[0, j]) for j, cname in enumerate(tri_cols)}
+        row = pd.Series(
+            [tri_map[c] if c in tri_map else float(base_row[c]) for c in feature_cols],
+            index=list(feature_cols),
+            dtype="float64",
+        )
+    else:
+        row = base_row[feature_cols].astype("float64")
     vals = row.to_numpy(dtype=np.float64)
     if np.isinf(vals).any():
         bad_inf = row.index[np.isinf(vals)].tolist()

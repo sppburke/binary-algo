@@ -23792,7 +23792,7 @@ def test_option3_london_full_micro1s_and_cutover() -> None:
     ):
         assert not (repo / "books" / res_bid).exists(), f"reserve {res_bid} must not exist under books/"
     r_idx36 = _rr36.load_rolling_index(repo_root=repo)
-    assert len(r_idx36) == 16
+    assert len(r_idx36) >= 16
 
     # 2. Strictly pre-close (tick_ts < decision_epoch, side='left') micro1s causality & live-vs-offline parity!
     rng36 = np.random.default_rng(3636)
@@ -24225,7 +24225,7 @@ def test_option3a_hardened_demo_cutover() -> None:
     assert all(f in run_cmd for f in ("--demo-ignore-payout-gate", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap"))
     assert run_cmd[run_cmd.index("--demo-max-open-per-book") + 1] == "1"
     rolling_ids = set(rolling.load_rolling_index(repo_root=repo))
-    assert len(rolling_ids) == 16 and len(rolling_ids.intersection(wanted)) == 11
+    assert len(rolling_ids) >= 16 and len(rolling_ids.intersection(wanted)) == 11
     refit = (repo / "ops" / "deriv-sota-rolling-refit.service").read_text()
     assert all(f"--book-id {bid} " in refit for bid in rolling_ids)
 
@@ -24498,6 +24498,690 @@ def test_option3a_hardened_demo_cutover() -> None:
                 assert "option3a" in str(exc), exc
 
 
+def test_option4_tribasis_tokyo_strict_session_and_cutover() -> None:
+    """Suite 40: Option 4 (17/8/10) — triangular-basis causality & streaming parity, Tokyo Asia + strict whole-contract sessions, per-book cooldown, and end-to-end cutover."""
+    import contextlib
+    import hashlib
+    import importlib.util
+    import io
+    import os
+    import shlex
+    import shutil
+    from datetime import date as date_cls
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import deriv_live_pnl_ledger as ledger
+    import deriv_sota_executor as ex
+    import deriv_sota_rolling_refit as rf
+    import deriv_sota_tick_stream as ts_mod
+    import sota_rolling_runtime as rolling
+    import vps_preflight as preflight
+
+    repo = Path(__file__).resolve().parent.parent
+    wanted = ex.OPTION4_ORDERED_BOOK_IDS
+    added_ids = ex.OPTION4_ADDED_BOOK_IDS
+    assert len(wanted) == 17 and len(set(wanted)) == 17 and len(added_ids) == 3
+    assert wanted[:14] == ex.OPTION3A_ORDERED_BOOK_IDS and wanted[-3:] == added_ids
+    assert ledger.DEFAULT_PHASE1_OPTION4_PORTFOLIO_BOOKS == wanted
+    assert "option4" in ex.SUPPORTED_CUTOVER_PROFILES
+
+    def iso(ep: int) -> str:
+        return datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Rolling index (19 policies), new policy specs, fail-closed negative policy checks, and ops templates.
+    r_idx = rolling.load_rolling_index(repo_root=repo)
+    assert len(r_idx) == 19
+    aj120 = rolling.load_rolling_policy(added_ids[0], repo_root=repo, allow_demo_canary=True)
+    uj120 = rolling.load_rolling_policy(added_ids[1], repo_root=repo, allow_demo_canary=True)
+    an30t = rolling.load_rolling_policy(added_ids[2], repo_root=repo, allow_demo_canary=True)
+
+    assert aj120.pair == "AUDJPY" and aj120.horizon_minutes == 120 and aj120.session_mode == "london_full"
+    assert aj120.feature_set == "core" and len(aj120.feature_cols) == 70 and aj120.recency_half_life_days == 60.0
+    assert aj120.train_days == 120 and aj120.refit_cadence_days == 7 and aj120.block_val_gap_s == 7260
+    assert aj120.cooldown_gap_s == 7260 and aj120.strict_whole_contract_session is True and aj120.min_payout_ratio == 1.80
+
+    assert uj120.pair == "USDJPY" and uj120.horizon_minutes == 120 and uj120.session_mode == "tokyo_asia"
+    assert uj120.feature_set == "core" and len(uj120.feature_cols) == 66 and uj120.recency_half_life_days == 60.0
+    assert uj120.train_days == 120 and uj120.refit_cadence_days == 7 and uj120.block_val_gap_s == 7260
+    assert uj120.cooldown_gap_s == 7260 and uj120.strict_whole_contract_session is True and uj120.min_payout_ratio == 1.80
+
+    assert an30t.pair == "AUDNZD" and an30t.horizon_minutes == 30 and an30t.session_mode == "ny_pm"
+    assert an30t.feature_set == "core_plus_tribasis" and len(an30t.feature_cols) == 135
+    assert list(an30t.feature_cols[-65:]) == list(ts_mod.TRIANGULAR_BASKET_FEATURE_COLS)
+    assert an30t.recency_half_life_days == 60.0 and an30t.train_days == 120 and an30t.refit_cadence_days == 7
+    assert an30t.block_val_gap_s == 1800 and an30t.cooldown_gap_s == 1860 and an30t.strict_whole_contract_session is False
+
+    # Verify fail-closed validation on tampered rolling policy schemas.
+    with tempfile.TemporaryDirectory() as td_bad:
+        bad_repo = Path(td_bad)
+        shutil.copytree(repo / "books", bad_repo / "books")
+        for bid_t, mut in (
+            (aj120.book_id, {"block_val_gap_s": 7200}),
+            (aj120.book_id, {"strict_whole_contract_session": "yes"}),
+            (aj120.book_id, {"cooldown_gap_s": 1800}),
+            (an30t.book_id, {"feature_cols": list(an30t.feature_cols[:-1])}),
+        ):
+            pfile = bad_repo / "books" / bid_t / f"{bid_t}_policy.json"
+            mfile = bad_repo / "books" / bid_t / f"{bid_t}.manifest.json"
+            ridx_f = bad_repo / "books" / "SOTA_ROLLING_INDEX.json"
+            orig_p, orig_m, orig_i = pfile.read_bytes(), mfile.read_bytes(), ridx_f.read_bytes()
+            try:
+                pol_d = json.loads(orig_p.decode("utf-8")) | mut
+                pb = (json.dumps(pol_d, sort_keys=True, indent=2) + "\n").encode("utf-8")
+                pfile.write_bytes(pb)
+                man_d = json.loads(orig_m.decode("utf-8"))
+                man_d["artifacts"][0]["bytes"] = len(pb)
+                man_d["artifacts"][0]["sha256"] = hashlib.sha256(pb).hexdigest()
+                new_cid = rolling.compute_sota_content_id_from_buffers([(pfile.name, pb)])
+                man_d["content_id"] = new_cid
+                mfile.write_bytes((json.dumps(man_d, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+                idx_d = json.loads(orig_i.decode("utf-8"))
+                for ent in idx_d["books"]:
+                    if ent["id"] == bid_t:
+                        ent["content_id"] = new_cid
+                ridx_f.write_bytes((json.dumps(idx_d, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+                _expect_raises(rolling.SotaBookError, rolling.load_rolling_policy, bid_t, repo_root=bad_repo, allow_demo_canary=True)
+            finally:
+                pfile.write_bytes(orig_p)
+                mfile.write_bytes(orig_m)
+                ridx_f.write_bytes(orig_i)
+
+    # Verify ops/deriv-sota-option4-cutover.conf and 19-policy ops/deriv-sota-rolling-refit.service.
+    conf = (repo / "ops" / "deriv-sota-option4-cutover.conf").read_text(encoding="utf-8")
+    commands = [
+        shlex.split(line.split("=", 1)[1])
+        for line in conf.splitlines()
+        if line.startswith(("ExecStart=", "ExecStartPre=")) and line.split("=", 1)[1]
+    ]
+    assert len(commands) == 2
+    for cmd in commands:
+        for flag, val in (
+            ("--cutover", "option4"),
+            ("--book-ids", ",".join(wanted)),
+            ("--max-open-contracts", "17"),
+            ("--max-usd-factor-open", "8"),
+            ("--max-jpy-factor-open", "10"),
+        ):
+            assert cmd[cmd.index(flag) + 1] == val
+    run_cmd = commands[1]
+    assert all(f in run_cmd for f in ("--demo-ignore-payout-gate", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap"))
+    assert run_cmd[run_cmd.index("--demo-max-open-per-book") + 1] == "1"
+    refit_txt = (repo / "ops" / "deriv-sota-rolling-refit.service").read_text(encoding="utf-8")
+    assert all(f"--book-id {bid} " in refit_txt for bid in r_idx)
+
+    # 2. Triangular-basis (65 cols): required_pairs isolation, strict causality, live single-row parity,
+    #    optional reference parity, and 7-day chunked streaming refit parity across a weekend gap!
+    req_an = ts_mod.required_pairs_for_features("AUDNZD", an30t.feature_cols)
+    assert set(req_an) == set(ts_mod.required_tribasis_pairs("AUDNZD")) and "AUDJPY" not in req_an
+    req_uj_core = ts_mod.required_pairs_for_features("USDJPY", uj120.feature_cols)
+    assert set(req_uj_core) == set(ts_mod.MAJORS) and "AUDJPY" not in req_uj_core
+
+    rng40 = np.random.default_rng(4040)
+    # Build 11 calendar days (2026-01-05 Mon .. 2026-01-15 Thu, crossing Sat/Sun 2026-01-10..11) at 30s cadence
+    # so >= 1,600 active minute bars AND multiple 7-day streaming chunks + weekend lookback are exercised cleanly.
+    start_day = date_cls(2026, 1, 5)
+    end_day = date_cls(2026, 1, 15)
+    cutoff_stream = int(datetime(2026, 1, 16, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    ticks_11d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    ticks_by_day: dict[str, dict[date_cls, tuple[np.ndarray, np.ndarray]]] = {}
+    all_pairs40 = list(ts_mod.MAJORS) + ["AUDNZD"]
+    for pidx, pair in enumerate(all_pairs40):
+        px_cur = 1.05 + 0.07 * pidx
+        ts_all_p: list[np.ndarray] = []
+        px_all_p: list[np.ndarray] = []
+        ticks_by_day[pair] = {}
+        cur_d = start_day
+        while cur_d <= end_day:
+            if cur_d.weekday() < 5:
+                d0 = int(datetime(cur_d.year, cur_d.month, cur_d.day, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+                # 2 ticks/min at +0s and +30s across all 24h (includes exact minute boundary +0s!)
+                ts_d = d0 + np.arange(0, 86400, 30, dtype=np.int64)
+                steps = rng40.normal(0.0, 0.00018, size=len(ts_d))
+                steps[steps == 0.0] = 1e-5
+                px_d = px_cur * np.exp(np.cumsum(steps))
+                px_cur = float(px_d[-1])
+                ts_all_p.append(ts_d)
+                px_all_p.append(px_d)
+                ticks_by_day[pair][cur_d] = (ts_d, px_d)
+            cur_d += timedelta(days=1)
+        ticks_11d[pair] = (np.concatenate(ts_all_p), np.concatenate(px_all_p))
+
+    dec_ep40 = int(datetime(2026, 1, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp())  # 13:00 EST (ny_pm)
+    fcols_135 = list(an30t.feature_cols)
+    # 2a. Strict pre-close causality (massive perturbation at ts >= dec_ep40 MUST produce 0.0 diff).
+    ticks_mut40 = {}
+    for pair, (tp, pp) in ticks_11d.items():
+        pm = pp.copy()
+        pm[tp >= dec_ep40] *= 3.0
+        ticks_mut40[pair] = (tp.copy(), pm)
+    snap_clean = ts_mod.build_pair_decision_snapshot("AUDNZD", ticks_11d, dec_ep40, fcols_135, min_active_bars=1600)
+    snap_mut = ts_mod.build_pair_decision_snapshot("AUDNZD", ticks_mut40, dec_ep40, fcols_135, min_active_bars=1600)
+    v_clean = snap_clean.row.to_numpy(dtype=np.float64)
+    v_mut = snap_mut.row.to_numpy(dtype=np.float64)
+    assert np.array_equal(np.isnan(v_clean), np.isnan(v_mut)), "tribasis NaN mask shifted under future mutation"
+    assert float(np.nanmax(np.abs(v_clean - v_mut))) == 0.0, "tribasis boundary/future leak detected"
+
+    # 2b. Live single-row fast path vs monolithic full-frame bit-exact parity.
+    mono_df = ts_mod.build_sota_feature_frame_from_ticks("AUDNZD", ticks_11d, feature_cols=fcols_135)
+    mono_row = mono_df.loc[mono_df["decision_ts"] == dec_ep40].iloc[-1][fcols_135].to_numpy(dtype=np.float64)
+    assert np.array_equal(np.isnan(v_clean), np.isnan(mono_row)), "live vs monolithic tribasis NaN mask mismatch"
+    assert float(np.nanmax(np.abs(v_clean - mono_row))) == 0.0, "live single-row vs monolithic tribasis mismatch"
+
+    # 2c. Optional bit-exact parity check against research lab reference module when present on disk.
+    ref_mod_path = Path("/mnt/data/deriv-sota-lab/tests/p5_novel_research_20261209/idea1_triangular_basis/triangular_basis_features.py")
+    if ref_mod_path.is_file():
+        spec_ref = importlib.util.spec_from_file_location("_tribasis_ref40", str(ref_mod_path))
+        assert spec_ref is not None and spec_ref.loader is not None
+        ref_mod = importlib.util.module_from_spec(spec_ref)
+        spec_ref.loader.exec_module(ref_mod)
+        sample_dts = mono_df["decision_ts"].to_numpy(dtype=np.int64)[-200:]
+        ref_mat, ref_cols = ref_mod.build_triangular_and_basket_1s_features("AUDNZD", sample_dts, ticks_11d)
+        port_mat, port_cols = ts_mod.build_triangular_and_basket_1s_features("AUDNZD", sample_dts, ticks_11d)
+        assert list(ref_cols) == list(port_cols) == list(ts_mod.TRIANGULAR_BASKET_FEATURE_COLS)
+        a_ref = np.asarray(ref_mat, dtype=np.float64)
+        a_port = np.asarray(port_mat, dtype=np.float64)
+        assert np.array_equal(np.isnan(a_ref), np.isnan(a_port))
+        assert float(np.nanmax(np.abs(a_ref - a_port))) == 0.0, "ported tribasis drifted from lab reference"
+
+    # 2d. Memory-bounded 7-day chunked streaming refit builder parity across weekend gap vs monolithic frame!
+    with tempfile.TemporaryDirectory() as td_arch:
+        ticks_root = Path(td_arch) / "ticks"
+        for pair in all_pairs40:
+            pdir = ticks_root / pair
+            pdir.mkdir(parents=True, exist_ok=True)
+            for cur_d, (ts_d, px_d) in ticks_by_day[pair].items():
+                ds = cur_d.isoformat()
+                pq_p = pdir / f"{pair}_{ds}_ticks.parquet"
+                tbl = pa.table({
+                    "datetime_utc": pa.array(ts_d * 1_000_000_000, type=pa.timestamp("ns", tz="UTC")),
+                    "price": pa.array(px_d, type=pa.float64()),
+                })
+                pq.write_table(tbl, pq_p)
+                p_sha = hashlib.sha256(pq_p.read_bytes()).hexdigest()
+                meta_p = pdir / f"{pair}_{ds}_ticks.meta.json"
+                meta_p.write_text(json.dumps({
+                    "symbol": f"frx{pair}", "date": ds, "complete": True,
+                    "market_closed": False, "parquet_sha256": p_sha,
+                }), encoding="utf-8")
+        stream_df, stream_ts, stream_px, _ = rf._build_streaming_feature_frame_and_target_ticks(
+            ticks_root, an30t, first_day=start_day, last_day=end_day, cutoff_utc=cutoff_stream, trusted_root=Path(td_arch),
+        )
+        assert np.array_equal(stream_ts, ticks_11d["AUDNZD"][0]) and np.array_equal(stream_px, ticks_11d["AUDNZD"][1])
+        assert np.array_equal(stream_df["decision_ts"].to_numpy(dtype=np.int64), mono_df["decision_ts"].to_numpy(dtype=np.int64))
+        s_mat = stream_df[fcols_135].to_numpy(dtype=np.float64)
+        m_mat = mono_df[fcols_135].to_numpy(dtype=np.float64)
+        assert np.array_equal(np.isnan(s_mat), np.isnan(m_mat)), "streaming vs monolithic tribasis NaN mask mismatch"
+        assert float(np.nanmax(np.abs(s_mat - m_mat))) == 0.0, "streaming chunked tribasis != monolithic"
+
+    # 3. tokyo_asia & strict_whole_contract_session DST-exact boundary parity (refitter == executor).
+    boundary_cases = [
+        # (dt_utc, sess, hm, strict_wc, expected_in_session)
+        (datetime(2026, 1, 11, 23, 59, tzinfo=timezone.utc), "tokyo_asia", 120, True, False),  # Sun 23:59 UTC (Mon 08:59 JST)
+        (datetime(2026, 1, 12, 0, 0, tzinfo=timezone.utc), "tokyo_asia", 120, True, True),     # Mon 00:00 UTC (09:00 JST)
+        (datetime(2026, 1, 12, 6, 59, tzinfo=timezone.utc), "tokyo_asia", 120, True, True),    # expires 08:59 UTC (17:59 JST)
+        (datetime(2026, 1, 12, 7, 0, tzinfo=timezone.utc), "tokyo_asia", 120, True, False),    # expires 09:00 UTC (18:00 JST, out!)
+        (datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc), "tokyo_asia", 120, True, True),     # Summer Wed Tokyo open (09:00 JST)
+        (datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc), "tokyo_asia", 120, True, False),    # Summer Wed Tokyo end (16:00 JST -> 18:00 JST)
+        (datetime(2026, 1, 17, 2, 0, tzinfo=timezone.utc), "tokyo_asia", 120, True, False),    # Saturday refused
+        # Winter GMT london_full 120m strict whole-contract: 08:00..13:59 UTC admitted, 14:00 UTC refused!
+        (datetime(2026, 1, 15, 7, 59, tzinfo=timezone.utc), "london_full", 120, True, False),
+        (datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc), "london_full", 120, True, True),
+        (datetime(2026, 1, 15, 13, 59, tzinfo=timezone.utc), "london_full", 120, True, True),
+        (datetime(2026, 1, 15, 14, 0, tzinfo=timezone.utc), "london_full", 120, True, False),
+        # Summer BST london_full 120m strict whole-contract: 07:00..12:59 UTC admitted, 13:00 UTC refused!
+        (datetime(2026, 7, 15, 6, 59, tzinfo=timezone.utc), "london_full", 120, True, False),
+        (datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc), "london_full", 120, True, True),
+        (datetime(2026, 7, 15, 12, 59, tzinfo=timezone.utc), "london_full", 120, True, True),
+        (datetime(2026, 7, 15, 13, 0, tzinfo=timezone.utc), "london_full", 120, True, False),
+        # US/UK DST gap (2026-03-18: US EDT UTC-4, UK GMT UTC+0)
+        (datetime(2026, 3, 18, 13, 59, tzinfo=timezone.utc), "london_full", 120, True, True),
+        (datetime(2026, 3, 18, 14, 0, tzinfo=timezone.utc), "london_full", 120, True, False),
+        # Expiry blackout: 19:00 UTC + 120m = 21:00 UTC -> refused under whole-contract tradeability!
+        (datetime(2026, 1, 15, 19, 0, tzinfo=timezone.utc), "ny", 120, True, False),
+    ]
+    with tempfile.TemporaryDirectory() as td_sess:
+        ex_sess = ex.SotaTradeExecutor(
+            account_mode="demo", stake_usd=1.0, db_path=Path(td_sess) / "q.sqlite", log_dir=Path(td_sess) / "logs",
+            risk_cfg=ex.RiskBreakerConfig(5.0, 25.0, 50.0, 17, 8, 10), portfolio_cohort_mode="option4",
+        )
+        for dt_u, s_mode, hm_c, swc, exp_ok in boundary_cases:
+            ep_c = int(dt_u.timestamp())
+            df_one = pd.DataFrame({"decision_ts": [ep_c], "f0": [0.0]})
+            elig_rf = len(
+                rf._build_decision_eligible_indices(
+                    df_one, ["f0"], horizon_minutes=hm_c, settle_tol_s=60,
+                    cutoff_utc=ep_c + 86400, session_mode=s_mode, strict_whole_contract_session=swc,
+                )
+            ) == 1
+            gate_res = ex_sess.pre_proposal_gate(
+                {
+                    "horizon_minutes": hm_c,
+                    "signal_close_utc": iso(ep_c),
+                    "session_mode": s_mode,
+                    "strict_whole_contract_session": swc,
+                    "drop_ny_16h": False,
+                },
+                now_utc=dt_u + timedelta(seconds=2),
+            )
+            assert elig_rf is exp_ok, f"refitter mismatch on {(dt_u.isoformat(), s_mode, hm_c, swc)}: got {elig_rf}"
+            assert (gate_res is None) is exp_ok, f"executor gate mismatch on {(dt_u.isoformat(), s_mode, hm_c, swc)}: got {gate_res}"
+
+    # 4. Per-book horizon+60s cooldown enforcement (1860s & 7260s) in check_risk_and_exposure!
+    with tempfile.TemporaryDirectory() as td_cd:
+        cd_db = Path(td_cd) / "cd.sqlite"
+        acct_cd = "DMO40171717"
+        conn_cd = _create_bound_v3_test_db(cd_db, acct_cd)
+        try:
+            rcfg_cd = ex.RiskBreakerConfig(5.0, 25.0, 50.0, 17, 8, 10)
+            base_cd = int(datetime(2026, 1, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+            for bid_cd, pair_cd, hm_cd, gap_cd, cid_cd in (
+                (an30t.book_id, "AUDNZD", 30, 1860, "cd_an30"),
+                (uj120.book_id, "USDJPY", 120, 7260, "cd_uj120"),
+            ):
+                ok_s, sid_cd = ex.enqueue_sota_signal(conn_cd, {
+                    "book_id": bid_cd, "pair": pair_cd, "horizon_minutes": hm_cd, "side": "UP",
+                    "lane": "wall", "offset_id": 0, "signal_close_utc": iso(base_cd),
+                    "effective_floor": 0.55, "calibrated_win_prob": 0.65,
+                    "min_payout_ratio": 1.80, "contract_family": "risefall",
+                    "book_content_id": "deadbeefdeadbeef", "portfolio_mode": "option4",
+                })
+                assert ok_s
+                conn_cd.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid_cd,))
+                end_cd = base_cd + hm_cd * 60
+                conn_cd.execute("""
+                    INSERT INTO sota_contracts (
+                        contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                        is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                        book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                        profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                        venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+                    ) VALUES (?, ?, ?, ?, ?, 'UP', 'risefall', 0, 0, 1, ?, 'demo', 'deadbeefdeadbeef', ?,
+                              100, 182, 182, 82, ?, 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+                """, (cid_cd, sid_cd, bid_cd, pair_cd, hm_cd, acct_cd, iso(base_cd),
+                      f"frx{pair_cd}", base_cd + 1, end_cd, iso(base_cd), iso(end_cd + 2), iso(end_cd + 2)))
+                # At exactly horizon_s (< gap_cd): MUST refuse with same_book_cooldown_active!
+                t_short = base_cd + hm_cd * 60
+                r_short = ex.check_risk_and_exposure(
+                    conn_cd, book_id=bid_cd, pair=pair_cd, horizon_minutes=hm_cd, side="UP",
+                    stake_usd=1.0, cfg=rcfg_cd, now_utc=datetime.fromtimestamp(t_short + 2, tz=timezone.utc),
+                    signal_close_utc=iso(t_short), ignore_portfolio_limits=True,
+                    enforce_book_nonoverlap=True, book_max_open=1, book_cooldown_gap_s=gap_cd,
+                )
+                assert r_short == "same_pair_horizon_cooldown", f"{bid_cd} @ {hm_cd*60}s expected cooldown, got {r_short}"
+                # At exactly gap_cd: MUST admit!
+                t_ok = base_cd + gap_cd
+                r_ok = ex.check_risk_and_exposure(
+                    conn_cd, book_id=bid_cd, pair=pair_cd, horizon_minutes=hm_cd, side="UP",
+                    stake_usd=1.0, cfg=rcfg_cd, now_utc=datetime.fromtimestamp(t_ok + 2, tz=timezone.utc),
+                    signal_close_utc=iso(t_ok), ignore_portfolio_limits=True,
+                    enforce_book_nonoverlap=True, book_max_open=1, book_cooldown_gap_s=gap_cd,
+                )
+                assert r_ok is None, f"{bid_cd} @ {gap_cd}s expected None, got {r_ok}"
+        finally:
+            conn_cd.close()
+
+    # 5. Option 4 live quote window, config validation, cutoff chain, activation, preflight, MVT & 1-trade cap.
+    for stamp, expected in (
+        ("2026-01-12T00:00:00+00:00", True),   # Monday Tokyo open (00:00 UTC)
+        ("2026-01-15T08:00:00+00:00", True),   # Thursday London open
+        ("2026-01-15T19:49:00+00:00", True),   # 14:49 EST (< 14:50 120m last-start cutoff)
+        ("2026-01-15T19:50:00+00:00", False),  # 14:50 EST (120m last-start cutoff!)
+        ("2026-01-15T21:00:00+00:00", False),  # 21:00 UTC daily blackout
+        ("2026-07-15T18:49:00+00:00", True),   # 14:49 EDT (< 14:50 120m cutoff)
+        ("2026-07-15T18:50:00+00:00", False),  # 14:50 EDT
+        ("2026-01-17T10:00:00+00:00", False),  # Saturday
+        ("2026-01-18T23:59:00+00:00", False),  # Sunday 23:59 UTC
+    ):
+        assert ex._is_option4_live_quote_window_utc(datetime.fromisoformat(stamp)) is expected, stamp
+
+    smoke_dt = datetime(2026, 1, 12, 0, 5, 0, tzinfo=timezone.utc)  # Monday Tokyo open
+    smoke_ep = int(smoke_dt.timestamp())
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        home, fixture_repo = root / "home", root / "repo"
+        home.mkdir()
+        vintage = fixture_repo / "deriv_data" / "runtime" / "rolling_vintages"
+        vintage.mkdir(parents=True)
+        log = fixture_repo / "logs" / "sota_runtime"
+        log.mkdir(parents=True)
+        shutil.copytree(repo / "books", fixture_repo / "books")
+        db = fixture_repo / "deriv_data" / "runtime" / "sota_trade_queue_demo.sqlite"
+        acct = "DMO40171717"
+        receipt = home / "receipt.json"
+        receipt.write_text(json.dumps({
+            "schema": "sota-credential-isolation-receipt/v1", "account_id": acct,
+            "account_mode": "demo", "legacy_credentials_revoked": True,
+            "attested_by": "test", "attested_utc": "2026-01-01T00:00:00Z",
+        }))
+        config = dict(
+            account_mode="demo", account_id=acct, book_ids_raw=",".join(wanted),
+            stake_raw="1.0", max_stake_usd=5.0, max_daily_loss_usd=25.0, max_drawdown_usd=50.0,
+            max_open_contracts=17, max_usd_factor_open=8, max_jpy_factor_open=10,
+            absolute_breakeven_ceiling=0.60, ev_margin=0.005, max_buy_dispatch_delay_s=4.0,
+            queue_db_raw=str(db), log_dir_raw=str(log), credential_isolation_receipt_raw=str(receipt),
+            cutover="option4", fixture_home=home, fixture_repo_root=fixture_repo, allow_fixture=True,
+        )
+        cfg = ex.resolve_and_validate_sota_runtime_config(**config)
+        assert cfg.cutover == "option4" and tuple(cfg.book_ids) == wanted
+        assert (cfg.max_open_contracts, cfg.max_usd_factor_open, cfg.max_jpy_factor_open) == (17, 8, 10)
+        for delta in (
+            dict(book_ids_raw=",".join(reversed(wanted))),
+            dict(book_ids_raw=",".join(wanted[:-1])),
+            dict(max_open_contracts=18), dict(max_usd_factor_open=9), dict(max_jpy_factor_open=11),
+            dict(account_mode="live"), dict(cutover=None),
+        ):
+            _expect_raises(ex.ExecutorError, ex.resolve_and_validate_sota_runtime_config, **(config | delta))
+
+        books = rolling.load_enabled_sota_books_any(repo_root=fixture_repo, account_mode="demo", book_ids=list(wanted))
+        assert len(books) == 17 and sum(isinstance(b, rolling.RollingSotaBookHandle) for b in books) == 14
+        added_exp = ex._build_option4_expected_added_books(books)
+        assert tuple(added_exp) == added_ids
+        _expect_raises(ex.ExecutorError, ex._build_option4_expected_added_books, books[:-1])
+
+        # Seal full cutoff chain up through phase1_option3a_cohort_cutoff.
+        cutoff_ep = smoke_ep - 300
+        cutoff_key = "phase1_option3a_cohort_cutoff"
+        conn = _create_bound_v3_test_db(db, acct)
+        try:
+            for i, label in enumerate(("3book", "4book", "5book", "6book", "option1", "option2")):
+                ep = cutoff_ep - (6 - i) * 60
+                conn.execute(
+                    "INSERT INTO sota_risk_state(key,value_json,updated_utc) VALUES(?,?,?)",
+                    (f"phase1_{label}_cohort_cutoff", json.dumps({
+                        "schema": f"sota-{label}-cohort-cutoff/v1", "account_id": acct,
+                        "cutoff_epoch": ep, "cutoff_utc": iso(ep), "sealed_utc": iso(ep), "reason": "fixture",
+                    }), iso(ep)),
+                )
+            _expect_raises(ex.ExecutorError, ex.assert_option4_cutover_cutoff_sealed, conn, expected_account_id=acct)
+        finally:
+            conn.close()
+
+        seal = ex.seal_option3a_cohort_cutoff(
+            queue_db=db, account_id=acct, account_mode="demo", cutoff_utc=iso(cutoff_ep),
+            reason="fixture option3a cutoff", receipt_path=receipt, pw_home=home,
+        )
+        assert seal["status"] == "sealed"
+
+        smoke_path = home / "smoke4.json"
+        smoke_obj = {
+            "schema": "deriv-sota-vps-preflight/v1", "captured_utc": iso(smoke_ep),
+            "account_mode": "demo", "passed": True, "checks": [
+                {"check": "phase1_runtime_config", "passed": True,
+                 "account_id_sha256": ex.redact_account_id(acct), "book_ids": list(wanted)},
+                {"check": "network_proposal_smoke", "passed": True, "demo_ignore_payout_gate": True, "proposals": [
+                    {"book_id": b.book_id, "pair": b.pair, "horizon_minutes": b.horizon_minutes,
+                     "side": "UP", "proposal_received": True, "ask": "1.00", "payout": "1.82",
+                     "smoke_passed": True, "gate_passed_at_floor": True, "payout_whole_cents_ok": True}
+                    for b in books
+                ]},
+            ],
+        }
+        smoke_path.write_text(json.dumps(smoke_obj))
+        act_kwargs = dict(
+            queue_db=db, account_id=acct, account_mode="demo", smoke_receipt_path=smoke_path,
+            receipt_path=receipt, repo_root=fixture_repo, pw_home=home,
+            now_epoch=smoke_ep + 10, demo_ignore_payout_gate=True,
+        )
+        _expect_raises(ex.ExecutorError, ex.record_option4_activation, **act_kwargs)
+        for bid in wanted:
+            start = cutoff_ep + 60 if bid in added_ids else cutoff_ep - 86400
+            reg = ex.register_cohort_anchor(
+                queue_db=db, account_id=acct, account_mode="demo", book_id=bid,
+                cohort_start_utc=iso(start), venue_time_epoch=start - 60,
+                receipt_path=receipt, repo_root=fixture_repo, pw_home=home,
+            )
+            assert reg["status"] == "registered"
+
+        pre_args = [
+            "--offline-only", "--phase1-policy", "--require-explicit-book-ids", "--cutover", "option4",
+            "--account-mode", "demo", "--book-ids", ",".join(wanted),
+            "--rolling-vintage-dir", str(vintage), "--stake", "1.0",
+            "--max-open-contracts", "17", "--max-usd-factor-open", "8", "--max-jpy-factor-open", "10",
+            "--queue-db", str(db), "--log-dir", str(log), "--credential-isolation-receipt", str(receipt),
+            "--fixture-home", str(home), "--fixture-repo-root", str(fixture_repo),
+        ]
+
+        def run_preflight() -> tuple[int, dict[str, Any]]:
+            out = io.StringIO()
+            with patch.dict(os.environ, {"DERIV_ACCOUNT_ID": acct}), contextlib.redirect_stdout(out):
+                code = preflight.main(pre_args)
+            return code, json.loads(out.getvalue())
+
+        rc, report = run_preflight()
+        assert rc != 0 and not next(c for c in report["checks"] if c["check"] == "option4_activation_recorded")["passed"]
+
+        # Activation MUST fail closed while the 3 added rolling policies have no verified current refit outcome!
+        _expect_raises(ex.ExecutorError, ex.record_option4_activation, **act_kwargs)
+
+        # Stage verified current refit outcomes for all 3 added Option 4 policies:
+        # 2 active nystroem-lgb-stack vintages (AUDJPY 120m strict-session + AUDNZD 30m 135-col tribasis)
+        # + 1 valid current-block abstained transition (USDJPY 120m tokyo_asia), verifying BOTH paths!
+        import lightgbm as _lgb40
+        from sota_book_freeze import atomic_write_file_bytes as _awfb40, serialize_sota_lgb_txt_bytes as _slgb40
+        from sota_book_runtime import compute_sota_content_id_from_buffers as _cid40
+
+        sched_ep40 = smoke_ep - 3600
+        pub_ep40 = smoke_ep - 1800
+        for pol_add in (aj120, an30t):
+            d_add = len(pol_add.feature_cols)
+            k_add = int(pol_add.policy_dict.get("n_seeds", 5))
+            m_add = int(pol_add.policy_dict.get("n_components", 500))
+            arrs_add: dict[str, np.ndarray] = {
+                "med": np.zeros(d_add, dtype=np.float64),
+                "mu": np.zeros(d_add, dtype=np.float64),
+                "sd": np.ones(d_add, dtype=np.float64),
+                "n_seeds": np.asarray([k_add], dtype=np.int64),
+                "blend_weight": np.asarray([0.5], dtype=np.float64),
+            }
+            for si in range(k_add):
+                arrs_add[f"s{si}_nys_components"] = np.zeros((m_add, d_add), dtype=np.float64)
+                arrs_add[f"s{si}_nys_normalization"] = np.eye(m_add, dtype=np.float64) * 0.05
+                arrs_add[f"s{si}_nys_gamma"] = np.asarray([1.0 / d_add], dtype=np.float64)
+                arrs_add[f"s{si}_sgd_coef"] = np.zeros((m_add,), dtype=np.float64)
+                arrs_add[f"s{si}_sgd_intercept"] = np.asarray([0.65], dtype=np.float64)
+            w_buf40 = io.BytesIO()
+            np.savez(w_buf40, **arrs_add)
+            w_b40 = w_buf40.getvalue()
+            X_tiny = np.tile(np.linspace(-1.0, 1.0, 40, dtype=np.float64)[:, None], (1, d_add))
+            y_tiny = (np.arange(40) >= 20).astype(np.int64)
+            clf_tiny = _lgb40.LGBMClassifier(n_estimators=2, num_leaves=4, min_child_samples=5, random_state=0, verbose=-1)
+            clf_tiny.fit(pd.DataFrame(X_tiny, columns=list(pol_add.feature_cols)), y_tiny)
+            lgb_b40 = _slgb40(clf_tiny, list(pol_add.feature_cols), num_iteration=int(clf_tiny.booster_.current_iteration()))
+            vu_ep40 = sched_ep40 + int(pol_add.max_vintage_age_days) * 86400
+            strat40: dict[str, Any] = {
+                "book_id": pol_add.book_id,
+                "policy_content_id": pol_add.content_id,
+                "pair": pol_add.pair,
+                "horizon_minutes": pol_add.horizon_minutes,
+                "allowed_sides": list(pol_add.allowed_sides),
+                "model_kind": pol_add.model_kind,
+                "contract_family": pol_add.contract_family,
+                "feature_cols": list(pol_add.feature_cols),
+                "coverage": pol_add.coverage,
+                "confidence_threshold": 0.05,
+                "rolling_oos_p10_floors": dict(pol_add.rolling_oos_p10_floors),
+                "payout_edge_margin": pol_add.payout_edge_margin,
+                "min_payout_ratio": pol_add.min_payout_ratio,
+                "drop_ny_16h": pol_add.drop_ny_16h,
+                "threshold_mode": pol_add.threshold_mode,
+                "sample_weighting": pol_add.sample_weighting,
+                "selection_mode": pol_add.selection_mode,
+                "session_mode": pol_add.session_mode,
+                "recency_half_life_days": pol_add.recency_half_life_days,
+                "cooldown_gap_s": pol_add.cooldown_gap_s,
+                "platt_calibration": {"UP": {"coef": 0.25, "intercept": 0.40}},
+                "scheduled_refit_utc": iso(sched_ep40),
+                "valid_from_utc": iso(pub_ep40),
+                "valid_until_utc": iso(vu_ep40),
+            }
+            if pol_add.feature_set != "core":
+                strat40["feature_set"] = pol_add.feature_set
+            if pol_add.strict_whole_contract_session:
+                strat40["strict_whole_contract_session"] = True
+            s_b40 = (json.dumps(strat40, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            s_n40 = f"{pol_add.book_id}_strategy.json"
+            w_n40 = f"{pol_add.book_id}_weights.npz"
+            l_n40 = f"{pol_add.book_id}_lgb_s0.txt"
+            vcid40 = _cid40([(s_n40, s_b40), (w_n40, w_b40), (l_n40, lgb_b40)])
+            vid40 = f"{datetime.fromtimestamp(sched_ep40, tz=timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{vcid40}"
+            b_vdir40 = vintage / pol_add.book_id
+            v_sub40 = b_vdir40 / "vintages" / vid40
+            v_sub40.mkdir(parents=True, exist_ok=True)
+            _awfb40(v_sub40 / s_n40, s_b40, mode=0o600, sync_parent=True)
+            _awfb40(v_sub40 / w_n40, w_b40, mode=0o600, sync_parent=True)
+            _awfb40(v_sub40 / l_n40, lgb_b40, mode=0o600, sync_parent=True)
+            vman40 = {
+                "schema": rolling.SOTA_ROLLING_VINTAGE_MANIFEST_SCHEMA,
+                "book_id": pol_add.book_id,
+                "policy_content_id": pol_add.content_id,
+                "allowed_sides": list(pol_add.allowed_sides),
+                "vintage_id": vid40,
+                "vintage_content_id": vcid40,
+                "scheduled_refit_utc": iso(sched_ep40),
+                "valid_from_utc": iso(pub_ep40),
+                "valid_until_utc": iso(vu_ep40),
+                "artifacts": [
+                    {"file": s_n40, "sha256": hashlib.sha256(s_b40).hexdigest(), "bytes": len(s_b40)},
+                    {"file": w_n40, "sha256": hashlib.sha256(w_b40).hexdigest(), "bytes": len(w_b40)},
+                    {"file": l_n40, "sha256": hashlib.sha256(lgb_b40).hexdigest(), "bytes": len(lgb_b40)},
+                ],
+            }
+            m_b40 = (json.dumps(vman40, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            _awfb40(v_sub40 / "vintage.manifest.json", m_b40, mode=0o600, sync_parent=True)
+            rolling.commit_rolling_transition(
+                b_vdir40, policy=pol_add, status="active",
+                published_epoch=pub_ep40, scheduled_refit_epoch=sched_ep40,
+                next_refit_epoch=vu_ep40, vintage_id=vid40, vintage_content_id=vcid40,
+                vintage_manifest_sha256=hashlib.sha256(m_b40).hexdigest(),
+                valid_from_epoch=pub_ep40, valid_until_epoch=vu_ep40,
+                train_window_utc=["2025-09-14T00:00:00Z", iso(sched_ep40)],
+                platt_coef=0.25, platt_intercept=0.40, trusted_root=fixture_repo,
+            )
+        # Missing 3rd added book STILL fails closed!
+        _expect_raises(ex.ExecutorError, ex.record_option4_activation, **act_kwargs)
+        # Stage valid current-block abstained transition for USDJPY 120m tokyo_asia.
+        rolling.commit_rolling_transition(
+            vintage / uj120.book_id, policy=uj120, status="abstained",
+            published_epoch=pub_ep40, scheduled_refit_epoch=sched_ep40,
+            next_refit_epoch=sched_ep40 + int(uj120.max_vintage_age_days) * 86400,
+            reason="fixture_abstain_check",
+            train_window_utc=["2025-09-14T00:00:00Z", iso(sched_ep40)],
+            trusted_root=fixture_repo,
+        )
+
+        # Record Option 4 activation via actual CLI dispatch (now succeeds with all 3 refit outcomes verified!).
+        cli = ["--record-option4-activation", "--account-mode", "demo", "--demo-ignore-payout-gate",
+               "--smoke-receipt", str(smoke_path), "--credential-isolation-receipt", str(receipt)]
+        _expect_raises(ex.ExecutorError, ex.main, cli + ["--seal-option3a-cohort-cutoff"])
+        real_record = partial(ex.record_option4_activation, repo_root=fixture_repo, pw_home=home, now_epoch=smoke_ep + 10)
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"DERIV_ACCOUNT_ID": acct}), \
+                patch.object(ex.DerivEnv, "from_env", return_value=SimpleNamespace(account_id=acct)), \
+                patch.object(ex, "canonical_sota_queue_path", return_value=db), \
+                patch.object(ex, "record_option4_activation", real_record), contextlib.redirect_stdout(buf):
+            assert ex.main(cli) == 0
+        pub = json.loads(buf.getvalue())
+        assert acct not in buf.getvalue() and pub["status"] == "activated"
+        assert pub["activation"]["schema"] == "sota-option4-activation/v1"
+        assert pub["activation"]["ordered_book_ids"] == list(wanted)
+
+        rc, report = run_preflight()
+        assert rc == 0 and report["passed"] is True, report
+        assert next(c for c in report["checks"] if c["check"] == "option4_activation_recorded")["passed"]
+
+        # Verify Option 4 MVT isolates ONLY post-cutoff option4 fills, and Option 3A MVT clamps at option3a cutoff!
+        static = books[2]
+        conn = ex.connect_sota_queue_v3(db, expected_account_id=acct, expected_account_mode="demo")
+        try:
+            for tag, start, pay, mode in (
+                ("old3a", cutoff_ep - 3600, 182, "option3a"),
+                ("wrong", smoke_ep + 3600, 182, "option3a"),
+                ("new4", smoke_ep + 7200, 182, "option4"),
+            ):
+                close = iso(start)
+                end = start + 45 * 60
+                closed = iso(end + 2)
+                ok, sid = ex.enqueue_sota_signal(conn, {
+                    "book_id": static.book_id, "pair": "USDJPY", "horizon_minutes": 45, "side": "UP",
+                    "lane": "wall", "offset_id": 0, "signal_close_utc": close,
+                    "effective_floor": static.effective_floor("UP"), "calibrated_win_prob": 0.65,
+                    "min_payout_ratio": 1.80, "contract_family": "risefall",
+                    "book_content_id": static.content_id, "portfolio_mode": mode,
+                })
+                assert ok
+                conn.execute("UPDATE sota_signals SET status='bought' WHERE signal_id=?", (sid,))
+                conn.execute("""
+                    INSERT INTO sota_contracts (
+                        contract_id, signal_id, book_id, pair, horizon_minutes, side, contract_family,
+                        is_migrated_legacy, cost_unknown, stake_authoritative, account_id, account_mode,
+                        book_content_id, signal_close_utc, buy_price_cents, payout_cents, sell_price_cents,
+                        profit_cents, venue_underlying_symbol, venue_contract_type, venue_start_epoch,
+                        venue_end_epoch, venue_terminal_status, status, opened_utc, closed_utc, updated_utc
+                    ) VALUES (?, ?, ?, 'USDJPY', 45, 'UP', 'risefall', 0, 0, 1, ?, 'demo', ?, ?,
+                              100, ?, ?, ?, 'frxUSDJPY', 'CALL', ?, ?, 'won', 'won', ?, ?, ?)
+                """, (tag, sid, static.book_id, acct, static.content_id, close,
+                      pay, pay, pay - 100, start, end, close, closed, closed))
+        finally:
+            conn.close()
+
+        mvt3a = ledger.evaluate_portfolio_mvt(
+            db, book_ids=list(ex.OPTION3A_ORDERED_BOOK_IDS), repo_root=fixture_repo,
+            canonical_db_path=db, enforce_canonical_db=True, eval_now_utc=iso(smoke_ep + 12000),
+            rolling_vintage_root=vintage, canonical_rolling_vintage_root_path=vintage,
+        )
+        assert mvt3a["option3a_cohort_cutoff_utc"] == iso(cutoff_ep) and mvt3a["eval_now_utc"] == iso(cutoff_ep)
+
+        mvt4 = ledger.evaluate_portfolio_mvt(
+            db, book_ids=list(wanted), repo_root=fixture_repo, canonical_db_path=db, enforce_canonical_db=True,
+            eval_now_utc=iso(smoke_ep + 12000), rolling_vintage_root=vintage,
+            canonical_rolling_vintage_root_path=vintage,
+        )
+        assert mvt4["verdict"] == "HOLD_COLLECTING" and not mvt4["live_trading_authorized"], mvt4
+        assert len(mvt4["by_book"]) == 17
+        assert mvt4["option3a_cohort_cutoff_utc"] == mvt4["option4_cohort_start_utc"] == iso(cutoff_ep)
+        assert mvt4["pillar1_execution_and_parity"]["integrity_anomalies"] == 0
+        assert mvt4["pillar3_portfolio_sequential_wr"]["n_independent"] == 1
+        assert mvt4["unfiltered_settled_summary"]["n_settled"] == 1
+
+        # Missing sealed Option 3A cutoff fails closed on both preflight and MVT.
+        conn = ex.connect_sota_queue_v3(db, expected_account_id=acct, expected_account_mode="demo")
+        try:
+            conn.execute("DELETE FROM sota_risk_state WHERE key=?", (cutoff_key,))
+        finally:
+            conn.close()
+        rc, report = run_preflight()
+        assert rc != 0 and not next(c for c in report["checks"] if c["check"] == "option3a_cohort_cutoff_sealed")["passed"]
+        bad_mvt4 = ledger.evaluate_portfolio_mvt(
+            db, book_ids=list(wanted), repo_root=fixture_repo, canonical_db_path=db, enforce_canonical_db=True,
+            eval_now_utc=iso(smoke_ep + 12000), rolling_vintage_root=vintage,
+            canonical_rolling_vintage_root_path=vintage,
+        )
+        assert bad_mvt4["verdict"] == "HALT_INVESTIGATE"
+        assert "missing_or_invalid_option3a_cohort_cutoff" in bad_mvt4["reasons"]
+
+        # Decision 24 runtime admission invariant: --cutover option4 with --demo-ignore-risk-limits MUST pin 1 trade/book!
+        ex._validate_option3a_demo_risk_bypass("option4", demo_ignore_risk_limits=False, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
+        ex._validate_option3a_demo_risk_bypass("option4", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=1)
+        _expect_raises(ex.ExecutorError, ex._validate_option3a_demo_risk_bypass, "option4",
+                       demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
+        _expect_raises(ex.ExecutorError, ex._validate_option3a_demo_risk_bypass, "option4",
+                       demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=2)
+        for bad_cli4 in (
+            ["--run", "--cutover", "option4", "--account-mode", "demo", "--demo-ignore-risk-limits"],
+            ["--run", "--cutover", "option4", "--account-mode", "demo", "--demo-ignore-risk-limits", "--demo-enforce-book-nonoverlap", "--demo-max-open-per-book", "2"],
+        ):
+            try:
+                ex.main(bad_cli4)
+                raise AssertionError(f"Expected Option 4 CLI rejection for {bad_cli4}")
+            except ex.ExecutorError as exc:
+                assert "option4" in str(exc), exc
+
+
 def main() -> int:
     tests = [
         test_quote_parser_and_dual_ev_gate,
@@ -24539,6 +25223,7 @@ def main() -> int:
         test_option2_cutover_nypm_session_and_recency_decay,
         test_option3_london_full_micro1s_and_cutover,
         test_option3a_hardened_demo_cutover,
+        test_option4_tribasis_tokyo_strict_session_and_cutover,
     ]
     for fn in tests:
         fn()

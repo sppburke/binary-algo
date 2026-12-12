@@ -71,7 +71,7 @@ from sota_book_runtime import (
     SotaBookError,
     compute_sota_content_id_from_buffers,
 )
-from deriv_sota_tick_stream import MICRO1S_FEATURE_COLS
+from deriv_sota_tick_stream import MICRO1S_FEATURE_COLS, TRIANGULAR_BASKET_FEATURE_COLS
 from sota_rolling_runtime import (
     DEMO_ROLLING_LIFECYCLE,
     ROLLING_BOOK_MODE,
@@ -85,6 +85,7 @@ OPTION_A_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_a_202
 OPTION_B_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option_b_20261206/certs")
 PHASE1_P4T_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/p4t_phase1_20261208/certs")
 PHASE2A_P4T_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/p4t_phase2a_20261209/certs")
+OPTION4_ARCHIVE_CERTS_DIR = Path("/mnt/data/deriv-sota-lab/archive/option4_20261212/certs")
 NY_TZ = ZoneInfo("America/New_York")
 PROGRAM_HURDLE_WR = 0.541
 DEV_REF_PAYOUT = 1.82
@@ -96,6 +97,7 @@ PROTOCOL_AMENDMENT_18 = "Owner Decision 18 (2026-12-06)"
 PROTOCOL_AMENDMENT_19 = "Owner Decision 19 (2026-12-06)"
 PROTOCOL_AMENDMENT_20 = "Owner Decision 20 (2026-12-08)"
 PROTOCOL_AMENDMENT_21 = "Owner Decision 21 (2026-12-09)"
+PROTOCOL_AMENDMENT_24 = "Owner Decision 24 (2026-12-12)"
 
 LGB_PARAMS_BASE: dict[str, Any] = {
     "n_estimators": 250,
@@ -433,6 +435,80 @@ DOSSIER_SPECS: tuple[dict[str, Any], ...] = (
         "archive_file": "left_audnzd_ny_m30_c7d_w120d.json",
         "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_ny_m1s_stack_m30_up_v1_result.json",
         "sha256": "7766d82fed488512ef639332374b0a57cd30ab89bbfda908680fe89cc80074e2",
+    },
+    {
+        "role": "rolling",
+        "book_id": "AUDJPY.sota_roll7d_w120d_lf_rec60_stack_m120_up.v1",
+        "pair": "AUDJPY",
+        "horizon_minutes": 120,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "london_full",
+        "recency_half_life_days": 60.0,
+        "block_val_gap_s": 7260,
+        "cooldown_gap_s": 7260,
+        "strict_whole_contract_session": True,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_24,
+        "archive_dir": OPTION4_ARCHIVE_CERTS_DIR,
+        "archive_file": "AUDJPY_london_full_120_core_rec60_stack_UP_120_7_0.04_raw_top_cov.json",
+        "dest_rel": "results/json/deriv_5gate_AUDJPY_sota_roll7d_w120d_lf_rec60_stack_m120_up_v1_result.json",
+        "sha256": "8a7b0c088c1ccdfe15b6e8c63b33fa719a98038bcfb46966669ff28f179f1791",
+    },
+    {
+        "role": "rolling",
+        "book_id": "USDJPY.sota_roll7d_w120d_tk_rec60_stack_m120_up.v1",
+        "pair": "USDJPY",
+        "horizon_minutes": 120,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core66",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.03,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "tokyo_asia",
+        "recency_half_life_days": 60.0,
+        "block_val_gap_s": 7260,
+        "cooldown_gap_s": 7260,
+        "strict_whole_contract_session": True,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_24,
+        "archive_dir": OPTION4_ARCHIVE_CERTS_DIR,
+        "archive_file": "USDJPY_tokyo_asia_120_core_rec60_stack_UP_120_7_0.03_raw_top_cov.json",
+        "dest_rel": "results/json/deriv_5gate_USDJPY_sota_roll7d_w120d_tk_rec60_stack_m120_up_v1_result.json",
+        "sha256": "308c2b0b127bc13afab2e37e385f53fccf65110d6bf18d449a449a40229ff8cd",
+    },
+    {
+        "role": "rolling",
+        "book_id": "AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1",
+        "pair": "AUDNZD",
+        "horizon_minutes": 30,
+        "model_kind": "nystroem-lgb-stack",
+        "feature_set": "core70_tribasis",
+        "policy_feature_set": "core_plus_tribasis",
+        "train_days": 120,
+        "cadence_days": 7,
+        "cov": 0.04,
+        "threshold_mode": "sidecal",
+        "sample_weighting": "uniform",
+        "selection_mode": "raw_top_cov",
+        "session_mode": "ny_pm",
+        "recency_half_life_days": 60.0,
+        "cooldown_gap_s": 1860,
+        "min_payout_ratio": 1.80,
+        "protocol_amendment": PROTOCOL_AMENDMENT_24,
+        "archive_dir": OPTION4_ARCHIVE_CERTS_DIR,
+        "archive_file": "AUDNZD_ny_pm_30_UP_rec60_stack_tribasis_c7_w120_raw_0.04.json",
+        "dest_rel": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+        "sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
     },
     {
         "role": "reserve",
@@ -817,7 +893,7 @@ def _recompute_rolling_dossier(spec: dict[str, Any], dossier: dict[str, Any]) ->
     min_shift_g2 = min(float(shifts[k]["g2_excess"]) for k in expected_shifts)
     min_shift_d4 = min(float(shifts[k]["delays"]["4"]["wr"]) for k in expected_shifts)
     min_shift_d29 = min(float(shifts[k]["delays"]["29"]["wr"]) for k in expected_shifts)
-    min_n_floor = 80 if session_mode == "ny_pm" else 95
+    min_n_floor = 80 if session_mode in {"ny_pm", "tokyo_asia"} else 95
     if not (min_shift_wr >= 0.58 and min_shift_n >= min_n_floor and min_shift_g2 > 0.0 and min_shift_d4 >= PROGRAM_HURDLE_WR and min_shift_d29 >= PROGRAM_HURDLE_WR):
         raise SotaBookError(
             f"{bid}: rolling shift bounds failed (wr={min_shift_wr:.4f}, n={min_shift_n}, min_n_floor={min_n_floor}, g2={min_shift_g2:.4f}, d4={min_shift_d4:.4f}, d29={min_shift_d29:.4f})"
@@ -1180,7 +1256,7 @@ def _publish_rolling_policy_bundle(
         "refit_cadence_days": cadence_days,
         "max_vintage_age_days": cadence_days,
         "cadence_origin_utc_epoch": CADENCE_ORIGIN_UTC_EPOCH,
-        "block_val_gap_s": hm * 60,
+        "block_val_gap_s": int(spec.get("block_val_gap_s", hm * 60)),
         "settle_tol_s": 30 if hm <= 15 else TOL_S,
         "require_positive_platt_slope": req_pos_platt,
         "drop_ny_16h": False,
@@ -1200,6 +1276,10 @@ def _publish_rolling_policy_bundle(
         pol_obj["recency_half_life_days"] = float(spec["recency_half_life_days"])
     if "policy_feature_set" in spec:
         pol_obj["feature_set"] = str(spec["policy_feature_set"])
+    if "cooldown_gap_s" in spec:
+        pol_obj["cooldown_gap_s"] = int(spec["cooldown_gap_s"])
+    if "strict_whole_contract_session" in spec:
+        pol_obj["strict_whole_contract_session"] = bool(spec["strict_whole_contract_session"])
     pol_fname = f"{bid}_policy.json"
     pol_bytes = serialize_sota_strategy_bytes(pol_obj)
     pol_sha = hashlib.sha256(pol_bytes).hexdigest()
@@ -1432,8 +1512,16 @@ def build_all(
             ent = by_id_existing[bid]
         else:
             v = verified[bid]
-            base_cols = core66_cols if str(spec["feature_set"]).startswith("core66") else core70_cols
-            fcols_use = base_cols + (list(MICRO1S_FEATURE_COLS) if str(spec["feature_set"]).endswith("_micro1s") else [])
+            fset_name = str(spec["feature_set"])
+            base_cols = core66_cols if fset_name.startswith("core66") else core70_cols
+            extra_cols: list[str] = []
+            if fset_name.endswith("_micro1s_tribasis"):
+                extra_cols = list(MICRO1S_FEATURE_COLS) + list(TRIANGULAR_BASKET_FEATURE_COLS)
+            elif fset_name.endswith("_micro1s"):
+                extra_cols = list(MICRO1S_FEATURE_COLS)
+            elif fset_name.endswith("_tribasis"):
+                extra_cols = list(TRIANGULAR_BASKET_FEATURE_COLS)
+            fcols_use = base_cols + extra_cols
             ent = _publish_rolling_policy_bundle(
                 spec,
                 dossier_path=v["path"],
@@ -1447,7 +1535,7 @@ def build_all(
 
     updated_r_idx = {
         "schema": SOTA_ROLLING_INDEX_SCHEMA,
-        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18} + {PROTOCOL_AMENDMENT_19} + {PROTOCOL_AMENDMENT_20} + {PROTOCOL_AMENDMENT_21}",
+        "protocol_amendment": f"Owner Decision 15 (2026-11-26) + {PROTOCOL_AMENDMENT_17} + {PROTOCOL_AMENDMENT_18} + {PROTOCOL_AMENDMENT_19} + {PROTOCOL_AMENDMENT_20} + {PROTOCOL_AMENDMENT_21} + {PROTOCOL_AMENDMENT_24}",
         "books": new_rolling_entries,
     }
     atomic_write_file_bytes(r_idx_path, serialize_sota_strategy_bytes(updated_r_idx), mode=0o644, sync_parent=True)

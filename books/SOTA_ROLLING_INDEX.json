@@ -351,8 +351,74 @@
       },
       "model_kind": "nystroem-lgb-stack",
       "pair": "AUDNZD"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "f3d02ed55e1b5c71",
+      "horizon_minutes": 120,
+      "id": "AUDJPY.sota_roll7d_w120d_lf_rec60_stack_m120_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/AUDJPY.sota_roll7d_w120d_lf_rec60_stack_m120_up.v1/AUDJPY.sota_roll7d_w120d_lf_rec60_stack_m120_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_120m_payout_reading": "unavailable",
+        "est_trades_per_year": 197.5,
+        "rolling_oos_mean_ev": 0.2685,
+        "rolling_oos_p10_ev": 0.1779,
+        "rolling_oos_p10_wr": 0.6472,
+        "rolling_oos_paths_clear": "12/12",
+        "rolling_oos_primary_wr": 0.697
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "AUDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "4918ea8494c8c44a",
+      "horizon_minutes": 120,
+      "id": "USDJPY.sota_roll7d_w120d_tk_rec60_stack_m120_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/USDJPY.sota_roll7d_w120d_tk_rec60_stack_m120_up.v1/USDJPY.sota_roll7d_w120d_tk_rec60_stack_m120_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_120m_payout_reading": "unavailable",
+        "est_trades_per_year": 167.75,
+        "rolling_oos_mean_ev": 0.2077,
+        "rolling_oos_p10_ev": 0.1148,
+        "rolling_oos_p10_wr": 0.6125,
+        "rolling_oos_paths_clear": "14/14",
+        "rolling_oos_primary_wr": 0.6636
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "USDJPY"
+    },
+    {
+      "allowed_sides": [
+        "UP"
+      ],
+      "book_mode": "rolling_refit",
+      "content_id": "c2f17d8c7958cb65",
+      "horizon_minutes": 30,
+      "id": "AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1",
+      "lifecycle_status": "demo_rolling_refit_canary",
+      "manifest": "books/AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1/AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1.manifest.json",
+      "metrics": {
+        "decision5_per_trade_30m_payout_reading": "unavailable",
+        "est_trades_per_year": 367.08,
+        "rolling_oos_mean_ev": 0.2034,
+        "rolling_oos_p10_ev": 0.1163,
+        "rolling_oos_p10_wr": 0.6134,
+        "rolling_oos_paths_clear": "15/15",
+        "rolling_oos_primary_wr": 0.6612
+      },
+      "model_kind": "nystroem-lgb-stack",
+      "pair": "AUDNZD"
     }
   ],
-  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05) + Owner Decision 18 (2026-12-06) + Owner Decision 19 (2026-12-06) + Owner Decision 20 (2026-12-08) + Owner Decision 21 (2026-12-09)",
+  "protocol_amendment": "Owner Decision 15 (2026-11-26) + Owner Decision 17 (2026-12-05) + Owner Decision 18 (2026-12-06) + Owner Decision 19 (2026-12-06) + Owner Decision 20 (2026-12-08) + Owner Decision 21 (2026-12-09) + Owner Decision 24 (2026-12-12)",
   "schema": "sota-rolling-book-index/v1"
 }

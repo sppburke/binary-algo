@@ -30,16 +30,24 @@ import stat
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 import lightgbm as lgb
 import numpy as np
+import pandas as pd
 
 from deriv_dataset import PAIRS as MAJOR_PAIRS
 from deriv_runtime_core_v2 import SUPPORTED_CONTRACT_FAMILIES
-from deriv_sota_tick_stream import MICRO1S_FEATURE_COLS, MICRO1S_FEATURE_SET
+from deriv_sota_tick_stream import (
+    MICRO1S_FEATURE_COLS,
+    MICRO1S_FEATURE_SET,
+    TRIANGULAR_BASKET_FEATURE_COLS,
+    TRIANGULAR_BASKET_FEATURE_SET,
+    TRIBASIS_TARGETS,
+)
 from sota_book_freeze import atomic_write_file_bytes, fsync_dir
 from sota_book_runtime import (
     REPO_ROOT,
@@ -65,8 +73,163 @@ DEMO_ROLLING_LIFECYCLE = "demo_rolling_refit_canary"
 VALID_ROLLING_MODEL_KINDS = frozenset({"nystroem-ens", "nystroem-lgb-stack"})
 VALID_THRESHOLD_MODES = frozenset({"sym", "sidecal"})
 VALID_SAMPLE_WEIGHTINGS = frozenset({"uniform", "absret"})
-VALID_SESSION_MODES = frozenset({"ny", "ny_pm", "london_full"})
-VALID_FEATURE_SETS = frozenset({"core", "core_plus_micro1s"})
+VALID_SESSION_MODES = frozenset({"ny", "ny_pm", "london_full", "tokyo_asia"})
+VALID_FEATURE_SETS = frozenset(
+    {"core", "core_plus_micro1s", "core_plus_tribasis", "core_plus_micro1s_tribasis"}
+)
+NY_TZ_ROLLING = ZoneInfo("America/New_York")
+LONDON_TZ_ROLLING = ZoneInfo("Europe/London")
+TOKYO_TZ_ROLLING = ZoneInfo("Asia/Tokyo")
+IDEA5_SESSION_TZ: dict[str, ZoneInfo] = {
+    "ny": NY_TZ_ROLLING,
+    "london_full": LONDON_TZ_ROLLING,
+    "tokyo_asia": TOKYO_TZ_ROLLING,
+}
+IDEA5_SESSION_HOURS: dict[str, tuple[int, int]] = {
+    "ny": (8 * 3600, 16 * 3600 + 50 * 60),
+    "london_full": (8 * 3600, 16 * 3600),
+    "tokyo_asia": (9 * 3600, 18 * 3600),
+}
+
+
+def _dt_sec_of_day(dt_idx: pd.DatetimeIndex) -> np.ndarray:
+    return dt_idx.hour.to_numpy() * 3600 + dt_idx.minute.to_numpy() * 60 + dt_idx.second.to_numpy()
+
+
+def _dt_same_date(a: pd.DatetimeIndex, b: pd.DatetimeIndex) -> np.ndarray:
+    return (a.year.to_numpy() == b.year.to_numpy()) & (a.dayofyear.to_numpy() == b.dayofyear.to_numpy())
+
+
+def is_idea5_whole_contract_tradeable(entry_ts: np.ndarray, horizon_minutes: int) -> np.ndarray:
+    """Whole contract [entry, entry + H] must stay out of UTC 21:00..24:00 and NY 16:50..18:00 rollover."""
+    hm = int(horizon_minutes)
+    if hm <= 0:
+        raise ValueError(f"horizon_minutes must be positive, got {horizon_minutes!r}")
+    e = pd.to_datetime(np.asarray(entry_ts, dtype=np.int64), unit="s", utc=True)
+    x = e + pd.Timedelta(minutes=hm)
+    en, xn = e.tz_convert(NY_TZ_ROLLING), x.tz_convert(NY_TZ_ROLLING)
+    a, b = _dt_sec_of_day(en), _dt_sec_of_day(xn)
+    same = _dt_same_date(en, xn)
+    close_s, reopen_s = 16 * 3600 + 50 * 60, 18 * 3600
+    roll_ok = ((a < close_s) & same & (b < close_s)) | (
+        (a >= reopen_s) & ((same & (b >= reopen_s)) | ((~same) & (b < close_s)))
+    )
+    return (
+        (_dt_sec_of_day(e) < 21 * 3600)
+        & (_dt_sec_of_day(x) < 21 * 3600)
+        & _dt_same_date(e, x)
+        & (e.dayofweek.to_numpy() < 5)
+        & (x.dayofweek.to_numpy() < 5)
+        & roll_ok
+    )
+
+
+def idea5_entry_session_mask(entry_ts: np.ndarray, horizon_minutes: int, session_mode: str) -> np.ndarray:
+    """Exact Idea 5 whole-contract session mask matching horizon_extremes_utils.entry_session_mask."""
+    if session_mode not in IDEA5_SESSION_HOURS:
+        raise ValueError(f"strict_whole_contract_session unsupported for session_mode={session_mode!r}")
+    hm = int(horizon_minutes)
+    e = pd.to_datetime(np.asarray(entry_ts, dtype=np.int64), unit="s", utc=True).tz_convert(
+        IDEA5_SESSION_TZ[session_mode]
+    )
+    x = e + pd.Timedelta(minutes=hm)
+    lo_s, hi_s = IDEA5_SESSION_HOURS[session_mode]
+    return (
+        is_idea5_whole_contract_tradeable(entry_ts, hm)
+        & (e.dayofweek.to_numpy() < 5)
+        & (_dt_sec_of_day(e) >= lo_s)
+        & (_dt_sec_of_day(x) < hi_s)
+        & _dt_same_date(e, x)
+    )
+
+
+def idea5_session_mask(
+    decision_ts: np.ndarray,
+    horizon_minutes: int,
+    session_mode: str,
+    *,
+    delay_s: int = 0,
+) -> np.ndarray:
+    """Exact Idea 5 decision + nominal entry whole-contract session mask."""
+    ts_i = np.asarray(decision_ts, dtype=np.int64)
+    return idea5_entry_session_mask(ts_i, horizon_minutes, session_mode) & idea5_entry_session_mask(
+        ts_i + 1 + int(delay_s), horizon_minutes, session_mode
+    )
+
+
+def is_idea5_whole_contract_tradeable_utc(dt_utc: datetime, horizon_minutes: int) -> bool:
+    """Scalar whole-contract UTC blackout & NY rollover predicate matching is_idea5_whole_contract_tradeable."""
+    hm = int(horizon_minutes)
+    if hm <= 0:
+        return False
+    u = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    x = u + timedelta(minutes=hm)
+    u_sec = u.hour * 3600 + u.minute * 60 + u.second
+    x_sec = x.hour * 3600 + x.minute * 60 + x.second
+    if not (u_sec < 21 * 3600 and x_sec < 21 * 3600 and u.date() == x.date() and u.weekday() < 5 and x.weekday() < 5):
+        return False
+    en = u.astimezone(NY_TZ_ROLLING)
+    xn = x.astimezone(NY_TZ_ROLLING)
+    a = en.hour * 3600 + en.minute * 60 + en.second
+    b = xn.hour * 3600 + xn.minute * 60 + xn.second
+    same = en.date() == xn.date()
+    close_s, reopen_s = 16 * 3600 + 50 * 60, 18 * 3600
+    return ((a < close_s) and same and (b < close_s)) or (
+        (a >= reopen_s) and ((same and (b >= reopen_s)) or ((not same) and (b < close_s)))
+    )
+
+
+def is_idea5_entry_session_utc(dt_utc: datetime, horizon_minutes: int, session_mode: str) -> bool:
+    """Scalar Idea 5 whole-contract session predicate matching idea5_entry_session_mask."""
+    if session_mode not in IDEA5_SESSION_HOURS:
+        return False
+    hm = int(horizon_minutes)
+    if not is_idea5_whole_contract_tradeable_utc(dt_utc, hm):
+        return False
+    u = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    tz = IDEA5_SESSION_TZ[session_mode]
+    e = u.astimezone(tz)
+    x = (u + timedelta(minutes=hm)).astimezone(tz)
+    if e.weekday() >= 5 or e.date() != x.date():
+        return False
+    e_sec = e.hour * 3600 + e.minute * 60 + e.second
+    x_sec = x.hour * 3600 + x.minute * 60 + x.second
+    lo_s, hi_s = IDEA5_SESSION_HOURS[session_mode]
+    return lo_s <= e_sec and x_sec < hi_s
+
+
+def is_idea5_session_decision_utc(
+    dt_utc: datetime,
+    horizon_minutes: int,
+    session_mode: str,
+    *,
+    delay_s: int = 0,
+) -> bool:
+    """Scalar Idea 5 decision + nominal entry (+1+delay_s) whole-contract session predicate."""
+    u = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    return is_idea5_entry_session_utc(u, horizon_minutes, session_mode) and is_idea5_entry_session_utc(
+        u + timedelta(seconds=1 + int(delay_s)), horizon_minutes, session_mode
+    )
+
+
+def is_tokyo_asia_session_utc(dt_utc: datetime, horizon_minutes: int) -> bool:
+    """Scalar Tokyo Asia session check (09:00..18:00-H Asia/Tokyo, weekday, UTC < 21, NY rollover safe)."""
+    hm = int(horizon_minutes)
+    if hm <= 0:
+        return False
+    u = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    if u.weekday() >= 5 or u.hour >= 21:
+        return False
+    tk = u.astimezone(TOKYO_TZ_ROLLING)
+    if tk.weekday() >= 5:
+        return False
+    tk_mod = tk.hour * 60 + tk.minute
+    if not ((9 * 60) <= tk_mod < (18 * 60 - hm)):
+        return False
+    ny = u.astimezone(NY_TZ_ROLLING)
+    ny_mod = ny.hour * 60 + ny.minute
+    rollover_cut = 16 * 60 + 50 - hm
+    return not (rollover_cut <= ny_mod < 18 * 60)
 REQUIRED_ROLLING_DEV_GATES: tuple[str, ...] = (
     "G1_rolling_oos",
     "G2_placebo",
@@ -468,6 +631,8 @@ class RollingSotaPolicy:
     session_mode: str = "ny"
     recency_half_life_days: float = 0.0
     feature_set: str = "core"
+    cooldown_gap_s: int = 0
+    strict_whole_contract_session: bool = False
 
 
 def load_rolling_policy(
@@ -547,21 +712,50 @@ def load_rolling_policy(
         if (
             len(fcols) != base_n_features
             or len(set(fcols)) != base_n_features
-            or any(c in MICRO1S_FEATURE_SET for c in fcols)
+            or any(c in MICRO1S_FEATURE_SET or c in TRIANGULAR_BASKET_FEATURE_SET for c in fcols)
         ):
             raise RollingVintageError(
                 f"{book_id}: rolling policy requires exact {base_n_features} unique core feature_cols for {pair}"
             )
-    else:
+    elif feature_set == "core_plus_micro1s":
         expected_n_features = base_n_features + len(MICRO1S_FEATURE_COLS)
         if (
             len(fcols) != expected_n_features
             or len(set(fcols)) != expected_n_features
             or fcols[base_n_features:] != MICRO1S_FEATURE_COLS
+            or any(c in TRIANGULAR_BASKET_FEATURE_SET for c in fcols[:base_n_features])
         ):
             raise RollingVintageError(
                 f"{book_id}: core_plus_micro1s rolling policy requires exact {expected_n_features} unique "
                 f"feature_cols ending with canonical MICRO1S_FEATURE_COLS for {pair}"
+            )
+    elif feature_set == "core_plus_tribasis":
+        if pair not in TRIBASIS_TARGETS:
+            raise RollingVintageError(f"{book_id}: core_plus_tribasis unsupported for pair {pair}")
+        expected_n_features = base_n_features + len(TRIANGULAR_BASKET_FEATURE_COLS)
+        if (
+            len(fcols) != expected_n_features
+            or len(set(fcols)) != expected_n_features
+            or fcols[base_n_features:] != TRIANGULAR_BASKET_FEATURE_COLS
+            or any(c in MICRO1S_FEATURE_SET for c in fcols[:base_n_features])
+        ):
+            raise RollingVintageError(
+                f"{book_id}: core_plus_tribasis rolling policy requires exact {expected_n_features} unique "
+                f"feature_cols ending with canonical TRIANGULAR_BASKET_FEATURE_COLS for {pair}"
+            )
+    else:
+        if pair not in TRIBASIS_TARGETS:
+            raise RollingVintageError(f"{book_id}: core_plus_micro1s_tribasis unsupported for pair {pair}")
+        expected_suffix = MICRO1S_FEATURE_COLS + TRIANGULAR_BASKET_FEATURE_COLS
+        expected_n_features = base_n_features + len(expected_suffix)
+        if (
+            len(fcols) != expected_n_features
+            or len(set(fcols)) != expected_n_features
+            or fcols[base_n_features:] != expected_suffix
+        ):
+            raise RollingVintageError(
+                f"{book_id}: core_plus_micro1s_tribasis rolling policy requires exact {expected_n_features} unique "
+                f"feature_cols ending with canonical MICRO1S + TRIANGULAR_BASKET feature cols for {pair}"
             )
 
     threshold_mode = str(pol.get("threshold_mode", "sym"))
@@ -610,6 +804,30 @@ def load_rolling_policy(
     origin_ep = _strict_int(pol.get("cadence_origin_utc_epoch"))
     val_gap = _strict_int(pol.get("block_val_gap_s"))
     tol_s = _strict_int(pol.get("settle_tol_s"))
+    raw_strict_session = pol.get("strict_whole_contract_session", False)
+    if type(raw_strict_session) is not bool:
+        raise RollingVintageError(
+            f"{book_id}: invalid strict_whole_contract_session={raw_strict_session!r}"
+        )
+    strict_session = raw_strict_session
+    if strict_session and session_mode not in IDEA5_SESSION_HOURS:
+        raise RollingVintageError(
+            f"{book_id}: strict_whole_contract_session=true unsupported for session_mode={session_mode!r}"
+        )
+    if "cooldown_gap_s" in pol:
+        cooldown_gap_s = _strict_int(pol.get("cooldown_gap_s"))
+    else:
+        cooldown_gap_s = hm * 60
+    valid_val_gaps = (
+        {hm * 60 + tol_s}
+        if (strict_session and tol_s is not None and tol_s > 0)
+        else ({hm * 60, hm * 60 + tol_s} if (tol_s is not None and tol_s > 0) else set())
+    )
+    valid_cooldown_gaps = (
+        {hm * 60, hm * 60 + 60, hm * 60 + tol_s}
+        if (tol_s is not None and tol_s > 0)
+        else set()
+    )
     if (
         cov is None or not (0.0 < cov <= 0.25)
         or min_pay is None or min_pay < 1.70
@@ -619,8 +837,9 @@ def load_rolling_policy(
         or cadence_days is None or cadence_days < 1
         or max_age_days is None or max_age_days != cadence_days
         or origin_ep is None or origin_ep <= 0
-        or val_gap is None or val_gap != hm * 60
         or tol_s is None or tol_s <= 0
+        or val_gap is None or val_gap not in valid_val_gaps
+        or cooldown_gap_s is None or cooldown_gap_s not in valid_cooldown_gaps
     ):
         raise RollingVintageError(f"{book_id}: invalid rolling policy numeric bounds or invariants")
 
@@ -656,6 +875,8 @@ def load_rolling_policy(
         session_mode=session_mode,
         recency_half_life_days=rec_hl,
         feature_set=feature_set,
+        cooldown_gap_s=cooldown_gap_s,
+        strict_whole_contract_session=strict_session,
     )
 
 
@@ -1279,6 +1500,9 @@ def load_verified_vintage_book(
         or strat.get("session_mode", "ny") != policy.session_mode
         or type(strat.get("feature_set", "core")) is not str
         or strat.get("feature_set", "core") != policy.feature_set
+        or _strict_int(strat.get("cooldown_gap_s", policy.horizon_minutes * 60)) != policy.cooldown_gap_s
+        or type(strat.get("strict_whole_contract_session", False)) is not bool
+        or strat.get("strict_whole_contract_session", False) is not policy.strict_whole_contract_session
         or tuple(str(c) for c in (strat.get("feature_cols") or [])) != policy.feature_cols
         or bool(strat.get("drop_ny_16h", False)) != policy.drop_ny_16h
         or "refit_cpcv_p10_floors" in strat
@@ -1520,6 +1744,14 @@ class RollingSotaBookHandle:
     @property
     def feature_set(self) -> str:
         return self.policy.feature_set
+
+    @property
+    def cooldown_gap_s(self) -> int:
+        return self.policy.cooldown_gap_s
+
+    @property
+    def strict_whole_contract_session(self) -> bool:
+        return self.policy.strict_whole_contract_session
 
     def side_floor(self, side: str) -> float:
         s = side.upper()

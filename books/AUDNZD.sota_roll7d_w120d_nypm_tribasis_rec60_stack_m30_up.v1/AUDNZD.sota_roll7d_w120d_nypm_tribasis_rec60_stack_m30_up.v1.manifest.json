@@ -1,0 +1,101 @@
+{
+  "allowed_sides": [
+    "UP"
+  ],
+  "artifacts": [
+    {
+      "bytes": 4804,
+      "file": "AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1_policy.json",
+      "sha256": "5649fb10ec3421452511fa820e3b46f3ec6e5e41bc14298a5cfe5be48ea76848"
+    }
+  ],
+  "book_mode": "rolling_refit",
+  "content_id": "c2f17d8c7958cb65",
+  "created_utc": "2026-12-12T15:02:29Z",
+  "gate_certificates": {
+    "G1_rolling_oos": {
+      "est_trades_per_year": 367.08,
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+      "evidence_sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
+      "min_shift_n": 183,
+      "min_shift_wr": 0.600985,
+      "note": "Overlapping C(6,2) rolling sub-block pair-paths on causal 7d/120d DEV stream (<2026-08-01); NOT strict_certificate CPCV.",
+      "p10_wr": 0.613356,
+      "passed": true,
+      "paths_clear_0541": 15,
+      "paths_counted": 15,
+      "primary_ev": 0.203388,
+      "primary_ev_ci95": [
+        0.074563,
+        0.330883
+      ],
+      "primary_n": 183,
+      "primary_wr": 0.661202,
+      "protocol_amendment": "Owner Decision 24 (2026-12-12)"
+    },
+    "G2_placebo": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+      "evidence_sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
+      "min_shift_excess_hr_rv": 0.085977,
+      "passed": true,
+      "paths_positive": 15,
+      "primary_excess_hour_vol": 0.14397,
+      "verdict": "SKILL BEYOND DRIFT TIMING"
+    },
+    "G3_entry_delay": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+      "evidence_sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
+      "min_shift_d29_wr": 0.600985,
+      "min_shift_d4_wr": 0.596059,
+      "passed": true,
+      "verdict_delay": "OPERATIONALLY ROBUST",
+      "verdict_staleness": "NOT A STALE-FEED ARTIFACT"
+    },
+    "G4_sign_null": {
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+      "evidence_sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
+      "null_joint_passes": 0,
+      "null_max_wr": 0.573171,
+      "null_protocol": "circular_week_shift_donor_interval_purged_with_receiver_time_causal_blocks",
+      "passed": true,
+      "rank_excess_hr_rv": "17/17",
+      "rank_wr": "17/17",
+      "readable_nulls": 16
+    },
+    "G5_payout": {
+      "decision5_per_trade_30m_payout_reading": "unavailable",
+      "evidence_json": "results/json/deriv_5gate_AUDNZD_sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up_v1_result.json",
+      "evidence_sha256": "17317151fec67b7e97ab33f6fa8946d8f95b00f8643f9a4c9d1fda9bab14bc8d",
+      "mean_ev": 0.203388,
+      "min_payout_ratio": 1.8,
+      "p10_ev": 0.116308,
+      "passed": true,
+      "quoted_payout_ratio": 1.82,
+      "verdict": "PAYOUT-CLEARED"
+    },
+    "G6_holdout_or_prospective": {
+      "live_real_money_eligible": false,
+      "mode": "prospective_demo_venue_settled_rotating_vintage",
+      "passed": false,
+      "reason": "Demo-only rotating-vintage canary under Owner Decision 24 (2026-12-12); requires >=50 prospective Demo VENUE_SETTLED trades with EV CI95_lo > 0 verified against canonical transitions.jsonl; never authorizes live CR* trading."
+    }
+  },
+  "horizon_minutes": 30,
+  "id": "AUDNZD.sota_roll7d_w120d_nypm_tribasis_rec60_stack_m30_up.v1",
+  "lifecycle_status": "demo_rolling_refit_canary",
+  "metrics": {
+    "decision5_per_trade_30m_payout_reading": "unavailable",
+    "est_trades_per_year": 367.08,
+    "rolling_oos_mean_ev": 0.2034,
+    "rolling_oos_p10_ev": 0.1163,
+    "rolling_oos_p10_wr": 0.6134,
+    "rolling_oos_paths_clear": "15/15",
+    "rolling_oos_primary_wr": 0.6612
+  },
+  "model_kind": "nystroem-lgb-stack",
+  "pair": "AUDNZD",
+  "protocol_amendment": "Owner Decision 24 (2026-12-12)",
+  "schema": "sota-book-manifest/v1",
+  "settlement_substrate": "deriv_1s_ticks",
+  "summary": "[AUDNZD\u00b730m\u00b7UP] Bounded Demo-only 7d trailing-120d causal rolling-refit policy (nystroem-lgb-stack, core70_tribasis, weighting=uniform, threshold=sidecal, selection=raw_top_cov, cov=0.04, min_payout=1.80) under Owner Decision 24 (2026-12-12). DEV +0d wr=0.6612 (n=183, sub15 p10=0.6134), G4 rank 17/17 (joint_passes=0/16)."
+}

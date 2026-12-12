@@ -52,7 +52,16 @@ from zoneinfo import ZoneInfo
 import deriv_dataset as dd
 from certify_sota_m60_roll14d import fit_rolling_window_ens5
 from certify_sota_stack05 import _clipped_logits, settle_with_intervals
-from deriv_sota_tick_stream import MAJORS, MICRO1S_FEATURE_SET, build_micro1s_features_strict_left
+from deriv_sota_tick_stream import (
+    MAJORS,
+    MICRO1S_FEATURE_SET,
+    TRIANGULAR_BASKET_FEATURE_COLS,
+    TRIANGULAR_BASKET_FEATURE_SET,
+    build_micro1s_features_strict_left,
+    build_triangular_and_basket_1s_features,
+    required_pairs_for_features,
+    required_tribasis_pairs,
+)
 from sota_book_freeze import (
     atomic_write_file_bytes,
     extract_nystroem_ens_arrays,
@@ -68,6 +77,7 @@ from sota_book_runtime import compute_sota_content_id_from_buffers
 from sota_rolling_runtime import (
     DEFAULT_ROLLING_VINTAGE_DIR_REL,
     SOTA_ROLLING_VINTAGE_MANIFEST_SCHEMA,
+    TOKYO_TZ_ROLLING,
     VALID_SESSION_MODES,
     RollingSotaPolicy,
     RollingVintageError,
@@ -79,6 +89,8 @@ from sota_rolling_runtime import (
     _utc_iso_whole,
     acquire_rolling_transition_lock,
     commit_rolling_transition,
+    idea5_entry_session_mask,
+    idea5_session_mask,
     load_rolling_policy,
     load_verified_vintage_book,
     repair_state_mirror_from_journal,
@@ -398,24 +410,30 @@ def _build_streaming_feature_frame_and_target_ticks(
     exact `dd.minute_bars` and `settle_with_intervals(..., horizon_s=horizon_minutes*60, tol_s=settle_tol_s)`.
     """
     target = policy.pair.upper()
-    needed_pairs = list(MAJORS) if target in MAJORS else list(MAJORS) + [target]
+    core_pairs = list(MAJORS) if target in MAJORS else list(MAJORS) + [target]
+    need_tribasis = policy.feature_set in {"core_plus_tribasis", "core_plus_micro1s_tribasis"} or any(
+        c in TRIANGULAR_BASKET_FEATURE_SET for c in policy.feature_cols
+    )
+    all_needed_pairs = list(required_pairs_for_features(target, policy.feature_cols, include_tribasis=need_tribasis))
     audit_by_pair: dict[str, Any] = {}
+    day_lists_by_pair: dict[str, list[tuple[date_cls, Path, str]]] = {}
     closes_others: dict[str, pd.Series] = {}
     tgt_ts_parts: list[np.ndarray] = []
     tgt_px_parts: list[np.ndarray] = []
 
-    for p in needed_pairs:
+    for p in all_needed_pairs:
         day_list, counts = _audit_and_plan_pair_files(
             ticks_root, p, first_day=first_day, last_day=last_day, trusted_root=trusted_root
         )
         audit_by_pair[p] = counts
+        day_lists_by_pair[p] = day_list
         if p == target:
             for d_cur, pq_p, sha in day_list:
                 ts_d, px_d = _read_day_ticks_verified(pq_p, day=d_cur, cutoff_utc=cutoff_utc, expected_sha256=sha, trusted_root=trusted_root)
                 if len(ts_d):
                     tgt_ts_parts.append(ts_d)
                     tgt_px_parts.append(px_d)
-        else:
+        elif p in core_pairs:
             close_idx_parts: list[np.ndarray] = []
             close_val_parts: list[np.ndarray] = []
             for d_cur, pq_p, sha in day_list:
@@ -452,7 +470,9 @@ def _build_streaming_feature_frame_and_target_ticks(
     del b_tgt, closes_others, target_close_t
     X["decision_ts"] = dec
     X = X.astype({c: "float32" for c in X.columns if X[c].dtype == np.float64})
-    if policy.feature_set == "core_plus_micro1s" or any(c in MICRO1S_FEATURE_SET for c in policy.feature_cols):
+    if policy.feature_set in {"core_plus_micro1s", "core_plus_micro1s_tribasis"} or any(
+        c in MICRO1S_FEATURE_SET for c in policy.feature_cols
+    ):
         X_m1, m1_cols = build_micro1s_features_strict_left(
             dec,
             ts_tgt,
@@ -462,6 +482,46 @@ def _build_streaming_feature_frame_and_target_ticks(
         for j, cname in enumerate(m1_cols):
             X[cname] = X_m1[:, j]
         del X_m1
+    if need_tribasis:
+        tri_peers = [p for p in required_tribasis_pairs(target) if p != target]
+        X_tri = np.empty((len(dec), len(TRIANGULAR_BASKET_FEATURE_COLS)), dtype=np.float64)
+        chunk_days = 7
+        chunks = dec // (chunk_days * 86_400)
+        cuts = np.r_[0, np.flatnonzero(chunks[1:] != chunks[:-1]) + 1, len(dec)]
+        for lo, hi in zip(cuts[:-1], cuts[1:]):
+            t_chunk = dec[lo:hi]
+            lower = int(t_chunk[0]) - 96 * 3600
+            upper = int(t_chunk[-1]) + 1
+            c_first_day = datetime.fromtimestamp(lower, tz=timezone.utc).date()
+            c_last_day = datetime.fromtimestamp(int(t_chunk[-1]), tz=timezone.utc).date()
+            a_t, b_t = np.searchsorted(ts_tgt, [lower, upper], side="left")
+            bundle: dict[str, tuple[np.ndarray, np.ndarray]] = {target: (ts_tgt[a_t:b_t], px_tgt[a_t:b_t])}
+            for p_peer in tri_peers:
+                p_ts_parts: list[np.ndarray] = []
+                p_px_parts: list[np.ndarray] = []
+                for d_cur, pq_p, sha in day_lists_by_pair[p_peer]:
+                    if d_cur < c_first_day or d_cur > c_last_day:
+                        continue
+                    ts_d, px_d = _read_day_ticks_verified(
+                        pq_p, day=d_cur, cutoff_utc=cutoff_utc, expected_sha256=sha, trusted_root=trusted_root
+                    )
+                    if len(ts_d):
+                        p_ts_parts.append(ts_d)
+                        p_px_parts.append(px_d)
+                if p_ts_parts:
+                    pts = np.concatenate(p_ts_parts)
+                    ppx = np.concatenate(p_px_parts)
+                    a_p, b_p = np.searchsorted(pts, [lower, upper], side="left")
+                    bundle[p_peer] = (pts[a_p:b_p], ppx[a_p:b_p])
+                else:
+                    bundle[p_peer] = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64))
+            tri_block, tri_cols = build_triangular_and_basket_1s_features(target, t_chunk, bundle)
+            X_tri[lo:hi] = tri_block
+            del bundle, tri_block
+            gc.collect()
+        for j, cname in enumerate(TRIANGULAR_BASKET_FEATURE_COLS):
+            X[cname] = X_tri[:, j]
+        del X_tri
     X = X.reset_index(names="bar_start_ts")
     missing = [c for c in policy.feature_cols if c not in X.columns]
     if missing:
@@ -478,8 +538,9 @@ def _build_decision_eligible_indices(
     settle_tol_s: int,
     cutoff_utc: int,
     session_mode: str = "ny",
+    strict_whole_contract_session: bool = False,
 ) -> np.ndarray:
-    """Strictly decision-time Deriv session mask (ny, ny_pm, or london_full; UTC < 21, NY rollover guard, <50% NaN)."""
+    """Strictly decision-time Deriv session mask (ny, ny_pm, london_full, or tokyo_asia; <50% NaN)."""
     if session_mode not in VALID_SESSION_MODES:
         raise ValueError(f"unsupported session_mode: {session_mode!r}")
     ts = df_dev["decision_ts"].to_numpy(dtype=np.int64)
@@ -487,23 +548,35 @@ def _build_decision_eligible_indices(
         raise ArchiveIncompleteError("feature frame decision_ts is not strictly ascending")
     X = df_dev[fcols].to_numpy(dtype=np.float64)
     row_ok = np.mean(~np.isfinite(X), axis=1) < 0.50
-    dt_utc = pd.to_datetime(ts, unit="s", utc=True)
-    dt_ny = dt_utc.tz_convert(NY_TZ)
-    ny_mod = dt_ny.hour.to_numpy() * 60 + dt_ny.minute.to_numpy()
-    utc_ok = dt_utc.hour.to_numpy() < 21
-    if session_mode == "london_full":
-        dt_ln = dt_utc.tz_convert(LONDON_TZ)
-        ln_wd = dt_ln.dayofweek.to_numpy()
-        ln_mod = dt_ln.hour.to_numpy() * 60 + dt_ln.minute.to_numpy()
-        wd_utc = dt_utc.dayofweek.to_numpy()
-        rollover_cut = 16 * 60 + 50 - int(horizon_minutes)
-        rollover_ok = ~((ny_mod >= rollover_cut) & (ny_mod < 18 * 60))
-        in_session = (wd_utc < 5) & rollover_ok & (ln_wd < 5) & (ln_mod >= 8 * 60) & (ln_mod < 16 * 60 - int(horizon_minutes))
+    if strict_whole_contract_session:
+        in_session = idea5_session_mask(ts, int(horizon_minutes), session_mode, delay_s=0)
+        utc_ok = np.ones(len(ts), dtype=bool)
     else:
-        wd = dt_ny.dayofweek.to_numpy()
-        ny_start_mod = (12 * 60 + 30) if session_mode == "ny_pm" else (8 * 60)
-        ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
-        in_session = (wd < 5) & (ny_mod >= ny_start_mod) & (ny_mod < ny_end_mod)
+        dt_utc = pd.to_datetime(ts, unit="s", utc=True)
+        dt_ny = dt_utc.tz_convert(NY_TZ)
+        ny_mod = dt_ny.hour.to_numpy() * 60 + dt_ny.minute.to_numpy()
+        utc_ok = dt_utc.hour.to_numpy() < 21
+        if session_mode == "london_full":
+            dt_ln = dt_utc.tz_convert(LONDON_TZ)
+            ln_wd = dt_ln.dayofweek.to_numpy()
+            ln_mod = dt_ln.hour.to_numpy() * 60 + dt_ln.minute.to_numpy()
+            wd_utc = dt_utc.dayofweek.to_numpy()
+            rollover_cut = 16 * 60 + 50 - int(horizon_minutes)
+            rollover_ok = ~((ny_mod >= rollover_cut) & (ny_mod < 18 * 60))
+            in_session = (wd_utc < 5) & rollover_ok & (ln_wd < 5) & (ln_mod >= 8 * 60) & (ln_mod < 16 * 60 - int(horizon_minutes))
+        elif session_mode == "tokyo_asia":
+            dt_tk = dt_utc.tz_convert(TOKYO_TZ_ROLLING)
+            tk_wd = dt_tk.dayofweek.to_numpy()
+            tk_mod = dt_tk.hour.to_numpy() * 60 + dt_tk.minute.to_numpy()
+            wd_utc = dt_utc.dayofweek.to_numpy()
+            rollover_cut = 16 * 60 + 50 - int(horizon_minutes)
+            rollover_ok = ~((ny_mod >= rollover_cut) & (ny_mod < 18 * 60))
+            in_session = (wd_utc < 5) & rollover_ok & (tk_wd < 5) & (tk_mod >= 9 * 60) & (tk_mod < 18 * 60 - int(horizon_minutes))
+        else:
+            wd = dt_ny.dayofweek.to_numpy()
+            ny_start_mod = (12 * 60 + 30) if session_mode == "ny_pm" else (8 * 60)
+            ny_end_mod = 16 * 60 + 50 - int(horizon_minutes)
+            in_session = (wd < 5) & (ny_mod >= ny_start_mod) & (ny_mod < ny_end_mod)
     horizon_s = int(horizon_minutes) * 60
     cutoff_ok = (ts + 1 + 29 + horizon_s + int(settle_tol_s)) < int(cutoff_utc)
     return np.flatnonzero(row_ok & in_session & utc_ok & cutoff_ok).astype(np.int64)
@@ -538,10 +611,11 @@ def _fit_rolling_policy_window(
     if rec_hl > 0.0 and refit_epoch is None:
         raise ValueError("refit_epoch is required when recency_half_life_days > 0")
 
-    eff_min_val = 350 if session_mode == "ny_pm" else int(min_val)
-    eff_min_pool = 1000 if session_mode == "ny_pm" else (eff_min_val + 1000)
-    eff_min_fit = 500 if session_mode == "ny_pm" else 800
-    eff_min_mv = 300 if session_mode == "ny_pm" else 400
+    narrow_session = session_mode in {"ny_pm", "tokyo_asia"}
+    eff_min_val = 350 if narrow_session else int(min_val)
+    eff_min_pool = 1000 if narrow_session else (eff_min_val + 1000)
+    eff_min_fit = 500 if narrow_session else 800
+    eff_min_mv = 300 if narrow_session else 400
 
     pool = np.asarray(pool_idx, dtype=np.int64)
     if len(pool) < eff_min_pool:
@@ -769,6 +843,8 @@ def _stage_immutable_vintage_dir(
         ("session_mode", policy.session_mode),
         ("recency_half_life_days", policy.recency_half_life_days),
         ("feature_set", policy.feature_set),
+        ("cooldown_gap_s", policy.cooldown_gap_s),
+        ("strict_whole_contract_session", policy.strict_whole_contract_session),
     ):
         if opt_k in policy.policy_dict:
             base_strat[opt_k] = opt_v
@@ -1009,6 +1085,17 @@ def run_rolling_refit(
         horizon_s=horizon_s,
         tol_s=policy.settle_tol_s,
     )
+    if policy.strict_whole_contract_session:
+        # Mirror Idea 5 session_settlements: require both nominal and realized entry timestamps
+        # to keep the whole contract inside the certified session and out of UTC/NY blackouts.
+        valid_arr = valid_arr & idea5_session_mask(
+            dec_ts, policy.horizon_minutes, policy.session_mode, delay_s=0
+        )
+        real_ix = np.flatnonzero(valid_arr)
+        if len(real_ix):
+            valid_arr[real_ix] &= idea5_entry_session_mask(
+                entry_true[real_ix], policy.horizon_minutes, policy.session_mode
+            )
     del ts_tgt, px_tgt
     gc.collect()
 
@@ -1019,9 +1106,10 @@ def run_rolling_refit(
         settle_tol_s=policy.settle_tol_s,
         cutoff_utc=sched_ep,
         session_mode=policy.session_mode,
+        strict_whole_contract_session=policy.strict_whole_contract_session,
     )
     X_all = frame[fcols].to_numpy(
-        dtype=(np.float64 if policy.feature_set == "core_plus_micro1s" else np.float32)
+        dtype=(np.float64 if policy.feature_set != "core" else np.float32)
     )
     del frame
     gc.collect()
@@ -1032,7 +1120,7 @@ def run_rolling_refit(
     pool_mask = (
         elig_settled
         & (elig_ts >= train_lo_ep)
-        & (elig_ts < sched_ep - horizon_s)
+        & (elig_ts < sched_ep - policy.block_val_gap_s)
         & (elig_exit > 0)
         & (elig_exit < sched_ep)
     )
@@ -1045,6 +1133,7 @@ def run_rolling_refit(
         and policy.session_mode == "ny"
         and policy.recency_half_life_days == 0.0
         and policy.feature_set == "core"
+        and not policy.strict_whole_contract_session
     ):
         fit = fit_rolling_window_ens5(
             X_all,
