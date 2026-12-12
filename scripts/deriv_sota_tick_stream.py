@@ -36,6 +36,7 @@ HistoryRequestFn = Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
 MAJORS: tuple[str, ...] = tuple(dd.PAIRS)
 DEFAULT_RING_SECONDS = 345_600  # 96h of 1s ticks (~2.8 MB/pair) spans 48h FX weekends + 1440m lookbacks
 DEFAULT_WARMUP_MIN_BARS = 1_600
+WARMUP_CANONICAL_PAGE_S = 999  # One quote per second stays below the 1,000-quote saturation threshold.
 DEFAULT_SOTA_TICK_STORE = Path("deriv_data/sota_ticks_1s")
 
 MICRO1S_FEATURE_COLS: tuple[str, ...] = (
@@ -480,7 +481,7 @@ class LiveTickBuffer:
         history_request_fn: HistoryRequestFn | None = None,
         retry_backoff_s: float | None = None,
     ) -> tuple[list[int], list[float]]:
-        """Fetch one <=1000s window with explicit {start, end} via injected history_request_fn (spec §3.3)."""
+        """Fetch an inclusive page, subdividing saturated canonical windows before commit."""
         req_fn: Any = history_request_fn if history_request_fn is not None else client.request
         for attempt in range(4):
             try:
@@ -497,13 +498,7 @@ class LiveTickBuffer:
                     resp = await req_fn(payload, 20.0)
                 if request_spacing_s > 0.0:
                     await asyncio.sleep(request_spacing_s)
-                hist = resp.get("history") or {}
-                raw_t = [int(x) for x in (hist.get("times") or [])]
-                raw_p = [float(x) for x in (hist.get("prices") or [])]
-                # Guard Provenance #3: keep only ticks strictly inside [w_start, w_end]
-                times = [t for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
-                prices = [p for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
-                return times, prices
+                break
             except (DerivAPIError, asyncio.TimeoutError) as exc:
                 retryable, is_rl = is_retryable_history_error(exc)
                 if retryable and attempt < 3:
@@ -513,7 +508,29 @@ class LiveTickBuffer:
                         await asyncio.sleep(delay)
                     continue
                 raise
-        return [], []
+        hist = resp.get("history") or {}
+        raw_t = [int(x) for x in (hist.get("times") or [])]
+        raw_p = [float(x) for x in (hist.get("prices") or [])]
+        if len(raw_t) != len(raw_p):
+            raise SotaFeatureError(f"{sym}: unequal history arrays")
+        # Wide probes are discarded by the adaptive scanner. Split canonical
+        # pages outside the retry loop so an exhausted child fails only once.
+        if len(raw_t) >= 1000 and w_end - w_start < 1000:
+            if w_start == w_end:
+                raise SotaFeatureError(f"{sym}: saturated single second {w_start}")
+            mid = (w_start + w_end) // 2
+            options = dict(
+                request_spacing_s=request_spacing_s,
+                history_request_fn=history_request_fn,
+                retry_backoff_s=retry_backoff_s,
+            )
+            left_t, left_p = await self._request_history_paced(client, sym, w_start, mid, **options)
+            right_t, right_p = await self._request_history_paced(client, sym, mid + 1, w_end, **options)
+            return left_t + right_t, left_p + right_p
+        # Guard Provenance #3: keep only ticks strictly inside [w_start, w_end]
+        times = [t for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
+        prices = [p for t, p in zip(raw_t, raw_p) if w_start <= t <= w_end and math.isfinite(p) and p > 0.0]
+        return times, prices
 
     async def warmup_from_public_ws(
         self,
@@ -525,7 +542,7 @@ class LiveTickBuffer:
         history_request_fn: HistoryRequestFn | None = None,
         now_epoch: int | None = None,
     ) -> None:
-        """Rate-limit-safe (< 24 req/min), weekend-aware incremental warmup using 1000s {start, end} windows."""
+        """Rate-limit-safe (< 24 req/min), weekend-aware incremental warmup using inclusive windows."""
         now_s = int(time.time()) if now_epoch is None else int(now_epoch)
         max_scan_floor = now_s - 5 * 86_400  # 5 calendar days spans any 48h weekend + holiday + 1440m lookback
         for p in self.pairs:
@@ -535,12 +552,11 @@ class LiveTickBuffer:
 
             # 1. Fill forward gap from `now_s` down to `existing_max`
             cursor = now_s
-            while cursor > max_scan_floor:
-                if existing_max is not None and cursor <= existing_max:
-                    break
+            forward_floor = max(max_scan_floor, existing_max) if existing_max is not None else max_scan_floor
+            while cursor >= forward_floor:
                 if existing_max is None and self.distinct_minute_count(p) >= min_bars and cursor <= (now_s - lookback_hours * 3600):
                     break
-                w_start = max(max_scan_floor, (existing_max + 1) if existing_max is not None else (cursor - 999), cursor - 999)
+                w_start = max(forward_floor, cursor - WARMUP_CANONICAL_PAGE_S + 1)
                 times, prices = await self._request_history_paced(
                     client,
                     sym,
@@ -558,11 +574,11 @@ class LiveTickBuffer:
                 cursor = w_start - 1
 
             # 2. If persisted + recent ticks still have < min_bars distinct minutes (e.g. Monday morning after 48h weekend),
-            # page backwards prior to `existing_min` in 1000s {start, end} windows until >= min_bars active minutes are loaded.
+            # page backwards prior to `existing_min` until >= min_bars active minutes are loaded.
             if self.distinct_minute_count(p) < min_bars and existing_min is not None:
                 cursor_old = existing_min - 1
                 while cursor_old > max_scan_floor and self.distinct_minute_count(p) < min_bars:
-                    w_start = max(max_scan_floor, cursor_old - 999)
+                    w_start = max(max_scan_floor, cursor_old - WARMUP_CANONICAL_PAGE_S + 1)
                     times, prices = await self._request_history_paced(
                         client,
                         sym,

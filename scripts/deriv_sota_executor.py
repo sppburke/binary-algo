@@ -93,6 +93,7 @@ from deriv_sota_tick_stream import (
     DEFAULT_SOTA_TICK_STORE,
     DEFAULT_WARMUP_MIN_BARS,
     MAJORS,
+    WARMUP_CANONICAL_PAGE_S,
     LiveTickBuffer,
     SotaFeatureError,
     build_pair_decision_snapshot,
@@ -4247,11 +4248,17 @@ def is_safety_latch_set(conn: sqlite3.Connection) -> dict[str, Any] | None:
         return {"raw": str(row[0])}
 
 
-def commit_safety_latch(conn: sqlite3.Connection, reason: str, **detail: Any) -> dict[str, Any]:
+def commit_safety_latch(
+    conn: sqlite3.Connection, reason: str, *, preserve_existing: bool = False, **detail: Any
+) -> dict[str, Any]:
     now = utc_iso()
     val = {"latched_utc": now, "reason": str(reason), **detail}
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # Recovery diagnostics must not replace an operator stop, even across concurrent writes.
+        if preserve_existing and (existing := is_safety_latch_set(conn)) is not None:
+            conn.execute("COMMIT")
+            return existing
         conn.execute(
             """
             INSERT INTO sota_risk_state (key, value_json, updated_utc)
@@ -6806,6 +6813,19 @@ class _DailyRotatingJsonlLogger(JsonlLogger):
             fh.write(json.dumps(row, sort_keys=True, default=_core_json_default) + "\n")
 
 
+def _risefall_route_conflicts(
+    evidence: dict[str, Any], symbol: str, contract_type: str, *, require_route: bool = False
+) -> bool:
+    """Reject inconsistent aliases. Recovery and settlement also require a complete POC route."""
+    if require_route and (
+        "contract_type" not in evidence or not ("underlying" in evidence or "underlying_symbol" in evidence)
+    ):
+        return True
+    return ("contract_type" in evidence and evidence["contract_type"] != contract_type) or any(
+        key in evidence and evidence[key] != symbol for key in ("symbol", "underlying_symbol", "underlying")
+    )
+
+
 class SotaTradeExecutor:
     def __init__(
         self,
@@ -6864,6 +6884,11 @@ class SotaTradeExecutor:
                     "demo_max_open_per_book > 1 requires demo_ignore_risk_limits and demo_enforce_book_nonoverlap"
                 )
         self.portfolio_cohort_mode = str(portfolio_cohort_mode)
+        _validate_option3a_demo_risk_bypass(
+            self.portfolio_cohort_mode, demo_ignore_risk_limits=self.demo_ignore_risk_limits,
+            demo_enforce_book_nonoverlap=self.demo_enforce_book_nonoverlap,
+            demo_max_open_per_book=self.demo_max_open_per_book,
+        )
         self.stake_usd = float(stake_usd)
         self.db_path = Path(db_path)
         self.log_dir = Path(log_dir)
@@ -7404,6 +7429,14 @@ class SotaTradeExecutor:
             return {"signal_id": signal_id, "status": st_f, "reason": rsn_pf}
 
         prop = prop_resp.get("proposal") or {}
+        if is_v3 and family == "risefall":
+            echo = prop_resp.get("echo_req")
+            if any(
+                isinstance(src, dict) and _risefall_route_conflicts(src, SOTA_DERIV_SYMBOLS[pair], ctype)
+                for src in (echo, prop)
+            ):
+                _set_sig_status("rejected", "proposal_route_conflict", now)
+                return {"signal_id": signal_id, "status": "rejected", "reason": "proposal_route_conflict"}
         payout_exact_frac: Fraction | None = None
         if family == "multiplier":
             cert_cf = payload.get("certified_commission_frac")
@@ -7796,6 +7829,28 @@ class SotaTradeExecutor:
             _set_sig_status("buy_unknown", f"proposal_id:{proposal_id}|missing_contract_id", post_now, prop_id=str(proposal_id))
             return {"signal_id": signal_id, "status": "buy_unknown", "reason": "missing_contract_id"}
 
+        if is_v3 and family == "risefall" and _risefall_route_conflicts(buy_obj, SOTA_DERIV_SYMBOLS[pair], ctype):
+            # Retain the ACK on the signal even if a later operator stop replaces the account latch.
+            reason = f"proposal_id:{proposal_id}|ack_route_conflict|raw_hash:{raw_hash(buy_resp)}"
+            stamp = utc_iso(post_now)
+            latch = {
+                "latched_utc": stamp, "reason": "buy_ack_route_conflict",
+                "signal_id": signal_id, "contract_id": str(contract_id),
+            }
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE sota_signals SET status='buy_unknown', reason=?, proposal_id=?, contract_id=?, updated_utc=? "
+                    "WHERE signal_id=?",
+                    (reason, str(proposal_id), str(contract_id), stamp, signal_id),
+                )
+                conn.execute(
+                    "INSERT INTO sota_risk_state (key, value_json, updated_utc) VALUES ('phase1_safety_latch', ?, ?) "
+                    "ON CONFLICT(key) DO NOTHING",
+                    (json.dumps(latch, sort_keys=True), stamp),
+                )
+            return {"signal_id": signal_id, "status": "buy_unknown", "reason": "ack_route_conflict"}
+
         # Parse buy_price & payout; on v3 detect differing venue buy cost -> persist & trip phase1_safety_latch!
         raw_bp = buy_obj.get("buy_price")
         cost_unknown_flag = 0
@@ -7848,6 +7903,8 @@ class SotaTradeExecutor:
         # On v3, NEVER populate authoritative venue_* columns from local clock/config fallbacks (populated strictly from venue responses/POC)!
         venue_start_v3 = _safe_int_epoch(buy_obj.get("start_time"), _safe_int_epoch(buy_obj.get("date_start"), 0)) or None
         venue_end_v3 = _safe_int_epoch(buy_obj.get("expiry_time"), _safe_int_epoch(buy_obj.get("date_expiry"), 0)) or None
+        if is_v3 and family == "risefall" and venue_end_v3 is not None:
+            exp_ep = venue_end_v3
         exp_utc = datetime.fromtimestamp(exp_ep, tz=timezone.utc).isoformat()
         sig_close = str(payload["signal_close_utc"])
         book_cid_opt = str(payload["book_content_id"]) if payload.get("book_content_id") else None
@@ -7975,9 +8032,14 @@ class SotaTradeExecutor:
         errors = 0
         try:
             port_resp = await self._call_typed("account_read", {"portfolio": 1}, timeout=6.0)
-            contracts = (port_resp.get("portfolio") or {}).get("contracts") or []
+            contracts = (port_resp.get("portfolio") or {}).get("contracts")
+            if is_v3 and (not isinstance(contracts, list) or not all(isinstance(c, dict) for c in contracts)):
+                raise ExecutorError("missing or malformed portfolio contracts")
+            contracts = contracts or []
         except Exception as exc:
             self._safe_log("portfolio_reconcile_error", error=str(exc)[:240])
+            if is_v3:
+                return len(uncertain)
             contracts = []
 
         owned_cids = {str(r[0]) for r in conn.execute("SELECT contract_id FROM sota_contracts").fetchall()}
@@ -7994,11 +8056,36 @@ class SotaTradeExecutor:
             family = str(payload.get("contract_family", "risefall"))
             reason_str = str(row["reason"] or "")
             want_prop_id = reason_str.split("|", 1)[0][len("proposal_id:") :] if reason_str.startswith("proposal_id:") else ""
+            ack_cid = None
+            if is_v3:
+                persisted, ack_cid = conn.execute(
+                    "SELECT proposal_id, contract_id FROM sota_signals WHERE signal_id=?", (sid,)
+                ).fetchone()
+                if not ack_cid and "ack_route_conflict" in reason_str.split("|"):
+                    commit_safety_latch(conn, "missing_ack_contract_id", preserve_existing=True, signal_id=sid)
+                    errors += 1
+                    continue
+                if persisted and want_prop_id and str(persisted) != want_prop_id:
+                    commit_safety_latch(conn, "conflicting_local_proposal_id", preserve_existing=True, signal_id=sid)
+                    errors += 1
+                    continue
+                want_prop_id = str(persisted or want_prop_id)
+
+            def conflicts(item: dict[str, Any]) -> bool:
+                pt = item.get("passthrough")
+                supplied_sid = pt.get("sota_signal_id") if isinstance(pt, dict) else None
+                supplied_pid = item.get("proposal_id")
+                return bool((supplied_sid is not None and supplied_sid != sid) or
+                            (want_prop_id and supplied_pid is not None and str(supplied_pid) != want_prop_id))
+
             # BLOCKER #3: Collect ALL matching candidates across portfolio AND statement (refuse ambiguous duplicates!).
             matches_by_cid: dict[str, dict[str, Any]] = {}
+            if ack_cid:
+                # The ACK is sufficient to query this ID without tags. Any competing tag makes recovery ambiguous.
+                matches_by_cid[ack_cid] = {"contract_id": ack_cid}
             for c in contracts:
                 cid_cand = str(c.get("contract_id") or "")
-                if not cid_cand or cid_cand in owned_cids:
+                if not cid_cand or (not ack_cid and cid_cand in owned_cids):
                     continue
                 pt_obj = c.get("passthrough") if isinstance(c.get("passthrough"), dict) else {}
                 c_prop = str(c.get("proposal_id") or "")
@@ -8008,19 +8095,27 @@ class SotaTradeExecutor:
             if stmt_txs is None:
                 try:
                     st_resp = await self._call_typed("account_read", {"statement": 1, "description": 1, "limit": 25}, timeout=6.0)
-                    stmt_txs = ((st_resp.get("statement") or {}).get("transactions")) or []
+                    transactions = (st_resp.get("statement") or {}).get("transactions")
+                    if is_v3 and (not isinstance(transactions, list) or not all(isinstance(t, dict) for t in transactions)):
+                        raise ExecutorError("missing or malformed statement transactions")
+                    stmt_txs = transactions or []
                 except Exception:
+                    if is_v3:
+                        self._safe_log("statement_reconcile_unavailable", signal_id=sid)
+                        return errors + 1
                     stmt_txs = []
             for tx in stmt_txs:
                 if str(tx.get("action_type") or "").lower() != "buy":
                     continue
                 cid_tx = str(tx.get("contract_id") or "")
-                if not cid_tx or cid_tx in owned_cids:
+                if not cid_tx or (not ack_cid and cid_tx in owned_cids):
                     continue
                 pt_tx = tx.get("passthrough") if isinstance(tx.get("passthrough"), dict) else {}
                 tx_prop = str(tx.get("proposal_id") or "")
                 if pt_tx.get("sota_signal_id") == sid or (want_prop_id and tx_prop == want_prop_id):
-                    if cid_tx not in matches_by_cid:
+                    if is_v3:
+                        matches_by_cid[cid_tx] = tx
+                    elif cid_tx not in matches_by_cid:
                         matches_by_cid[cid_tx] = {
                             "contract_id": cid_tx,
                             "buy_price": abs(float(tx.get("amount") or self.stake_usd)),
@@ -8028,11 +8123,19 @@ class SotaTradeExecutor:
                             "date_start": _safe_int_epoch(tx.get("transaction_time"), int(sig_dt.timestamp())),
                         }
 
+            if is_v3 and any(
+                str(item.get("contract_id") or "") in matches_by_cid and conflicts(item)
+                for item in (*contracts, *(t for t in stmt_txs if str(t.get("action_type")).lower() == "buy"))
+            ):
+                commit_safety_latch(conn, "conflicting_recovery_identifiers", preserve_existing=True, signal_id=sid)
+                errors += 1
+                continue
             if len(matches_by_cid) > 1:
                 errors += 1
                 cand_list = sorted(matches_by_cid.keys())
                 if is_v3:
-                    commit_safety_latch(conn, f"ambiguous_uncertain_buy_candidates:{','.join(cand_list)}", signal_id=sid)
+                    commit_safety_latch(conn, f"ambiguous_uncertain_buy_candidates:{','.join(cand_list)}",
+                                        preserve_existing=True, signal_id=sid)
                 self._safe_log("buy_unknown_ambiguous_candidates", signal_id=sid, candidates=cand_list)
                 continue
 
@@ -8076,8 +8179,24 @@ class SotaTradeExecutor:
                     except ExecutorError:
                         po_cents_v3 = None
                     v_start_rec = _safe_int_epoch(poc_m.get("date_start"), 0) or None
-                    v_end_rec = _safe_int_epoch(poc_m.get("date_expiry"), _safe_int_epoch(poc_m.get("sell_time"), 0)) or None
+                    fallback_end = 0 if family == "risefall" else _safe_int_epoch(poc_m.get("sell_time"), 0)
+                    v_end_rec = _safe_int_epoch(poc_m.get("date_expiry"), fallback_end) or None
+                    if family == "risefall" and (
+                        conflicts(poc_m)
+                        or (ack_cid and (rec_latch is not None or po_cents_v3 is None))
+                        or _risefall_route_conflicts(
+                            poc_m, SOTA_DERIV_SYMBOLS[pair], contract_type_for(side, family=family), require_route=True
+                        )
+                        or not v_start_rec or v_start_rec < int(sig_dt.timestamp())
+                        or v_end_rec != v_start_rec + horizon * 60
+                    ):
+                        commit_safety_latch(conn, "unverified_recovery_terms", preserve_existing=True,
+                                            signal_id=sid, contract_id=cid)
+                        errors += 1
+                        continue
                     exp_epoch = (v_start_rec or int(sig_dt.timestamp())) + horizon * 60
+                    if family == "risefall" and v_end_rec:
+                        exp_epoch = v_end_rec
                     exp_iso = datetime.fromtimestamp(exp_epoch, tz=timezone.utc).isoformat()
                     book_cid_rec = str(payload["book_content_id"]) if payload.get("book_content_id") else None
                     conn.execute("BEGIN IMMEDIATE")
@@ -8091,7 +8210,7 @@ class SotaTradeExecutor:
                                 venue_start_epoch, venue_end_epoch, signal_close_utc, status,
                                 proposal_id, expected_expiry_utc, raw_hash, opened_utc, updated_utc
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
-                            ON CONFLICT(contract_id) DO NOTHING
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 cid,
@@ -8119,10 +8238,16 @@ class SotaTradeExecutor:
                             ),
                         )
                         if cur.rowcount == 1:
-                            conn.execute(
-                                "UPDATE sota_signals SET status='bought', reason='recovered_from_portfolio_poc', contract_id=?, updated_utc=? WHERE signal_id=?",
-                                (cid, utc_iso(now), sid),
+                            # Recheck ownership under the write lock, including ACKs awaiting recovery on other signals.
+                            cur = conn.execute(
+                                """UPDATE sota_signals SET status='bought', contract_id=?, updated_utc=?,
+                                       reason=CASE WHEN contract_id IS NULL THEN 'recovered_from_portfolio_poc' ELSE reason END
+                                   WHERE signal_id=? AND status IN ('buy_intent','buy_unknown')
+                                     AND contract_id IS ? AND proposal_id IS ?
+                                     AND NOT EXISTS (SELECT 1 FROM sota_signals WHERE contract_id=? AND signal_id<>?)""",
+                                (cid, utc_iso(now), sid, ack_cid, persisted, cid, sid),
                             )
+                        if cur.rowcount == 1:
                             if rec_latch is not None:
                                 now_rl = utc_iso(now)
                                 conn.execute(
@@ -8138,10 +8263,13 @@ class SotaTradeExecutor:
                             self._safe_log("buy_unknown_recovered", signal_id=sid, contract_id=cid, latch_reason=rec_latch)
                         else:
                             conn.execute("ROLLBACK")
+                            commit_safety_latch(conn, "buy_unknown_recovery_conflict", preserve_existing=True,
+                                                signal_id=sid, contract_id=cid)
                             errors += 1
                             self._safe_log("buy_unknown_recovery_conflict", signal_id=sid, contract_id=cid)
                     except Exception:
-                        conn.execute("ROLLBACK")
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
                         raise
                     continue
 
@@ -8216,6 +8344,7 @@ class SotaTradeExecutor:
             unk_cnt = int(
                 conn.execute("SELECT COUNT(*) FROM sota_signals WHERE status IN ('buy_intent', 'buy_unknown')").fetchone()[0]
             )
+            unk_cnt += int(conn.execute("SELECT COUNT(*) FROM sota_contracts WHERE status = 'unknown'").fetchone()[0])
             has_exposure = (open_cnt > 0) or (unk_cnt > 0)
             safe_rec_err = _scrub_secret_text(
                 str(auth_exc),
@@ -8257,7 +8386,9 @@ class SotaTradeExecutor:
 
         open_rows = conn.execute(
             (
-                "SELECT contract_id, buy_price_cents, payout_cents, sell_price_cents, sell_ack_cents, expected_expiry_utc, contract_family, cost_unknown FROM sota_contracts WHERE status = 'open'"
+                "SELECT contract_id, buy_price_cents, payout_cents, sell_price_cents, sell_ack_cents, expected_expiry_utc, "
+                "contract_family, cost_unknown, pair, side, horizon_minutes, venue_start_epoch, venue_end_epoch, status "
+                "FROM sota_contracts WHERE status = 'open' OR (status = 'unknown' AND contract_family = 'risefall')"
                 if is_v3
                 else "SELECT contract_id, buy_price_cents, payout_cents, sell_price_cents, sell_ack_cents, expected_expiry_utc, contract_family, 0 AS cost_unknown FROM sota_contracts WHERE status = 'open'"
             )
@@ -8268,7 +8399,7 @@ class SotaTradeExecutor:
             for r_open in open_rows:
                 fam_o = str(r_open["contract_family"] or "risefall")
                 exp_o = _parse_iso_utc(str(r_open["expected_expiry_utc"] or ""))
-                if fam_o != "risefall" or exp_o is None or now >= (exp_o - timedelta(seconds=10)):
+                if (is_v3 and r_open["status"] == "unknown") or fam_o != "risefall" or exp_o is None or now >= (exp_o - timedelta(seconds=10)):
                     due_rows.append(r_open)
             open_rows = due_rows
         if not open_rows and errors == 0:
@@ -8404,28 +8535,59 @@ class SotaTradeExecutor:
                     else:
                         final_st = "won" if profit_cents > 0 else ("lost" if profit_cents < 0 else "sold")
 
+                    if is_v3:
+                        v_start = _safe_int_epoch(poc.get("date_start"), 0) or None
+                        fallback_end = 0 if family == "risefall" else _safe_int_epoch(poc.get("sell_time"), 0)
+                        v_end = _safe_int_epoch(poc.get("date_expiry"), fallback_end) or None
+                        existing_po_c = int(row["payout_cents"]) if row["payout_cents"] is not None else None
+                        final_po_c = existing_po_c
+                        poc_latch_reason: str | None = None
+                        if family != "multiplier" and poc.get("payout") is not None:
+                            try:
+                                final_po_c = parse_exact_whole_cents(poc["payout"], allow_zero=False, allow_negative=False)
+                                if existing_po_c is not None and final_po_c != existing_po_c:
+                                    poc_latch_reason = f"venue_terminal_payout_differs:{final_po_c}!={existing_po_c}"
+                            except ExecutorError:
+                                final_po_c = None
+                                poc_latch_reason = f"venue_terminal_payout_unparseable:{poc.get('payout')!r}"
+
+                    if is_v3 and family == "risefall":
+                        ack_start, ack_end = row["venue_start_epoch"], row["venue_end_epoch"]
+                        start = v_start or ack_start
+                        end = v_end or ack_end
+                        # A start-only ACK already protects start + horizon in
+                        # check_risk_and_exposure. Never store that inferred end.
+                        if end is None and ack_start is not None:
+                            end = ack_start + int(row["horizon_minutes"]) * 60
+                        if (
+                            not start or end != start + int(row["horizon_minutes"]) * 60
+                            or (poc.get("date_start") is not None and v_start is None)
+                            or (poc.get("date_expiry") is not None and v_end is None)
+                            or (ack_start is not None and start != ack_start)
+                            or (ack_end is not None and end != ack_end)
+                            or _risefall_route_conflicts(
+                                poc, SOTA_DERIV_SYMBOLS[row["pair"]], contract_type_for(row["side"], family=family),
+                                require_route=True,
+                            )
+                            or status_raw != final_st or poc.get("is_sold") in {0, False, "0"}
+                            or resolved_cost_unknown or buy_cents <= 0 or sell_cents - buy_cents != profit_cents
+                            or (poc.get("buy_price") is not None and parse_exact_whole_cents(
+                                poc["buy_price"], allow_zero=False, allow_negative=False) != buy_cents)
+                            or (final_st == "lost" and sell_cents != 0)
+                            or poc_latch_reason is not None
+                            or (final_st == "won" and final_po_c is not None and sell_cents != final_po_c)
+                        ):
+                            commit_safety_latch(conn, poc_latch_reason or "unverified_terminal_terms",
+                                                preserve_existing=True, contract_id=cid)
+                            errors += 1
+                            continue
+
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         if is_v3:
-                            v_start = _safe_int_epoch(poc.get("date_start"), 0) or None
-                            v_end = _safe_int_epoch(poc.get("date_expiry"), _safe_int_epoch(poc.get("sell_time"), 0)) or None
                             v_sym = str(poc.get("underlying") or poc.get("underlying_symbol") or "") or None
                             v_ct = str(poc.get("contract_type") or "") or None
                             v_term = status_raw if status_raw in {"won", "lost", "sold"} else None
-                            existing_po_c = int(row["payout_cents"]) if row["payout_cents"] is not None else None
-                            final_po_c: int | None = existing_po_c
-                            poc_latch_reason: str | None = None
-                            if family != "multiplier" and poc.get("payout") is not None:
-                                try:
-                                    poc_po_c = parse_exact_whole_cents(
-                                        poc.get("payout"), allow_zero=False, allow_negative=False
-                                    )
-                                    if existing_po_c is not None and poc_po_c != existing_po_c:
-                                        poc_latch_reason = f"venue_terminal_payout_differs:{poc_po_c}!={existing_po_c}"
-                                    final_po_c = poc_po_c
-                                except ExecutorError:
-                                    final_po_c = None
-                                    poc_latch_reason = f"venue_terminal_payout_unparseable:{poc.get('payout')!r}"
                             conn.execute(
                                 """
                                 UPDATE sota_contracts
@@ -8516,7 +8678,6 @@ PUBLIC_SHADOW_REDIAL_BACKOFF_S = 5.0
 PUBLIC_SHADOW_REDIAL_CAP_S = 60.0
 HISTORY_REQUEST_SPACING_S = 2.6
 WARM_BRIDGE_REQUEST_SPACING_S = 0.25
-WARMUP_CANONICAL_PAGE_S = 1000
 WARMUP_EMPTY_PROBE_TRIGGER = 2
 WARMUP_EMPTY_PROBE_MAX_SPAN_S = 131_072  # 128 * 1024s (~36.4h); wide probes ONLY prove emptiness, never commit ticks
 LOOP_SLEEP_S = 0.15
@@ -8534,17 +8695,20 @@ def _step_adaptive_history_scan(
     """Advance one backward ticks_history scan step committing ONLY canonical <=1000s windows.
 
     Returns (commit_ticks, next_cursor, next_span_s, next_empty_streak, next_refining).
-    After >=2 consecutive empty 1000s windows, probes widen exponentially (4000 -> 16000 -> 64000 -> 131072s)
+    After >=2 consecutive empty ordinary windows, probes widen exponentially (4000 -> 16000 -> 64000 -> 131072s)
     to cross multi-day weekend/holiday closures in O(log N) calls instead of crawling empty hours past Deriv's
     60-minute WebSocket connection lifetime. Any wide probe (>1000s) that hits ticks is discarded and binary-
     refined back down to <=1000s so Deriv PAGE_CAP=1000 truncation can never drop a single tick.
     """
     actual_span = cursor - w_start + 1
+    # Refinement can land on exactly 1000s. _request_history_paced still splits
+    # saturated replies through that width, so only wider discoveries need a refetch.
+    within_split_limit = actual_span <= 1000
     if not has_ticks:
         next_cursor = w_start - 1
         next_empty = empty_streak + 1
         if refining:
-            if actual_span <= WARMUP_CANONICAL_PAGE_S:
+            if within_split_limit:
                 next_refining = False
                 next_span = 4000 if next_empty >= WARMUP_EMPTY_PROBE_TRIGGER else WARMUP_CANONICAL_PAGE_S
             else:
@@ -8561,7 +8725,7 @@ def _step_adaptive_history_scan(
             next_refining = False
             next_span = WARMUP_CANONICAL_PAGE_S
         return False, next_cursor, next_span, next_empty, next_refining
-    if actual_span > WARMUP_CANONICAL_PAGE_S:
+    if not within_split_limit:
         return False, cursor, max(WARMUP_CANONICAL_PAGE_S, actual_span // 2), empty_streak, True
     return True, w_start - 1, WARMUP_CANONICAL_PAGE_S, 0, False
 MAX_VALID_TICK_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z; strictly inside int64 & pandas nanosecond Timestamp bounds
@@ -8651,9 +8815,9 @@ def _validate_option3a_demo_risk_bypass(
             "--cutover option3a with --demo-ignore-risk-limits requires --demo-enforce-book-nonoverlap"
         )
     eff_max = 1 if demo_max_open_per_book is None else int(demo_max_open_per_book)
-    if eff_max > 2:
+    if eff_max != 1:
         raise ExecutorError(
-            f"--cutover option3a permits at most 2 staggered open contracts per book under --demo-ignore-risk-limits, got {eff_max}"
+            f"--cutover option3a requires a limit of 1 open contract per book under --demo-ignore-risk-limits, got {eff_max}"
         )
 
 
@@ -9763,7 +9927,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                         seen_m_rp: set[int] = {e // 60 for e in ex_ep_rp}
                         anc_rp = int(time.time())
                         scan_floor_rp = anc_rp - 5 * 86_400
-                        fwd_floor_rp = max(ex_max_rp + 1, scan_floor_rp) if ex_max_rp is not None else scan_floor_rp
+                        fwd_floor_rp = max(ex_max_rp, scan_floor_rp) if ex_max_rp is not None else scan_floor_rp
                         stg_e_rp: list[int] = []
                         stg_p_rp: list[float] = []
                         live_e_rp: list[int] = []
@@ -10126,7 +10290,10 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                 pair_end = max(anchor_s, max(live_e[p])) if live_e[p] else anchor_s
 
                                 # Single unified staged history repair strictly clamped to max_scan_floor (5-day cap)!
-                                forward_floor = max(ex_max + 1, max_scan_floor) if ex_max is not None else max_scan_floor
+                                forward_floor = max(ex_max, max_scan_floor) if ex_max is not None else max_scan_floor
+                                # A validated live replacement already wins at this same epoch.
+                                if ex_max is not None and ex_max == pair_end and ex_max in live_e[p]:
+                                    forward_floor = max(ex_max + 1, max_scan_floor)
                                 cached_p = cached_hist_by_pair.get(p)
                                 if cached_p is not None:
                                     c_he, c_hp, c_cov_end = cached_p
@@ -10134,7 +10301,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         staged_hist_e[p].extend(c_he)
                                         staged_hist_p[p].extend(c_hp)
                                         seen_mins.update(t // 60 for t in c_he)
-                                    # Overlap the newest canonical 1000s page on retry so any tick that arrived
+                                    # Overlap the newest canonical page on retry so any tick that arrived
                                     # at or near c_cov_end AFTER attempt 0's history reply (only seen on attempt 0's
                                     # discarded live subscription) is always recovered on attempt 1!
                                     forward_floor = max(
@@ -10145,7 +10312,7 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                     attempt == 0
                                     and ex_max is not None
                                     and len(seen_mins) >= DEFAULT_WARMUP_MIN_BARS
-                                    and 0 <= (pair_end - forward_floor) <= 999
+                                    and 0 <= (pair_end - forward_floor) < WARMUP_CANONICAL_PAGE_S
                                 )
                                 fwd_spacing_s = (
                                     min(HISTORY_REQUEST_SPACING_S, WARM_BRIDGE_REQUEST_SPACING_S)
@@ -11874,9 +12041,15 @@ async def run_integrated_vps_loop(args: argparse.Namespace) -> int:
                                         active_transition: dict[str, Any] | None = None
                                         scoring_book: Any = book
                                         if isinstance(book, RollingSotaBookHandle):
-                                            v_book, v_trans, v_reason = book.resolve_active_vintage(
-                                                minute_close, conn=conn, persist_watermark=True
-                                            )
+                                            try:
+                                                with book.hold_transition_read_lock(nonblocking=True):
+                                                    v_book, v_trans, v_reason = book.resolve_active_vintage(
+                                                        minute_close, conn=conn, persist_watermark=True
+                                                    )
+                                            except RollingVintageError as exc:
+                                                executor._safe_log("rolling_snapshot_skipped", book_id=book.book_id,
+                                                                   minute_close=minute_close, reason=str(exc)[:180])
+                                                continue
                                             cur_vid = str(v_trans["vintage_id"]) if (v_book is not None and v_trans is not None) else None
                                             prev_vid, prev_rsn = rolling_last_state.get(book.book_id, (None, None))
                                             if v_book is None or v_trans is None:

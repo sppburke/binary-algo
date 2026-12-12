@@ -1084,7 +1084,7 @@ def run_rolling_refit(
         raise ModelFitFailedError(f"rolling_fit_failed:{fit.get('reason')}")
 
     # Hold LOCK_EX across publication-time sampling, head recheck, staging, and atomic journal commit!
-    # Prevents concurrent revocation/abstention races and ensures pub_ep is sampled AT commit time (never stale/backdated).
+    # An active vintage's journal authorization is sampled again after reload verification.
     with acquire_rolling_transition_lock(book_vdir, exclusive=True, nonblocking=False, trusted_root=repo_root) as commit_dir_fd:
         pub_ep = int(time.time()) if now_epoch is None else int(now_epoch)
         if pub_ep >= valid_until_ep:
@@ -1175,7 +1175,8 @@ def run_rolling_refit(
             trusted_root=repo_root,
         )
         # Re-check clock AFTER serialization, fsync, and reload parity so an expired fit NEVER publishes as active!
-        commit_now_ep = int(time.time()) if now_epoch is None else int(now_epoch)
+        ready_at = time.time() if now_epoch is None else float(now_epoch)
+        commit_now_ep = math.ceil(ready_at)
         if commit_now_ep >= valid_until_ep:
             raise ValueError(f"fit crossed scheduled expiry during staging ({commit_now_ep} >= {valid_until_ep}); discarding stale fit")
         raw_pc = fit.get("platt_coef")
@@ -1192,13 +1193,14 @@ def run_rolling_refit(
             book_vdir,
             policy=policy,
             status="active",
-            published_epoch=pub_ep,
+            published_epoch=int(ready_at),
+            staged_from_epoch=eff_valid_from,
             scheduled_refit_epoch=sched_ep,
             next_refit_epoch=next_ep,
             vintage_id=vintage_id,
             vintage_content_id=vintage_cid,
             vintage_manifest_sha256=v_man_sha,
-            valid_from_epoch=eff_valid_from,
+            valid_from_epoch=max(eff_valid_from, commit_now_ep),
             valid_until_epoch=valid_until_ep,
             train_window_utc=train_window_utc,
             platt_coef=platt_coef_val,

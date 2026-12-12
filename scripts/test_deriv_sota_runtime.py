@@ -2950,6 +2950,145 @@ def test_phase1_tick_warmup_and_standalone_consumer() -> None:
     asyncio.run(_run_warmup_proofs())
 
 
+def test_dense_history_page_budget_and_saturation() -> None:
+    import deriv_sota_executor as ex
+    from deriv_sota_tick_stream import LiveTickBuffer
+
+    end = 1_800_000_000
+    calls: list[tuple[int, int]] = []
+    extra = False
+
+    async def history(req: dict[str, Any], timeout: float) -> dict[str, Any]:
+        lo, hi = req["start"], req["end"]
+        calls.append((lo, hi))
+        assert req["count"] == 1000
+        times = list(range(lo, hi + 1))
+        if extra and hi == end:
+            times.append(hi)
+        return {"history": {"times": times[-1000:], "prices": [1.25] * min(len(times), 1000)}}
+
+    with tempfile.TemporaryDirectory() as td:
+        buf = LiveTickBuffer([], Path(td))
+        asyncio.run(buf.warmup_from_public_ws(
+            None, lookback_hours=1, min_bars=60, now_epoch=end, request_spacing_s=0, history_request_fn=history,
+        ))
+        # Four ordinary requests per dense hour, with no extra parent or child requests.
+        assert calls == [(end - 998 - i * 999, end - i * 999) for i in range(4)] * len(MAJORS)
+        restored = LiveTickBuffer([], Path(td))
+        restored.load_persisted()
+        for epochs, _ in restored.snapshot_ticks().values():
+            np.testing.assert_array_equal(epochs, np.arange(end - 4 * 999 + 1, end + 1))
+        assert ex._step_adaptive_history_scan(end, end - 998, 999, 0, False, has_ticks=True) == (
+            True, end - 999, 999, 0, False
+        )
+
+        # One extra quote saturates an ordinary page. Both disjoint halves must be read.
+        extra = True
+        calls.clear()
+        times, _ = asyncio.run(buf._request_history_paced(
+            None, "frxUSDJPY", end - 998, end, request_spacing_s=0, history_request_fn=history,
+        ))
+        assert calls == [(end - 998, end), (end - 998, end - 499), (end - 498, end)]
+        assert times == [*range(end - 998, end + 1), end]
+
+
+def test_contradictory_buy_ack_recovery() -> None:
+    import sqlite3
+    import deriv_sota_executor as ex
+
+    now = datetime(2026, 7, 15, 14, 0, 2, tzinfo=timezone.utc)
+    start = int(now.timestamp())
+    signal = {
+        "book_id": ex.OPTION3A_ORDERED_BOOK_IDS[0], "book_content_id": "a" * 16,
+        "pair": "USDJPY", "horizon_minutes": 30, "side": "UP", "lane": "wall", "offset_id": 0,
+        "signal_close_utc": (now - timedelta(seconds=2)).isoformat(), "effective_floor": 0.60,
+        "calibrated_win_prob": 0.63, "min_payout_ratio": 1.82, "contract_family": "risefall",
+    }
+    ack = {"buy": {"contract_id": 123, "underlying": "frxAUDNZD", "buy_price": 1.0, "payout": 1.82}}
+    portfolio: list[dict[str, Any]] = [{"contract_id": 123}, {"contract_id": 456, "proposal_id": "p"}]
+    poc = {
+        "contract_id": 456, "underlying": "frxUSDJPY", "contract_type": "CALL",
+        "date_start": start, "date_expiry": start + 1800, "status": "won", "is_sold": 1,
+        "buy_price": 1.0, "sell_price": 1.82, "payout": 1.82, "profit": 0.82,
+    }
+    queried: list[int] = []
+
+    class Venue:
+        async def request(self, req: dict[str, Any], timeout: float) -> dict[str, Any]:
+            if "proposal" in req:
+                return {"proposal": {"id": "p", "ask_price": 1.0, "payout": 1.82, "currency": "USD"}}
+            if "buy" in req:
+                return ack
+            if "portfolio" in req:
+                return {"portfolio": {"contracts": portfolio}}
+            if "statement" in req:
+                return {"statement": {"transactions": []}}
+            assert "proposal_open_contract" in req
+            queried.append(req["contract_id"])
+            return {"proposal_open_contract": poc}
+
+    for abort in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "queue.sqlite"
+            conn = _create_bound_v3_test_db(db, "VRTC_LOCAL")
+            engine = SotaTradeExecutor(account_mode="demo", stake_usd=1, db_path=db, log_dir=Path(td),
+                                       risk_cfg=RiskBreakerConfig(), portfolio_cohort_mode="option3a")
+            engine.client = Venue()  # type: ignore[assignment]
+            engine._set_venue_time_epoch(start)
+            _, sid = enqueue_sota_signal(conn, signal)
+            if abort:
+                conn.execute("""CREATE TRIGGER fail_latch BEFORE INSERT ON sota_risk_state
+                                WHEN NEW.key='phase1_safety_latch' BEGIN SELECT RAISE(ABORT, 'fail latch'); END""")
+                _expect_raises(sqlite3.IntegrityError, asyncio.run, engine.process_one_signal(conn, sid, signal, now_utc=now))
+                assert not conn.in_transaction and ex.is_safety_latch_set(conn) is None
+                assert tuple(conn.execute("SELECT status, contract_id FROM sota_signals").fetchone()) == ("buy_intent", None)
+                conn.close()
+                continue
+
+            result = asyncio.run(engine.process_one_signal(conn, sid, signal, now_utc=now))
+            assert result["reason"] == "ack_route_conflict"
+            assert ex.is_safety_latch_set(conn)["contract_id"] == "123"
+            latch = ex.commit_safety_latch(conn, "operator_stop")
+            conn.close()
+            conn = ex.connect_sota_queue_v3(db, expected_account_id="VRTC_LOCAL")
+            state = "SELECT status, contract_id, proposal_id, reason FROM sota_signals WHERE signal_id=?"
+            uncertain = tuple(conn.execute(state, (sid,)).fetchone())
+            assert uncertain[:3] == ("buy_unknown", "123", "p")
+            assert "ack_route_conflict" in uncertain[3] and ex.raw_hash(ack) in uncertain[3]
+
+            def reconcile() -> None:
+                asyncio.run(engine.reconcile_open_contracts(conn, now_utc=now + timedelta(seconds=1801)))
+                assert ex.is_safety_latch_set(conn) == latch
+
+            reconcile()  # A competing proposal tag is ambiguous.
+            assert not queried
+            portfolio.pop()
+            reconcile()  # Untagged 123, but the POC echoes 456.
+            assert queried == [123]
+            poc["contract_id"] = 123
+            _, other = enqueue_sota_signal(conn, dict(signal, offset_id=1))
+            conn.execute("UPDATE sota_signals SET status='buy_unknown' WHERE signal_id=?", (other,))
+            portfolio[0]["passthrough"] = {"sota_signal_id": other}
+            reconcile()  # A second uncertain signal cannot claim the ACK by tag.
+            assert tuple(conn.execute(state, (sid,)).fetchone()) == uncertain
+            assert not conn.execute("SELECT 1 FROM sota_contracts").fetchone()
+            del portfolio[0]["passthrough"]
+            conn.execute("DELETE FROM sota_signals WHERE signal_id=?", (other,))
+            poc["profit"] = 0.81
+            reconcile()  # Inconsistent terminal evidence keeps 123 open and preserves the operator stop.
+            assert tuple(conn.execute("SELECT contract_id, status FROM sota_contracts").fetchone()) == ("123", "open")
+            poc["profit"] = 0.82
+            reconcile()
+            calls_after_close = len(queried)
+            reconcile()
+            assert set(queried) == {123} and len(queried) == calls_after_close
+            assert tuple(conn.execute(state, (sid,)).fetchone())[:2] == ("bought", "123")
+            assert [tuple(r) for r in conn.execute("SELECT contract_id, signal_id, status FROM sota_contracts")] == [
+                ("123", sid, "won")
+            ]
+            conn.close()
+
+
 def test_phase1_sota_client_and_buy_intent_recovery() -> None:
     from deriv_client import DerivEnv
     from deriv_sota_executor import (
@@ -3961,6 +4100,8 @@ def test_phase1_v3_queue_and_6shape_adoption() -> None:
                 return {
                     "proposal_open_contract": {
                         "contract_id": "c-rec-nc",
+                        "underlying": "frxUSDJPY",
+                        "contract_type": "CALL",
                         "status": "won",
                         "is_sold": 1,
                         "buy_price": "1.00",
@@ -5630,6 +5771,7 @@ def _stage_test_rolling_vintage(
         "schema": _srr.SOTA_ROLLING_VINTAGE_MANIFEST_SCHEMA,
         "book_id": policy.book_id,
         "policy_content_id": policy.content_id,
+        "allowed_sides": list(policy.allowed_sides),
         "vintage_id": vid,
         "vintage_content_id": vcid,
         "scheduled_refit_utc": sched_iso,
@@ -6155,7 +6297,10 @@ def test_rolling_midflight_revocation_lock_and_send_timeout() -> None:
                     (book_v_dir / "transitions.jsonl").write_bytes(j_save)
 
                 # Case (g): End-to-end buy_unknown recovery + settlement on rolling book through reconcile_open_contracts!
-                conn.execute("UPDATE sota_signals SET status='buy_unknown', reason='proposal_id:p-rec|buy_transport_uncertain' WHERE signal_id=?", (sid_sl,))
+                # Restore the timed-out signal without replacing the proposal ID from case (c).
+                rec_pid = conn.execute("SELECT proposal_id FROM sota_signals WHERE signal_id=?", (sid_sl,)).fetchone()[0]
+                assert rec_pid
+                conn.execute("UPDATE sota_signals SET status='buy_unknown' WHERE signal_id=?", (sid_sl,))
                 conn.commit()
                 rec_cid = "777888999"
                 rec_start_ep = vu_ny3 - 8
@@ -6172,7 +6317,7 @@ def test_rolling_midflight_revocation_lock_and_send_timeout() -> None:
                                 "contracts": [
                                     {
                                         "contract_id": int(rec_cid),
-                                        "proposal_id": "p-rec",
+                                        "proposal_id": rec_pid,
                                         "passthrough": {"sota_signal_id": sid_sl},
                                         "symbol": "frxUSDJPY",
                                         "contract_type": "CALL",
@@ -7872,7 +8017,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
 
         conn = _create_bound_v3_test_db(q_db, "DMO55667788")
         if with_open_contract:
-            sig_iso = datetime.fromtimestamp(seed_end_epoch - 600, tz=timezone.utc).isoformat()
+            sig_iso = datetime.fromtimestamp(seed_end_epoch - 960, tz=timezone.utc).isoformat()
             exp_iso = datetime.fromtimestamp(seed_end_epoch - 60, tz=timezone.utc).isoformat()
             conn.execute(
                 """
@@ -7896,7 +8041,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                 ) VALUES ('99001122', 'sig-open-1', 'USDJPY.sota_ens5_m15_up.v1', 'cid', 'DMO55667788', 'demo',
                           'USDJPY', 15, 'UP', 'risefall', 0, 0, 100, 182, 1, ?, ?, ?, 'open', 'p-open-1', ?, 'rh', ?, ?)
                 """,
-                (seed_end_epoch - 598, seed_end_epoch - 60, sig_iso, exp_iso, sig_iso, sig_iso),
+                (seed_end_epoch - 960, seed_end_epoch - 60, sig_iso, exp_iso, sig_iso, sig_iso),
             )
             conn.commit()
         conn.close()
@@ -8075,7 +8220,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                             "buy_price": "1.00",
                             "sell_price": "1.82",
                             "profit": "0.82",
-                            "date_start": venue_ep - 598,
+                            "date_start": venue_ep - 960,
                             "date_expiry": venue_ep - 60,
                             "underlying": "frxUSDJPY",
                             "contract_type": "CALL",
@@ -8124,10 +8269,6 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                     sym = req["ticks"]
                     if conn_n == 1:
                         # Live Friday session: subscribe all 7, emit closing-tail tick at fri_end + 12s, then disconnect!
-                        if len(ws_self.sent) == len(_ts_w.MAJORS):
-                            asyncio.get_running_loop().call_later(
-                                0.03, ws_self.inbox.put_nowait, _ws_exc.ConnectionClosed(None, None)
-                            )
                         return {
                             "req_id": rid,
                             "subscription": {"id": f"c1-{sym}"},
@@ -8218,6 +8359,17 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                             evs.append(json.loads(ln)["event"])
                 return evs
 
+            # This case tests an established session. Disconnect only after the
+            # Friday generation's tail has committed for every required pair.
+            store = Path(td_a) / "repo" / "deriv_data" / "sota_ticks_1s"
+            for _ in range(80):
+                wm = _ts_w.read_tick_store_watermark(store).get("max_tick_epoch_by_pair", {})
+                if opened_ws_a and all(wm.get(p) == fri_end + 12 for p in _ts_w.MAJORS):
+                    opened_ws_a[0].inbox.put_nowait(_ws_exc.ConnectionClosed(None, None))
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("Friday warmup did not commit before disconnect")
             # Wait until live Friday close enters market_closed_standby (conn_n == 2)
             for _ in range(80):
                 if "market_closed_standby" in _read_ev():
@@ -8354,7 +8506,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             wall_clock=clock_b,
             pub_opener=_pub_mixed_err,
             auth_handler=_std_auth_handler({"ready": False}, t_b),
-            duration_s=0.6,
+            duration_s=3.0,
         )
 
     # Case 4c (Finding #2): Queue overflow MUST fail closed with ExecutorError!
@@ -8428,7 +8580,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             pub_opener=_pub_held,
             auth_handler=_std_auth_handler(settle_gate_d, t_d),
             with_open_contract=True,
-            duration_s=0.4,
+            duration_s=1.5,
             on_after_start=_kill_during_held_probe,
         )
         assert res_d["rc"] == 0
@@ -8643,17 +8795,22 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
         eps_g2 = set(df_aud_g2["epoch"].tolist())
         assert (t_seed_g2 + 25) in eps_g2 and (t_seed_g2 + 50) in eps_g2, f"Live reconnect dropped T+25! eps={sorted(eps_g2)[-5:]}"
 
-    # Case 4h (R2 Findings #6 & #7): Slow public WS close (150ms) during KILL does NOT stall reconciliation (>90ms gap)
+    # Case 4h (R2 Findings #6 & #7): Slow public WS close (150ms) during KILL does NOT stall reconciliation (110ms limit)
     #          AND closes a completed/unadopted candidate socket cleanly!
     with tempfile.TemporaryDirectory() as td_h:
         t_h = int(datetime(2026, 11, 27, 20, 55, 0, tzinfo=timezone.utc).timestamp())
         clock_h = [float(t_h)]
         slow_ws_h: list[Any] = []
         recon_times: list[float] = []
+        pre_kill_poll = 0
 
         class _SlowCloseWS(_ScriptedWS):
+            polls_during_close = 0
+
             async def close(self, *a: Any, **kw: Any) -> None:
+                before = len(recon_times)
                 await asyncio.sleep(0.15)
+                self.polls_during_close += len(recon_times) - before
                 await super().close(*a, **kw)
 
         def _pub_slow_close(_u: str) -> _SlowCloseWS:
@@ -8682,10 +8839,14 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             return {"req_id": rid, "echo_req": req}
 
         async def _kill_after_open(log_d: Path, _pubs: list[Any], _auths: list[Any], _clk: list[float]) -> None:
+            nonlocal pre_kill_poll
             for _ in range(80):
                 if slow_ws_h and len(recon_times) >= 2:
                     break
                 await asyncio.sleep(0.01)
+            assert slow_ws_h and len(recon_times) >= 2, "Probe and polling did not start before KILL"
+            # Include the gap across KILL, excluding the initial database and feed setup.
+            pre_kill_poll = len(recon_times) - 1
             (log_d / "KILL").write_text("halt_slow_close\n", encoding="utf-8")
 
         res_h = _run_patched_loop(
@@ -8695,13 +8856,15 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             pub_opener=_pub_slow_close,
             auth_handler=_auth_rec_spy,
             with_open_contract=True,
-            duration_s=0.65,
+            duration_s=1.5,
             on_after_start=_kill_after_open,
         )
         assert res_h["rc"] == 0
         assert slow_ws_h and slow_ws_h[0].closed is True, "Slow-close public socket was NOT closed cleanly!"
-        assert len(recon_times) >= 6, f"Expected continuous reconciliation during slow close, got {len(recon_times)}"
-        max_rec_gap = max(b - a for a, b in zip(recon_times, recon_times[1:]))
+        assert slow_ws_h[0].polls_during_close > 0, "No reconciliation while public close was pending"
+        kill_polls = recon_times[pre_kill_poll:]
+        assert len(kill_polls) >= 6, f"Expected continuous reconciliation during slow close, got {len(kill_polls)}"
+        max_rec_gap = max(b - a for a, b in zip(kill_polls, kill_polls[1:]))
         assert max_rec_gap < 0.11, f"Slow public close stalled reconciliation by {max_rec_gap:.3f}s!"
 
     # Case 4i (R3 Finding #3): In-flight disconnect BEFORE first ticks_history reply routes into bounded repair retry!
@@ -8997,7 +9160,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             wall_clock=clock_n,
             pub_opener=_pub_weekend_gap_n,
             auth_handler=_std_auth_handler({"ready": False}, mon_now_n),
-            duration_s=0.6,
+            duration_s=3.0,
         )
         assert res_n["rc"] == 0
         for p_n in _ts_w.MAJORS:
@@ -9058,6 +9221,8 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
                             return None
                     s_ep = int(req["start"])
                     e_ep = int(req["end"])
+                    if cn == 2 and sym in seen_order_s1[:3]:
+                        assert mon_now_n - 998 <= s_ep and e_ep - s_ep < 999
                     ts_a, px_a = truth_n[sym]
                     pairs_in = [(t, px) for t, px in zip(ts_a, px_a) if s_ep <= t <= e_ep]
                     # On socket 2, boundary tick mon_now_n is now present in history (absent on socket 1's history reply!)
@@ -9080,7 +9245,7 @@ def test_weekend_market_closed_standby_and_reopen() -> None:
             wall_clock=clock_nb,
             pub_opener=_pub_1001_mid_warmup,
             auth_handler=_std_auth_handler({"ready": False}, mon_now_n),
-            duration_s=0.6,
+            duration_s=3.0,
         )
         assert res_nb["rc"] == 0 and pub_opens_nb[0] >= 2 and len(seen_order_s1) == 4
         # First 3 pairs completed on socket 1 MUST NOT re-scan the 53.5h weekend on socket 2 (only <=2 overlap bridge reqs)!
@@ -10329,6 +10494,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                 ) -> None:
                     self.proposal_payout = proposal_payout
                     self.poc_payout = poc_payout
+                    self.sell_price = 1.82
                     self.buy_payout = buy_payout
                     self.omit_buy_payout = omit_buy_payout
                     self.contract_id_val = contract_id_val
@@ -10356,8 +10522,8 @@ def test_audnzd_5book_adversarial_hardening() -> None:
                                 "status": "won",
                                 "buy_price": 1.0,
                                 "payout": self.poc_payout,
-                                "sell_price": 1.82,
-                                "profit": 0.82,
+                                "sell_price": self.sell_price,
+                                "profit": round(self.sell_price - 1.0, 2),
                                 "date_start": int(now_e.timestamp()),
                                 "date_expiry": int(now_e.timestamp()) + 900,
                                 "underlying": "frxAUDNZD",
@@ -10403,12 +10569,11 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             assert _ex_a.is_safety_latch_set(conn_e) is None
 
             await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=20))
-            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()[0] is None
+            assert tuple(conn_e.execute("SELECT status, payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()) == ("open", None)
             latch_poc_frac = _ex_a.is_safety_latch_set(conn_e)
             assert latch_poc_frac is not None and "venue_terminal_payout_unparseable" in str(latch_poc_frac.get("reason", ""))
 
             conn_e.execute("DELETE FROM sota_risk_state WHERE key='phase1_safety_latch'")
-            conn_e.execute("UPDATE sota_contracts SET payout_cents=NULL, status='open', closed_utc=NULL WHERE contract_id='770011'")
             conn_e.commit()
             cli_ok.poc_payout = 1.82
             await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=21))
@@ -10416,16 +10581,20 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             assert tuple(row_rep) == ("won", 182, 182, 82)
             assert _ex_a.is_safety_latch_set(conn_e) is None
 
-            # (c) Conflicting whole-cent terminal POC payout (existing 180 vs authoritative POC 182) overwrites payout_cents=182 AND trips latch!
+            # (c) A contradictory terminal payout must preserve the open slot and the existing payout.
             conn_e.execute("UPDATE sota_contracts SET payout_cents=180, status='open', closed_utc=NULL WHERE contract_id='770011'")
             conn_e.commit()
             cli_ok.poc_payout = 1.82
             await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=22))
-            assert conn_e.execute("SELECT payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()[0] == 182
+            assert tuple(conn_e.execute("SELECT status, payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()) == ("open", 180)
             latch_poc_diff = _ex_a.is_safety_latch_set(conn_e)
             assert latch_poc_diff is not None and "venue_terminal_payout_differs" in str(latch_poc_diff.get("reason", ""))
             conn_e.execute("DELETE FROM sota_risk_state WHERE key='phase1_safety_latch'")
             conn_e.commit()
+            cli_ok.poc_payout = cli_ok.sell_price = 1.80
+            await ex_ok.reconcile_open_contracts(conn_e, now_utc=now_e + timedelta(minutes=23))
+            assert tuple(conn_e.execute("SELECT status, payout_cents FROM sota_contracts WHERE contract_id='770011'").fetchone()) == ("won", 180)
+            assert _ex_a.is_safety_latch_set(conn_e) is None
 
             # (d) Fractional buy payout (1.818) on valid $1.82 proposal -> stores payout_cents=NULL AND trips venue_buy_payout_unparseable!
             cli_bf = _BuyTestClient(1.82, poc_payout=1.82, buy_payout=1.818, contract_id_val=770012)
@@ -10804,7 +10973,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             midstream_close_audnzd: bool = False,
             flood_eurusd_on_reopen: bool = False,
             hist_spacing_s: float = 0.0,
-            dur_s: float = 0.4,
+            dur_s: float = 1.5,
         ) -> tuple[list[dict[str, Any]], int]:
             _reseed_majors_m3()
             hist_starts.clear()
@@ -10851,7 +11020,12 @@ def test_audnzd_5book_adversarial_hardening() -> None:
             ])
 
             def _tick_clock3() -> float:
-                clock3[0] += 15.0
+                # During the flood, advance only from the simulated outage to the
+                # next probe. Reading the clock per tick must not extend the gap.
+                if not flood_eurusd_on_reopen or (
+                    clock3[0] >= t_now3 + 6000 and sub_counts.get("frxAUDNZD", 0) < 2
+                ):
+                    clock3[0] += 15.0
                 if (
                     midstream_close_audnzd
                     and active_pub_ws
@@ -10974,7 +11148,7 @@ def test_audnzd_5book_adversarial_hardening() -> None:
         gap_ep = np.arange(t_now3 - 1700 * 60 - 6000, t_now3 - 6000, 60, dtype=np.int64)
         _pq_a.write_table(_pa_a.table({"epoch": gap_ep, "price": np.full(len(gap_ep), 1.09, dtype=np.float64)}), tick3 / "AUDNZD_ticks.parquet")
         ev_mid, eur_pushed = _run_m3_case(
-            close_audnzd=False, midstream_close_audnzd=True, flood_eurusd_on_reopen=True, hist_spacing_s=0.04, dur_s=2.2
+            close_audnzd=False, midstream_close_audnzd=True, flood_eurusd_on_reopen=True, hist_spacing_s=0.04, dur_s=5.0
         )
         ev_names_m = [e.get("event") for e in ev_mid]
         assert eur_pushed >= 4500, f"expected >=4500 EURUSD live ticks flooded during AUDNZD background reopen, got {eur_pushed}"
@@ -21015,7 +21189,7 @@ def test_audnzd_6book_cutover_and_demo_ignore_risk_limits() -> None:
         )
         c_r.execute(
             "INSERT INTO sota_contracts (contract_id, signal_id, book_id, book_content_id, account_id, account_mode, pair, horizon_minutes, side, contract_family, buy_price_cents, payout_cents, stake_authoritative, venue_start_epoch, venue_end_epoch, signal_close_utc, status, expected_expiry_utc, opened_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("c32_due", "s32_due", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 182, 1, now_r_ep - 1800, now_r_ep + 5, "2026-07-02T13:40:00Z", "open", "2026-07-02T14:10:05Z", "2026-07-02T13:40:01Z", "2026-07-02T13:40:01Z"),
+            ("c32_due", "s32_due", bid6, b6.content_id, "DMO32666666", "demo", "AUDNZD", 30, "UP", "risefall", 100, 182, 1, now_r_ep - 1795, now_r_ep + 5, "2026-07-02T13:40:00Z", "open", "2026-07-02T14:10:05Z", "2026-07-02T13:40:01Z", "2026-07-02T13:40:01Z"),
         )
         c_r.execute(
             "INSERT INTO sota_signals (signal_id, book_id, pair, horizon_minutes, side, lane, offset_id, signal_close_utc, effective_floor, payload_json, status, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -21065,7 +21239,7 @@ def test_audnzd_6book_cutover_and_demo_ignore_risk_limits() -> None:
                         "payout": "1.82",
                         "sell_price": "1.82",
                         "profit": "0.82",
-                        "date_start": now_r_ep - 1800,
+                        "date_start": now_r_ep - 1795,
                         "date_expiry": now_r_ep + 5,
                         "underlying": "frxAUDNZD",
                         "contract_type": "CALL",
@@ -21264,6 +21438,7 @@ def test_demo_transient_disconnect_auto_recovery() -> None:
                             "contract_id": str(payload["contract_id"]),
                             "status": "won", "is_sold": 1, "buy_price": "1.00", "payout": "1.82",
                             "sell_price": "1.82", "profit": "0.82", "underlying": "frxUSDJPY", "contract_type": "CALL",
+                            "date_start": int(now_t.timestamp()) - 1800, "date_expiry": int(now_t.timestamp()),
                         }
                     }
 
@@ -24296,11 +24471,12 @@ def test_option3a_hardened_demo_cutover() -> None:
         assert bad_mvt["verdict"] == "HALT_INVESTIGATE"
         assert "missing_or_invalid_option2_cohort_cutoff" in bad_mvt["reasons"]
 
-        # Decision 22 runtime admission invariant (B1): under --cutover option3a, --demo-ignore-risk-limits
-        # MUST require --demo-enforce-book-nonoverlap with at most 2 open contracts per book (Option 3 unaffected).
+        # Decision 23 runtime admission invariant (B1): under --cutover option3a, --demo-ignore-risk-limits
+        # MUST require --demo-enforce-book-nonoverlap with exactly one slot per book (Option 3 unaffected).
         ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=False, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
         ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=1)
-        ex._validate_option3a_demo_risk_bypass("option3a", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=2)
+        _expect_raises(ex.ExecutorError, ex._validate_option3a_demo_risk_bypass, "option3a",
+                       demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=True, demo_max_open_per_book=2)
         ex._validate_option3a_demo_risk_bypass("option3", demo_ignore_risk_limits=True, demo_enforce_book_nonoverlap=False, demo_max_open_per_book=None)
         for bad_cli in (
             ["--run", "--cutover", "option3a", "--account-mode", "demo", "--demo-ignore-risk-limits"],
@@ -24337,6 +24513,8 @@ def main() -> int:
         test_phase1_stack05_runtime_and_freezer,
         test_phase1_certifier_reducers_and_verify_bundle,
         test_phase1_tick_warmup_and_standalone_consumer,
+        test_dense_history_page_budget_and_saturation,
+        test_contradictory_buy_ack_recovery,
         test_phase1_sota_client_and_buy_intent_recovery,
         test_phase1_v3_queue_and_6shape_adoption,
         test_phase1_prospective_g6_and_preflight,

@@ -729,6 +729,10 @@ def validate_transition_record(
             raise RollingVintageError(f"invalid active vintage identity at seq={seq}")
         if vf is None or vu is None or vf < pub_ep or vf < sched_ep or vu <= vf or (vu - sched_ep) > max_span_s:
             raise RollingVintageError(f"invalid active validity window at seq={seq}")
+        if "staged_from_epoch" in rec:
+            staged = _strict_int(rec["staged_from_epoch"])
+            if staged is None or not sched_ep <= staged <= vf:
+                raise RollingVintageError("invalid staged vintage epoch")
         if rec.get("valid_from_utc") != _utc_iso_whole(vf) or rec.get("valid_until_utc") != _utc_iso_whole(vu):
             raise RollingVintageError(f"valid_from_utc/valid_until_utc mismatch at seq={seq}")
         if require_positive_platt_slope:
@@ -983,6 +987,7 @@ def commit_rolling_transition(
     trusted_root: Path | None = None,
     expected_prev_seq: int | None = None,
     expected_prev_sha: str | None = None,
+    staged_from_epoch: int | None = None,
     forbid_abstained_block: bool = False,
     forbid_revoked_without_resume: bool = False,
     already_locked: bool = False,
@@ -1057,6 +1062,8 @@ def commit_rolling_transition(
                 "platt_intercept": float(platt_intercept) if platt_intercept is not None else None,
                 "reason": str(reason) if status != "active" else None,
             }
+            if staged_from_epoch is not None:
+                body["staged_from_epoch"] = staged_from_epoch
             t_sha = _sha256_bytes(_canonical_json_bytes(body))
             rec = dict(body)
             rec["transition_sha256"] = t_sha
@@ -1211,6 +1218,7 @@ def load_verified_vintage_book(
         if (
             v_man.get("book_id") != policy.book_id
             or v_man.get("policy_content_id") != policy.content_id
+            or tuple(v_man.get("allowed_sides") or ()) != policy.allowed_sides
             or v_man.get("vintage_id") != vid
             or v_man.get("vintage_content_id") != want_cid
         ):
@@ -1253,7 +1261,11 @@ def load_verified_vintage_book(
         strat.get("book_id") != policy.book_id
         or strat.get("policy_content_id") != policy.content_id
         or strat.get("scheduled_refit_utc") != transition_rec.get("scheduled_refit_utc")
-        or strat.get("valid_from_utc") != transition_rec.get("valid_from_utc")
+        or strat.get("valid_from_utc") != v_man.get("valid_from_utc")
+        or strat.get("valid_from_utc") != (
+            _utc_iso_whole(transition_rec["staged_from_epoch"])
+            if "staged_from_epoch" in transition_rec else transition_rec.get("valid_from_utc")
+        )
         or strat.get("valid_until_utc") != transition_rec.get("valid_until_utc")
         or str(strat.get("pair") or "").upper() != policy.pair
         or _strict_int(strat.get("horizon_minutes")) != policy.horizon_minutes
@@ -1300,6 +1312,9 @@ def load_verified_vintage_book(
         tr_pc = _strict_float(transition_rec.get("platt_coef"))
         if tr_pc is None or not math.isclose(p_coef, tr_pc, rel_tol=1e-9, abs_tol=1e-9):
             raise RollingVintageError(f"{vid}: vintage platt_coef disagrees with transition record")
+        tr_pi = _strict_float(transition_rec.get("platt_intercept"))
+        if tr_pi is None or not math.isclose(p_int, tr_pi, rel_tol=1e-9, abs_tol=1e-9):
+            raise RollingVintageError(f"{vid}: vintage platt_intercept disagrees with transition record")
         loaded_platt_cal = {"UP": {"coef": p_coef, "intercept": p_int}}
     else:
         tr_raw_pc = transition_rec.get("platt_coef")
@@ -1550,6 +1565,7 @@ class RollingSotaBookHandle:
                 expected_policy_cid=self.policy.content_id,
                 max_vintage_age_days=self.policy.max_vintage_age_days,
                 trusted_root=self.trusted_root,
+                dir_fd=self._locked_dir_fd,
                 require_positive_platt_slope=self.policy.require_positive_platt_slope,
             )
             self._check_mem_watermark(transitions, ep)
