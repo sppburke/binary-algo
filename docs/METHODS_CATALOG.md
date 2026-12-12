@@ -552,3 +552,12 @@ Completed full DEV screening (`< 2026-08-01T00:00:00Z`, epoch `1785542400`, zero
   1. **`AUDNZD` `ny_pm` `30m` `UP` (`core_plus_tribasis`, `rec60_stack`, `c7/w120`, `cov=0.04`, `raw_top_cov`):** `s0_wr=0.6612` (`worst_offset_wr=0.6010`, `min_n=183`, `+4s=0.5961`, `+29s=0.6010`), `G2=+0.1440` (`15/15` rolling subpaths, `p10=0.6134`), `G4` `17/17` (`0/16` null passes), **TRUE per-fold Refit-CPCV `14/15` paths (`93.3%`, `p10=0.5458`)**, **`raw_p=0.0001`**, **`holm_p_markets=0.0090` across all 90 markets**, net incremental P&L `+17.04` (moderate `+0.3722` correlation with existing `AUDNZD` NY `30m` book). **Strongest Triangular Basis candidate.**
   2. **`USDJPY` `ny` `90m` `UP` (`core_plus_tribasis`, `rec60_stack`, `c7/w180`, `cov=0.06`, `raw_top_cov`):** `s0_wr=0.6931` (`worst_offset_wr=0.6604`, `G4` `17/17`, `0/16` nulls, net incremental P&L `+28.58`), but high correlation with existing `USDJPY` NY `60m` (`+0.4274`, aggregate `+0.3122`) and `holm_p_markets=1.0` (`raw_p=0.0388`) → redundant.
 - **Runtime Note:** Deploying any Triangular Basis survivor requires porting the causal `core_plus_tribasis` feature builder (peer ticks + 96-hour history) into `deriv_sota_tick_stream.py`, `deriv_sota_rolling_refit.py`, and `sota_rolling_runtime.py`.
+
+---
+
+## 2026-12-12 — Deriv-Feed Idea 4 Asymmetric Fall (`DOWN` Specialist) — `0/6,432` Strict Screen Null
+
+Completed DEV `DOWN`-side specialist screening (`< 2026-08-01T00:00:00Z`, epoch `1785542400`, zero holdout touched) across `402` cells / `6,432` arms (`USDJPY` `2,560`, `AUDJPY` `2,560`, `GBPJPY` `1,280`, `AUDNZD` `32`) covering `ny`, `ny_pm`, `london_full`, and `tokyo_asia` at `15/30/45/60/90m` with asymmetric downside features (`core_plus_downasym`, `core_plus_micro1s_downasym`; Tier-1 summary `results/json/idea4_asymmetric_fall_real_dev_result.json`, SHA-256 `1223fea667a2aab925a2149b035d3780cf56643553b48b427e1e5d482fce6a8d`).
+
+- **Outcome:** **`0/6,432` strict screen passes** (`0` across all 402 cells; `0` additional passes across the 17 paused float64 Xeon cells).
+- **Implication:** Dedicated asymmetric `DOWN`-side specialist ensembles on yen crosses and `USDJPY` are decisively falsified on DEV (`KILLED`); do not re-mine.

@@ -1,0 +1,92 @@
+{
+  "activation": false,
+  "arms_by_pair": {
+    "AUDJPY": 2560,
+    "AUDNZD": 32,
+    "GBPJPY": 1280,
+    "USDJPY": 2560
+  },
+  "completed_cells_gbpjpy": 80,
+  "completed_cells_main": 322,
+  "confirmatory_passed": false,
+  "cutoff_epoch": 1785542400,
+  "cutoff_utc": "2026-08-01T00:00:00Z",
+  "evaluation_tape": "DEV",
+  "generated_utc": "2026-12-12T11:52:00Z",
+  "live_execution_validated": false,
+  "schema": "idea4-asymmetric-fall-dev-summary/v1",
+  "sources": {
+    "gbpjpy_screen_sha256": "4b4ba5f153bad05b295a230927ef570ff7328c6931904ebe46817cbd0296b39a",
+    "main_screen_sha256": "9ff70b7b4a10514c0cce0f5ec3f928b317a8bf98c9c418c93bf7b51dd7486a24"
+  },
+  "strict_passes": 0,
+  "top5_nonpassing_arms": [
+    {
+      "cov": 0.04,
+      "family": "downasym_ens5",
+      "feature_set": "core_plus_micro1s_downasym",
+      "horizon_min": 15,
+      "min_offset_g2": 0.14828149554888215,
+      "min_offset_n": 17,
+      "pair": "AUDJPY",
+      "selection_mode": "platt_ev",
+      "session": "tokyo_asia",
+      "side": "DOWN",
+      "worst_offset_wr": 0.6363636363636364
+    },
+    {
+      "cov": 0.04,
+      "family": "ens5",
+      "feature_set": "core_plus_downasym",
+      "horizon_min": 90,
+      "min_offset_g2": -1.0,
+      "min_offset_n": 6,
+      "pair": "AUDJPY",
+      "selection_mode": "platt_ev",
+      "session": "ny_pm",
+      "side": "DOWN",
+      "worst_offset_wr": 0.6363636363636364
+    },
+    {
+      "cov": 0.06,
+      "family": "ens5",
+      "feature_set": "core_plus_downasym",
+      "horizon_min": 90,
+      "min_offset_g2": -1.0,
+      "min_offset_n": 9,
+      "pair": "AUDJPY",
+      "selection_mode": "platt_ev",
+      "session": "ny_pm",
+      "side": "DOWN",
+      "worst_offset_wr": 0.631578947368421
+    },
+    {
+      "cov": 0.06,
+      "family": "downasym_ens5",
+      "feature_set": "core_plus_micro1s_downasym",
+      "horizon_min": 15,
+      "min_offset_g2": 0.12184059471862818,
+      "min_offset_n": 17,
+      "pair": "AUDJPY",
+      "selection_mode": "platt_ev",
+      "session": "tokyo_asia",
+      "side": "DOWN",
+      "worst_offset_wr": 0.6122448979591837
+    },
+    {
+      "cov": 0.04,
+      "family": "ens5",
+      "feature_set": "core_plus_downasym",
+      "horizon_min": 15,
+      "min_offset_g2": 0.14560405851947011,
+      "min_offset_n": 23,
+      "pair": "USDJPY",
+      "selection_mode": "platt_ev",
+      "session": "ny",
+      "side": "DOWN",
+      "worst_offset_wr": 0.6071428571428571
+    }
+  ],
+  "total_arms_evaluated": 6432,
+  "total_cells_evaluated": 402
+}
