@@ -125,6 +125,12 @@ def load(dataset, pair, horizon, which, stride, listed=None):
     df = pd.read_parquet(Path(dataset) / f'{pair}.parquet')
     feats = feature_list(df.columns, which)
     if listed is not None:                      # an explicit schema (for example a frozen book's columns)
+        forbidden = [
+            c for c in listed
+            if c in ('bar_start_ts', 'decision_ts') or str(c).startswith(('ret_fwd_', 'valid_'))
+        ]
+        if forbidden:
+            raise SystemExit(f'listed features contain forbidden target/timestamp columns: {forbidden[:8]}')
         missing = [c for c in listed if c not in df.columns]
         if missing:
             raise SystemExit(f'dataset lacks {len(missing)} listed features, e.g. {missing[:8]}')
@@ -304,6 +310,7 @@ def score_row(row, ptst, ftst, ttst, vconf, covs, gap, vkeep=None, tkeep=None):
 
 ONLINE_POLICY_REASON = 'a continuing policy: the online learner updates on settled outcomes during each test path'
 ACI_POLICY_REASON = 'an adaptive threshold: ACI moves it with settled test outcomes'
+REGRESSION_ONLY_REASON = 'a regression-only run (--july-filter): never a candidate'
 
 def adaptive_policy(res):
     """Why a result is a continuing (adaptive) policy, or None (test E-003; owner decision 13: such policies count
@@ -313,6 +320,8 @@ def adaptive_policy(res):
     non-finite ACI gamma as null, which a reread configuration would read as ACI off."""
     if res.get('noncertifying'):                    # the reason aggregate recorded (a string: it survives JSON)
         return str(res['noncertifying'])
+    if res.get('regression_only') is True:
+        return REGRESSION_ONLY_REASON
     if str(res.get('harness', '')).startswith('cpcv_deriv_online'):
         return ONLINE_POLICY_REASON
     for key in ('knobs', 'config'):

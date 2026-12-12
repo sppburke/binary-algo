@@ -7549,7 +7549,7 @@ class SotaTradeExecutor:
             demo_ref_payout: float | None = None
             demo_ref_cal_ev: float | None = None
             demo_ref_reject_reason: str | None = None
-            if demo_bypass_ok and not is_raw_mode:
+            if demo_override_eligible and (would_pass_live or demo_bypass_ok) and not is_raw_mode:
                 try:
                     demo_ref_payout = _demo_reference_payout_ratio(
                         horizon_minutes=payload.get("horizon_minutes"),
@@ -7572,7 +7572,8 @@ class SotaTradeExecutor:
                         ):
                             demo_bypass_ok = False
                             demo_ref_reject_reason = "demo_reference_calibrated_ev_below_margin"
-            admitted = would_pass_live or demo_bypass_ok
+            admitted = (would_pass_live or demo_bypass_ok) and (demo_ref_reject_reason is None)
+            demo_bypass_ok = demo_bypass_ok and admitted
             final_reason = None if admitted else (demo_ref_reject_reason or live_gate_reason)
             ref_diag: dict[str, Any] = {}
             if demo_ref_payout is not None:

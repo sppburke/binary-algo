@@ -428,7 +428,7 @@ def notes_block(pair):
     for f in sorted(J.glob(f'deriv_*_{pair}_*m_result.json')):
         r = json.loads(f.read_text())
         if ('bycov' not in r or r.get('tag') in ('e1', 'r2') or r.get('tag') in NOT_CANDIDATES
-                or r.get('tradeable_only') is not True):     # affirmatively tradeable runs only
+                or r.get('tradeable_only') is not True or r.get('regression_only') is True):     # affirmatively tradeable candidate runs only
             continue
         c = str(r['operating_cov'])
         for side in ('UP', 'DOWN'):
@@ -474,7 +474,7 @@ def notes_block(pair):
             for f in sorted(J.glob(f'deriv_*_{pair}_{h}m_result.json')):
                 r = json.loads(f.read_text())
                 if ('bycov' not in r or r.get('tag') in ('e1', 'r2') or r.get('tag') in NOT_CANDIDATES
-                        or r.get('tradeable_only') is not True):     # affirmatively tradeable runs only
+                        or r.get('tradeable_only') is not True or r.get('regression_only') is True):     # affirmatively tradeable candidate runs only
                     continue
                 n_runs += 1
                 c = str(r['operating_cov'])

@@ -33,7 +33,9 @@ stays in the result files and is printed only as "legacy".
 """
 import json
 import math
+import re
 import sys
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -45,11 +47,42 @@ MIN_TRADES = 25       # a path counts with this many trades or more
 PATHS = 15            # purged CPCV paths of the goal
 MIN_CLEAR = 12        # paths that must count and clear BE
 SIDES = ("UP", "DOWN")
+EXPECTED_CPCV_PAIRS = frozenset(combinations(range(6), 2))
+_PAIR_STR_RE = re.compile(r"^\s*(?:\[\s*(\d+)\s*,\s*(\d+)\s*\]|g?(\d+)_(\d+))\s*$")
 NOTES = (             # (words of a reason, long note, short note): why a side whose path test passes is not certified
     ("no strict field", "the result has no strict field", "no strict field"),
     ("stored strict field reads", "the stored strict field disagrees", "the strict field disagrees"),
     ("no validity record", "the result has no validity record", "no validity record"),
 )
+
+
+def _parse_path_pair(path_row: dict) -> tuple[int, int] | None:
+    """Return canonical unordered CPCV group pair (a, b) if any identity key is present, None only when all
+    identity keys are absent. Every present identity key must be non-null, well-formed, and agree after
+    normalization; otherwise raise ValueError/TypeError."""
+    present = [k for k in ("test", "test_groups", "path_id") if k in path_row]
+    if not present:
+        return None
+    parsed: list[tuple[int, int]] = []
+    for key in present:
+        val = path_row[key]
+        if isinstance(val, (list, tuple)):
+            if len(val) != 2 or any(isinstance(x, bool) or not isinstance(x, int) for x in val):
+                raise ValueError(f"malformed CPCV path identity ({key}): {val!r}")
+            a, b = int(val[0]), int(val[1])
+        elif isinstance(val, str):
+            m = _PAIR_STR_RE.match(val)
+            if not m:
+                raise ValueError(f"malformed CPCV path identity string ({key}): {val!r}")
+            a, b = (int(m.group(1)), int(m.group(2))) if m.group(1) is not None else (int(m.group(3)), int(m.group(4)))
+        else:
+            raise TypeError(f"unsupported CPCV path identity type ({key}): {type(val).__name__}")
+        if a == b:
+            raise ValueError(f"degenerate CPCV path identity ({key}): {val!r}")
+        parsed.append((a, b) if a < b else (b, a))
+    if len(set(parsed)) != 1:
+        raise ValueError(f"conflicting CPCV path identities: {dict(zip(present, parsed))!r}")
+    return parsed[0]
 
 
 def _p10(values: list[float]) -> float:
@@ -110,6 +143,8 @@ def _noncertifying_reason(result: dict) -> str | None:
     """
     if result.get('noncertifying'):
         return str(result['noncertifying'])
+    if result.get('regression_only') is True:
+        return 'a regression-only run (--july-filter): never a candidate'
     if str(result.get('harness', '')).startswith('cpcv_deriv_online'):
         return 'a continuing policy: the online learner updates on settled outcomes during each test path'
     for key in ('knobs', 'config'):
@@ -136,33 +171,69 @@ def strict_certificate(result: dict, side: str, cov: str | None = None, be: floa
         out["status"] = "not certified"
         out["reasons"].append(f"never certified: {why}")
     try:
-        rates = [(p["bycov"][cov][side][0], p["bycov"][cov][side][1]) for p in result["paths"]]
-        counted = [float("nan") if _missing(w) else float(w) for n, w in rates if n is not None and n >= MIN_TRADES]
-    except (TypeError, KeyError, IndexError, ValueError):
+        paths = result["paths"]
+        if not isinstance(paths, list):
+            raise TypeError("paths must be a list")
+        rates = []
+        path_pairs: list[tuple[int, int] | None] = []
+        bad_range = 0
+        for p in paths:
+            if not isinstance(p, dict):
+                raise TypeError("path row must be a dict")
+            n, w = p["bycov"][cov][side][0], p["bycov"][cov][side][1]
+            if n is None or isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(float(n)) or n < 0:
+                raise TypeError("path trade count must be a finite non-negative number")
+            if isinstance(w, bool):
+                raise TypeError("path win rate cannot be a boolean")
+            if not _missing(w):
+                wf = float(w)
+                if math.isfinite(wf) and not (0.0 <= wf <= 1.0):
+                    bad_range += 1
+            rates.append((n, w))
+            path_pairs.append(_parse_path_pair(p))
+        counted = [float("nan") if _missing(w) else float(w) for n, w in rates if n >= MIN_TRADES]
+    except (TypeError, KeyError, IndexError, ValueError, OverflowError):
         out["reasons"].append(f"no per-path figures for {side} at the operating coverage {cov}")
         return out
+    has_any_id = any(x is not None for x in path_pairs)
+    bad_path_ids = bool(
+        has_any_id
+        and (
+            any(x is None for x in path_pairs)
+            or len(set(path_pairs)) != len(path_pairs)
+            or (len(rates) == PATHS and set(path_pairs) != EXPECTED_CPCV_PAIRS)
+        )
+    )
     unknown = sum(1 for w in counted if not math.isfinite(w))
-    clear = sum(1 for w in counted if math.isfinite(w) and w >= be)     # a rate that is not finite never clears
+    clear = sum(1 for w in counted if math.isfinite(w) and be <= w <= 1.0)     # a rate that is not finite or out of [0, 1] never clears
     p10 = _p10(counted)
-    path_success = bool(len(rates) == PATHS and len(counted) >= MIN_CLEAR and clear >= MIN_CLEAR and not unknown
-                        and math.isfinite(p10) and p10 >= be)
+    path_success = bool(len(rates) == PATHS and not bad_path_ids and len(counted) >= MIN_CLEAR and clear >= MIN_CLEAR
+                        and not unknown and not bad_range and math.isfinite(p10) and be <= p10 <= 1.0)
     out.update(path_success=path_success, paths_evaluated=len(rates), paths_counted=len(counted),
                paths_clear=clear, p10=p10, nonfinite_counted=unknown)
+    if bad_path_ids:
+        out["bad_path_ids"] = True
+    if bad_range:
+        out["out_of_range_rates"] = bad_range
     reasons = out["reasons"]
     if len(rates) != PATHS:
         reasons.append(f"{len(rates)} of {PATHS} paths evaluated")
+    if bad_path_ids:
+        reasons.append("duplicate or non-canonical CPCV path combinations")
     if len(counted) < MIN_CLEAR:
         reasons.append(f"{len(counted)} paths with {MIN_TRADES} or more trades ({MIN_CLEAR} needed)")
     if clear < MIN_CLEAR:
         reasons.append(f"{clear} paths clear {be} ({MIN_CLEAR} needed)")
     if unknown:
         reasons.append(f"{unknown} counted paths without a finite win rate")
+    if bad_range:
+        reasons.append(f"{bad_range} paths with win rate outside [0, 1]")
     if not counted:
         reasons.append("no counted path, no p10")
     elif not math.isfinite(p10):
         reasons.append("the p10 is not a finite number")
-    elif p10 < be:
-        reasons.append(f"p10 {p10:.4f} below {be}")
+    elif p10 > 1.0 or p10 < be:
+        reasons.append(f"p10 {p10:.4f} below {be}" if p10 < be else f"p10 {p10:.4f} above 1.0")
     if valid is False:
         reasons.append("invalid: the moved up-rate checks failed")
     elif valid is None:
@@ -218,6 +289,10 @@ def side_text(cert: dict) -> str:
     counts = f'{cert["paths_counted"]} of {PATHS} paths counted, {cert["paths_clear"]} clear'
     if cert.get("nonfinite_counted"):
         counts += f'; {cert["nonfinite_counted"]} counted paths without a finite win rate'
+    if cert.get("bad_path_ids"):
+        counts += "; duplicate or non-canonical CPCV path combinations"
+    if cert.get("out_of_range_rates"):
+        counts += f'; {cert["out_of_range_rates"]} paths with win rate outside [0, 1]'
     bad = "; invalid: moved up-rate checks" if cert["valid"] is False else ""
     if cert["status"] == "certified":
         return f"CERTIFIED ({counts})"
@@ -245,7 +320,9 @@ def cell_text(cert: dict) -> str:
               [f'incomplete: {cert["paths_evaluated"]} of {PATHS} paths evaluated']
               if not unreadable and cert["paths_evaluated"] != PATHS else [])
              + (["invalid"] if cert["valid"] is False else [])
-             + (["a win rate not finite"] if cert.get("nonfinite_counted") else []))
+             + (["a win rate not finite"] if cert.get("nonfinite_counted") else [])
+             + (["non-canonical paths"] if cert.get("bad_path_ids") else [])
+             + (["win rate out of range"] if cert.get("out_of_range_rates") else []))
     why = _blocking(cert, long=False)
     tail = "".join(f"; {f}" for f in flags + ([why] if why else []))
     if cert["status"] == "unreadable":

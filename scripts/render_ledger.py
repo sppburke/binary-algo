@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from certificate import cell_text, strict_certificate, validity  # noqa: E402  (the one strict certificate, test E-002)
+from certificate import _noncertifying_reason, cell_text, strict_certificate, validity  # noqa: E402  (the one strict certificate, test E-002)
 
 DEFAULT = Path('/home/sean/git/binary-algo/results/json')
 
@@ -47,6 +47,8 @@ MIRAGE_OK = {   # (pair, horizon) -> mirage-check evidence (dataset_dev_v0.1, NY
 
 def amended_verdict(r, c, s, pair, results_dir=DEFAULT):
     """'' unless the run is DEV-certified under the drift amendment; then a short status naming the placebo."""
+    if _noncertifying_reason(r) is not None:
+        return ''
     if validity(r) is not False or (pair, int(r['horizon_min'])) not in MIRAGE_OK:
         return ''
     pl = PLACEBO_OF.get((r.get('tag'), pair, int(r['horizon_min']), c))

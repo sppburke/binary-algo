@@ -10476,9 +10476,10 @@ def test_audnzd_5book_adversarial_hardening() -> None:
     # (b) HIGH-3 & HIGH-4: _verify_and_recompute_dossier_gates rejects tampered summaries, empty paths, 900s touching cooldown,
     #     bad strict_certificate, NaN, and wrong SHA-256!
     prereg_a, prereg_sha_a = _cert_a._build_preregistration()
+    _canon_15_pairs = [[a, b] for a in range(6) for b in range(a + 1, 6)]
     fake_paths = [
         {
-            "test_groups": [i % 6, (i + 1) % 6],
+            "test_groups": _canon_15_pairs[i],
             "n": 200,
             "wr": 0.60,
             "path_years": 0.25,
@@ -20422,6 +20423,31 @@ def test_warm_bridge_demo_payout_bypass_and_utc_rotation() -> None:
         payload_overrides={"horizon_minutes": 30, "min_payout_ratio": 1.78, "calibrated_win_prob": 0.5520},
     )
     assert buys_ref30_lo == 0 and r_ref30_lo["reason"] == "demo_reference_calibrated_ev_below_margin", (r_ref30_lo, pg_ref30_lo)
+
+    # Rich live broker quote MUST NOT bypass the fixed reference-payout calibrated EV filter in Demo mode:
+    # 15m book ref_payout=1.80, calibrated_win_prob=0.5550 -> live quote 1.84 clears live EV (+0.0212 >= 0.005),
+    # but offline reference EV is 0.5550 * 1.80 - 1 = -0.0010 < 0.005, so Demo MUST abstain to match backtest!
+    r_rich_rej, pg_rich_rej, buys_rich_rej, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-ref15-rich-rej", "ask_price": "1.00", "payout": "1.84", "currency": "USD"}},
+        payload_overrides={"horizon_minutes": 15, "min_payout_ratio": 1.80, "calibrated_win_prob": 0.5550},
+    )
+    assert buys_rich_rej == 0 and r_rich_rej["status"] == "rejected" and r_rich_rej["reason"] == "demo_reference_calibrated_ev_below_margin", (r_rich_rej, pg_rich_rej)
+    assert pg_rich_rej and pg_rich_rej[0]["passed"] is False and pg_rich_rej[0]["would_pass_live_payout_gate"] is True, pg_rich_rej[0]
+    assert pg_rich_rej[0]["payout_gate_bypassed_demo"] is False, pg_rich_rej[0]
+    assert abs(pg_rich_rej[0]["demo_reference_payout_ratio"] - 1.80) < 1e-12, pg_rich_rej[0]
+    assert pg_rich_rej[0]["demo_reference_calibrated_ev"] < 0.005, pg_rich_rej[0]
+
+    # Rich live quote WITH sufficient reference EV (0.5634 * 1.82 - 1 = +0.0254 >= 0.005) STILL admitted cleanly!
+    r_rich_ok, pg_rich_ok, buys_rich_ok, _ = _run_quote_case(
+        demo_bypass=True,
+        prop_resp={"proposal": {"id": "p-ref30-rich-ok", "ask_price": "1.00", "payout": "1.85", "currency": "USD"}},
+        payload_overrides={"horizon_minutes": 30, "min_payout_ratio": 1.82, "calibrated_win_prob": 0.5634},
+    )
+    assert buys_rich_ok == 1 and r_rich_ok["status"] == "bought", (r_rich_ok, pg_rich_ok)
+    assert pg_rich_ok and pg_rich_ok[0]["passed"] is True and pg_rich_ok[0]["would_pass_live_payout_gate"] is True, pg_rich_ok[0]
+    assert pg_rich_ok[0]["payout_gate_bypassed_demo"] is False, pg_rich_ok[0]
+    assert abs(pg_rich_ok[0]["demo_reference_payout_ratio"] - 1.82) < 1e-12, pg_rich_ok[0]
 
     # raw_top_cov book (no calibrated EV filter in backtest) STILL admitted on low 1.70 quote with calibrated_win_prob=None!
     r_raw_ok, pg_raw_ok, buys_raw_ok, _ = _run_quote_case(
